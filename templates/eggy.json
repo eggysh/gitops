@@ -1,0 +1,7 @@
+{
+  "mainBranch": "main",
+  "devBranch": "dev",
+  "hotfixBranch": "hotfix",
+  "syncFloatingTags": true,
+  "requiredChecks": ["test"]
+}
