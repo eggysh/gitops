@@ -1,0 +1,223 @@
+import {
+  ActionRuntimeError,
+  setFileKeyValue,
+  validateEndpointUrl,
+} from "./github.mjs";
+
+export const DEFAULT_BROKER_URL = "https://api.eggy.sh";
+export const OIDC_USER_AGENT = "eggy-app/1";
+
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+const TOKEN_REGEX = /^[\x21-\x7e]{20,4096}$/;
+const REPO_NAME_REGEX = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
+export function isValidInstallationToken(value) {
+  return typeof value === "string" && TOKEN_REGEX.test(value);
+}
+
+export function normalizeBrokerUrl(raw) {
+  let url;
+  try {
+    url = new URL(String(raw ?? "").trim());
+  } catch {
+    throw new ActionRuntimeError("Invalid broker-url.");
+  }
+
+  if (url.username || url.password) {
+    throw new ActionRuntimeError("broker-url must not contain credentials.");
+  }
+  if (url.search || url.hash || (url.pathname && url.pathname !== "/")) {
+    throw new ActionRuntimeError("broker-url must be an origin only (no path, query, or fragment).");
+  }
+
+  const isLoopback = LOOPBACK_HOSTS.has(url.hostname);
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && isLoopback)) {
+    throw new ActionRuntimeError("broker-url must use HTTPS.");
+  }
+
+  return url.origin;
+}
+
+export function normalizeApiUrl(raw, label = "GITHUB_API_URL") {
+  let url;
+  try {
+    url = new URL(String(raw ?? "").trim());
+  } catch {
+    throw new ActionRuntimeError(`${label} is not a valid URL.`);
+  }
+  if (url.username || url.password) {
+    throw new ActionRuntimeError(`${label} must not contain credentials.`);
+  }
+  if (url.search || url.hash) {
+    throw new ActionRuntimeError(`${label} must not contain query or fragment parameters.`);
+  }
+  return validateEndpointUrl(label, url.toString());
+}
+
+export function validateAudience(raw) {
+  const audience = String(raw ?? "").trim();
+  if (!audience || audience.length > 512 || /[\s\x00-\x1f\x7f]/.test(audience)) {
+    throw new ActionRuntimeError("Invalid audience input.");
+  }
+  return audience;
+}
+
+export function buildOidcRequestUrl(requestUrl, audience) {
+  let url;
+  try {
+    url = new URL(requestUrl);
+  } catch {
+    throw new ActionRuntimeError("ACTIONS_ID_TOKEN_REQUEST_URL is not a valid URL.");
+  }
+  if (url.username || url.password) {
+    throw new ActionRuntimeError("ACTIONS_ID_TOKEN_REQUEST_URL must not contain credentials.");
+  }
+  const isLoopback = LOOPBACK_HOSTS.has(url.hostname);
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && isLoopback)) {
+    throw new ActionRuntimeError("ACTIONS_ID_TOKEN_REQUEST_URL must use HTTPS.");
+  }
+  url.searchParams.set("audience", audience);
+  return url.toString();
+}
+
+export function validateBrokerResponse(data, expectedRepository) {
+  if (!data || typeof data !== "object") {
+    throw new ActionRuntimeError("Broker returned a malformed response.");
+  }
+  const expected = String(expectedRepository ?? "").trim();
+  if (!REPO_NAME_REGEX.test(expected)) {
+    throw new ActionRuntimeError("GITHUB_REPOSITORY is missing or invalid.");
+  }
+
+  const { token, expires_at: expiresAt, repository } = data;
+  if (!isValidInstallationToken(token)) {
+    throw new ActionRuntimeError("Broker returned a malformed token.");
+  }
+  if (expiresAt !== undefined && expiresAt !== null && typeof expiresAt !== "string") {
+    throw new ActionRuntimeError("Broker returned a malformed expires_at.");
+  }
+  if (typeof repository !== "string" || !REPO_NAME_REGEX.test(repository)) {
+    throw new ActionRuntimeError("Broker returned a malformed repository.");
+  }
+  if (repository.toLowerCase() !== expected.toLowerCase()) {
+    throw new ActionRuntimeError(
+      `Broker returned a token for '${repository}', expected '${expected}'.`
+    );
+  }
+
+  return { token, expiresAt: expiresAt || "", repository };
+}
+
+async function readJsonSafe(res) {
+  try {
+    return await res.json();
+  } catch {
+    return {};
+  }
+}
+
+export async function mintInstallationTokenViaOidc({
+  brokerUrl,
+  audience,
+  shouldRevoke,
+  timeoutMs,
+  env = process.env,
+  logWarning,
+  sanitizeMessage,
+}) {
+  const brokerOrigin = normalizeBrokerUrl(brokerUrl || DEFAULT_BROKER_URL);
+  const resolvedAudience = validateAudience(audience || brokerOrigin);
+
+  const requestUrl = env.ACTIONS_ID_TOKEN_REQUEST_URL;
+  const requestToken = env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+  if (!requestUrl || !requestToken) {
+    throw new ActionRuntimeError(
+      "Missing GitHub Actions OIDC environment. Ensure your workflow or job sets `permissions: id-token: write`."
+    );
+  }
+
+  if (!env.GITHUB_OUTPUT) {
+    throw new ActionRuntimeError(
+      "GITHUB_OUTPUT is not available; this action must run on a GitHub Actions runner."
+    );
+  }
+
+  const expectedRepository = String(env.GITHUB_REPOSITORY ?? "").trim();
+  if (!REPO_NAME_REGEX.test(expectedRepository)) {
+    throw new ActionRuntimeError("GITHUB_REPOSITORY is missing or invalid.");
+  }
+
+  let oidcRes;
+  try {
+    oidcRes = await fetch(buildOidcRequestUrl(requestUrl, resolvedAudience), {
+      headers: { Authorization: `bearer ${requestToken}`, "User-Agent": OIDC_USER_AGENT },
+      redirect: "error",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err) {
+    throw new ActionRuntimeError(`Failed to reach GitHub OIDC endpoint: ${err?.message || err}`);
+  }
+
+  if (!oidcRes.ok) {
+    throw new ActionRuntimeError(`GitHub OIDC endpoint returned HTTP ${oidcRes.status}.`);
+  }
+
+  const oidcData = await readJsonSafe(oidcRes);
+  const oidcJwt = typeof oidcData?.value === "string" ? oidcData.value : "";
+  if (
+    oidcJwt.length > 8192 ||
+    !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(oidcJwt)
+  ) {
+    throw new ActionRuntimeError("GitHub OIDC endpoint returned an empty or malformed JWT.");
+  }
+  console.log(`::add-mask::${oidcJwt}`);
+
+  let brokerRes;
+  try {
+    brokerRes = await fetch(new URL("/token", brokerOrigin), {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${oidcJwt}`,
+        Accept: "application/json",
+        "User-Agent": OIDC_USER_AGENT,
+      },
+      redirect: "error",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err) {
+    throw new ActionRuntimeError(
+      `Failed to reach OIDC Token Broker (${brokerOrigin}): ${err?.message || err}`
+    );
+  }
+
+  const data = await readJsonSafe(brokerRes);
+  if (!brokerRes.ok) {
+    const reason = typeof data?.error === "string" ? data.error : "Unknown error";
+    throw new ActionRuntimeError(
+      `Broker rejected token request (HTTP ${brokerRes.status}): ${reason}`
+    );
+  }
+
+  const minted = validateBrokerResponse(data, expectedRepository);
+
+  console.log(`::add-mask::${minted.token}`);
+
+  if (shouldRevoke) {
+    if (env.GITHUB_STATE) {
+      setFileKeyValue(env.GITHUB_STATE, "token", minted.token);
+      setFileKeyValue(env.GITHUB_STATE, "timeout_ms", String(timeoutMs));
+    } else {
+      logWarning("GITHUB_STATE is not available; the token will not be revoked automatically.");
+    }
+  }
+
+  setFileKeyValue(env.GITHUB_OUTPUT, "token", minted.token);
+  setFileKeyValue(env.GITHUB_OUTPUT, "expires-at", minted.expiresAt);
+  setFileKeyValue(env.GITHUB_OUTPUT, "repository", minted.repository);
+
+  console.log(
+    `Minted single-repo token for ${sanitizeMessage(minted.repository)} (expires ${sanitizeMessage(minted.expiresAt || "in 1h")}).`
+  );
+
+  return minted;
+}
