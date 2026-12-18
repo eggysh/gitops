@@ -1,0 +1,53 @@
+{
+  "name": "@eggysh/gitops",
+  "version": "0.0.1",
+  "description": "Zero-dependency Node 24 GitOps & GitFlow automation action for Eggy — Verified SemVer releases, 3-Tier Zero-Sync-Commit branch sync, and Zero-PAT OIDC GitHub App tokens.",
+  "type": "module",
+  "license": "MIT",
+  "author": {
+    "name": "Eggy",
+    "url": "https://github.com/eggysh"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/eggysh/gitops.git"
+  },
+  "homepage": "https://github.com/eggysh/gitops#readme",
+  "bugs": {
+    "url": "https://github.com/eggysh/gitops/issues"
+  },
+  "keywords": [
+    "eggy",
+    "eggysh",
+    "gitops",
+    "gitflow",
+    "github-action",
+    "oidc",
+    "semver",
+    "zero-dependency",
+    "node24"
+  ],
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org",
+    "access": "public"
+  },
+  "files": [
+    "action.yml",
+    "action/*.mjs",
+    "templates/**",
+    "README.md",
+    "LICENSE",
+    "CODE_OF_CONDUCT.md"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "check": "node --check action/gitops.mjs action/github.mjs action/oidc.mjs action/handlers.mjs action/main.mjs action/post.mjs test/action.test.mjs scripts/verify-production-readiness.mjs",
+    "check:production": "node scripts/verify-production-readiness.mjs",
+    "test": "node --test test/action.test.mjs",
+    "test:watch": "node --test --watch test/action.test.mjs",
+    "verify": "pnpm check:production && pnpm check && pnpm test"
+  },
+  "packageManager": "pnpm@12.26.0"
+}

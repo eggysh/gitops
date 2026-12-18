@@ -1,0 +1,2296 @@
+import {
+  buildBranchMatrix,
+  buildPrDescription,
+  compareSemver,
+  extractBreakingNotes,
+  extractLinkedIssueNumbers,
+  extractReleaseSummary,
+  extractVersionedBranchStem,
+  findLatestVersion,
+  generateChangelogMarkdown,
+  hasBreakingChangeMarker,
+  hasBreakingCommit,
+  isHotfixStagingBranch,
+  isReleaseStagingBranch,
+  matchTrustedBotRule,
+  parseIssueOrPrTitle,
+  parseReleaseBranchVersion,
+  parseReleaseCommitSubject,
+  parseSemver,
+  resolveTargetBranchRule,
+  suggestNextPatchVersion,
+  validateBranchName,
+  validatePullRequest,
+} from "./gitops.mjs";
+import {
+  ActionRuntimeError,
+  extractLeadingBotMarkers,
+  formatInlineCode,
+  logWarning,
+  sanitizeCommentText,
+  setOutput,
+} from "./github.mjs";
+
+const ISSUE_GUARD_MARKER = "<!-- eggy-gitops:issue-guard -->";
+const ISSUE_BRANCH_MARKER_PREFIX = "<!-- eggy-gitops:issue-branch:";
+const ISSUE_BRANCH_MARKER_LINE_RE = /^<!-- eggy-(?:gitops|app):issue-branch:([^\s>]+) -->$/;
+const PR_GUARD_MARKER = "<!-- eggy-gitops:pr-guard -->";
+
+const encodeRef = (ref) => String(ref).split("/").map(encodeURIComponent).join("/");
+
+function getReleaseStem(config) {
+  return (
+    extractVersionedBranchStem(
+      config?.releaseBranch || config?.branchMatrix?.releaseBranch || "release",
+      "release-branch"
+    ) || "release"
+  );
+}
+
+function randomShortNonce() {
+  const bytes = new Uint8Array(4);
+  if (globalThis.crypto?.getRandomValues) {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function buildReplayedCommitMessage(rawMessage, author) {
+  const cleanMsg = String(rawMessage ?? "").trim() || "chore: replay commit";
+  const rawName = typeof author?.name === "string" ? author.name.replace(/[\r\n<>]+/g, " ").trim() : "";
+  const rawEmail =
+    typeof author?.email === "string" ? author.email.replace(/[\r\n\s<>]+/g, "").trim() : "";
+  if (
+    !rawName ||
+    !rawEmail ||
+    !rawEmail.includes("@") ||
+    /^noreply@github\.com$/i.test(rawEmail) ||
+    /\[bot\]/i.test(rawName)
+  ) {
+    return cleanMsg;
+  }
+  const trailer = `Co-authored-by: ${rawName} <${rawEmail}>`;
+  if (cleanMsg.toLowerCase().includes(rawEmail.toLowerCase())) {
+    return cleanMsg;
+  }
+  return `${cleanMsg}\n\n${trailer}`;
+}
+
+async function syncBranchOntoBaseZeroCommit({
+  repository,
+  rest,
+  baseBranch,
+  baseSha = "",
+  targetBranch,
+  protectedMainBranch = "main",
+  releaseStem = "release",
+  hotfixStem = null,
+  allowScopedRulesetWindow = false,
+}) {
+  if (!repository || !baseBranch || !targetBranch || baseBranch === targetBranch) {
+    return { status: "skipped" };
+  }
+  const [rawOwner = "", rawRepo = ""] = String(repository).split("/");
+  if (!rawOwner || !rawRepo) return { status: "skipped" };
+  const repoBase = `/repos/${encodeURIComponent(rawOwner)}/${encodeURIComponent(rawRepo)}`;
+
+  let resolvedBaseSha = String(baseSha || "").trim();
+  if (!resolvedBaseSha) {
+    const baseRefRes = await rest(`${repoBase}/git/ref/heads/${encodeRef(baseBranch)}`);
+    resolvedBaseSha =
+      baseRefRes.ok && typeof baseRefRes.data?.object?.sha === "string"
+        ? baseRefRes.data.object.sha.trim()
+        : "";
+  }
+  if (!resolvedBaseSha) return { status: "skipped" };
+
+  const readTargetSha = async () => {
+    const refRes = await rest(`${repoBase}/git/ref/heads/${encodeRef(targetBranch)}`);
+    return refRes.ok && typeof refRes.data?.object?.sha === "string"
+      ? refRes.data.object.sha.trim()
+      : "";
+  };
+
+  const patchTargetRef = async (nextSha, force) => {
+    const direct = await rest(`${repoBase}/git/refs/heads/${encodeRef(targetBranch)}`, {
+      method: "PATCH",
+      body: { sha: nextSha, force },
+    });
+    if (direct.ok) return true;
+
+    const recheck = await readTargetSha();
+    if (recheck === nextSha) return true;
+
+    if (!allowScopedRulesetWindow || targetBranch === protectedMainBranch) {
+      return false;
+    }
+
+    const listRs = await rest(`${repoBase}/rulesets?per_page=100`);
+    if (!listRs.ok || !Array.isArray(listRs.data)) return false;
+    const relPrefix = `${releaseStem || "release"}/`;
+    const hfPrefix = hotfixStem ? `${hotfixStem}/` : "hotfix/";
+    const expectedNames = new Set([
+      `Eggy ${targetBranch} Protection`,
+      `eggy-${targetBranch}-governance`,
+      ...(targetBranch.startsWith("release/") ||
+      targetBranch.startsWith("hotfix/") ||
+      targetBranch.startsWith(relPrefix) ||
+      targetBranch.startsWith(hfPrefix) ||
+      (hotfixStem && targetBranch === hotfixStem)
+        ? ["Eggy release Protection"]
+        : []),
+    ]);
+    const matchedRs = listRs.data.filter(
+      (r) =>
+        typeof r?.id === "number" &&
+        r?.target !== "tag" &&
+        typeof r?.name === "string" &&
+        expectedNames.has(r.name) &&
+        r.name !== `Eggy ${protectedMainBranch} Protection` &&
+        r.name !== `eggy-${protectedMainBranch}-governance`
+    );
+    if (matchedRs.length === 0) return false;
+
+    const snapshots = [];
+    try {
+      for (const item of matchedRs) {
+        const rsId = item.id;
+        const fullRs = await rest(`${repoBase}/rulesets/${rsId}`);
+        if (fullRs.ok && fullRs.data && fullRs.data.enforcement === "active") {
+          const cleanPayload = {
+            name: fullRs.data.name,
+            target: fullRs.data.target ?? "branch",
+            enforcement: "active",
+            bypass_actors: Array.isArray(fullRs.data.bypass_actors)
+              ? fullRs.data.bypass_actors
+              : [],
+            conditions: fullRs.data.conditions,
+            rules: fullRs.data.rules,
+          };
+          snapshots.push({ id: rsId, payload: cleanPayload });
+          await rest(`${repoBase}/rulesets/${rsId}`, {
+            method: "PUT",
+            body: { ...cleanPayload, enforcement: "disabled" },
+          });
+        }
+      }
+      const retried = await rest(`${repoBase}/git/refs/heads/${encodeRef(targetBranch)}`, {
+        method: "PATCH",
+        body: { sha: nextSha, force },
+      });
+      return retried.ok;
+    } finally {
+      for (const snap of snapshots) {
+        for (let restoreTry = 0; restoreTry < 3; restoreTry += 1) {
+          const restored = await rest(`${repoBase}/rulesets/${snap.id}`, {
+            method: "PUT",
+            body: snap.payload,
+          }).catch(() => ({ ok: false }));
+          if (restored.ok) break;
+        }
+      }
+    }
+  };
+
+  for (let casAttempt = 0; casAttempt < 2; casAttempt += 1) {
+    const initialTargetSha = await readTargetSha();
+    if (!initialTargetSha) return { status: "skipped" };
+    if (initialTargetSha === resolvedBaseSha) {
+      return { status: "already-synced", sha: resolvedBaseSha, replayedCount: 0 };
+    }
+
+    const cmp = await rest(
+      `${repoBase}/compare/${encodeURIComponent(targetBranch)}...${encodeURIComponent(resolvedBaseSha)}`
+    );
+    if (!cmp.ok) return { status: "skipped" };
+
+    const targetAheadOfBase = Number(cmp.data?.behind_by ?? 0);
+    const baseAheadOfTarget = Number(cmp.data?.ahead_by ?? 0);
+    if (baseAheadOfTarget <= 0) {
+      return { status: "already-synced", sha: initialTargetSha, replayedCount: 0 };
+    }
+
+    if (targetAheadOfBase === 0) {
+      const ok = await patchTargetRef(resolvedBaseSha, false);
+      return ok
+        ? { status: "fast-forwarded", sha: resolvedBaseSha, replayedCount: 0 }
+        : { status: "skipped" };
+    }
+
+    if (targetAheadOfBase > 1000) {
+      return { status: "skipped" };
+    }
+
+    const revCmp = await rest(
+      `${repoBase}/compare/${encodeURIComponent(resolvedBaseSha)}...${encodeURIComponent(initialTargetSha)}`
+    );
+    if (!revCmp.ok) return { status: "skipped" };
+
+    let rawDivergedCommits = Array.isArray(revCmp.data?.commits) ? revCmp.data.commits : [];
+    if (targetAheadOfBase > 250) {
+      const stopSha =
+        typeof revCmp.data?.merge_base_commit?.sha === "string" &&
+        revCmp.data.merge_base_commit.sha.trim().length >= 7
+          ? revCmp.data.merge_base_commit.sha.trim()
+          : resolvedBaseSha;
+      const collectedNewestFirst = [];
+      let reachedStop = false;
+      const maxPages = Math.min(12, Math.ceil(targetAheadOfBase / 100) + 1);
+      for (let page = 1; page <= maxPages; page += 1) {
+        const pageRes = await rest(
+          `${repoBase}/commits?sha=${encodeURIComponent(initialTargetSha)}&per_page=100&page=${page}`
+        );
+        if (!pageRes.ok || !Array.isArray(pageRes.data) || pageRes.data.length === 0) break;
+        for (const item of pageRes.data) {
+          const itemSha = typeof item?.sha === "string" ? item.sha.trim() : "";
+          if (!itemSha) continue;
+          if (itemSha === stopSha || itemSha === resolvedBaseSha) {
+            reachedStop = true;
+            break;
+          }
+          collectedNewestFirst.push(item);
+          if (collectedNewestFirst.length >= targetAheadOfBase) {
+            const parents = Array.isArray(item.parents) ? item.parents : [];
+            if (
+              parents.some(
+                (p) =>
+                  typeof p?.sha === "string" &&
+                  (p.sha.trim() === stopSha || p.sha.trim() === resolvedBaseSha)
+              )
+            ) {
+              reachedStop = true;
+              break;
+            }
+          }
+        }
+        if (reachedStop || pageRes.data.length < 100) break;
+      }
+      if (!reachedStop) return { status: "skipped" };
+      rawDivergedCommits = collectedNewestFirst.reverse();
+    } else if (!Array.isArray(revCmp.data?.commits)) {
+      return { status: "skipped" };
+    }
+
+    const commitsToReplay = rawDivergedCommits.filter((c) => {
+      if (typeof c?.sha !== "string" || c.sha.trim().length < 7) return false;
+      const parentCount = Array.isArray(c.parents) ? c.parents.length : 1;
+      const firstLine = String(c.commit?.message ?? "")
+        .split(/\r?\n/)[0]
+        .trim();
+      if (parentCount > 1 && /^chore:\s*sync\s+/i.test(firstLine)) {
+        return false;
+      }
+      return true;
+    });
+
+    if (commitsToReplay.length === 0) {
+      const ok = await patchTargetRef(resolvedBaseSha, true);
+      return ok
+        ? { status: "fast-forwarded", sha: resolvedBaseSha, replayedCount: 0 }
+        : { status: "skipped" };
+    }
+
+    const scratchBranch = `__eggy-sync-tmp-${Date.now().toString(36)}-${randomShortNonce()}`;
+    const createScratch = await rest(`${repoBase}/git/refs`, {
+      method: "POST",
+      body: { ref: `refs/heads/${scratchBranch}`, sha: resolvedBaseSha },
+    });
+    if (!createScratch.ok) return { status: "skipped" };
+
+    let currentTip = resolvedBaseSha;
+    let currentTipTreeSha = "";
+    const baseGitCommitLookup = await rest(
+      `${repoBase}/git/commits/${encodeURIComponent(resolvedBaseSha)}`
+    );
+    if (baseGitCommitLookup.ok) {
+      if (typeof baseGitCommitLookup.data?.tree?.sha === "string") {
+        currentTipTreeSha = baseGitCommitLookup.data.tree.sha.trim();
+      } else if (typeof baseGitCommitLookup.data?.commit?.tree?.sha === "string") {
+        currentTipTreeSha = baseGitCommitLookup.data.commit.tree.sha.trim();
+      }
+    }
+
+    let replayedCount = 0;
+    let replayFailed = false;
+    try {
+      for (const entry of commitsToReplay) {
+        const commitSha = String(entry.sha).trim();
+        const mergeStep = await rest(`${repoBase}/merges`, {
+          method: "POST",
+          body: {
+            base: scratchBranch,
+            head: commitSha,
+            commit_message: "eggy: compute 3-way merged tree",
+          },
+        });
+        if (mergeStep.status === 204) continue;
+        if (mergeStep.status === 409) {
+          return { status: "conflict", conflictCommitSha: commitSha };
+        }
+        if (!mergeStep.ok) {
+          replayFailed = true;
+          break;
+        }
+
+        let mergedTreeSha =
+          typeof mergeStep.data?.commit?.tree?.sha === "string"
+            ? mergeStep.data.commit.tree.sha.trim()
+            : typeof mergeStep.data?.tree?.sha === "string"
+              ? mergeStep.data.tree.sha.trim()
+              : "";
+        if (!mergedTreeSha && typeof mergeStep.data?.sha === "string" && mergeStep.data.sha) {
+          const gitCommitLookup = await rest(
+            `${repoBase}/git/commits/${encodeURIComponent(mergeStep.data.sha)}`
+          );
+          if (gitCommitLookup.ok && typeof gitCommitLookup.data?.tree?.sha === "string") {
+            mergedTreeSha = gitCommitLookup.data.tree.sha.trim();
+          }
+        }
+        if (!mergedTreeSha) {
+          replayFailed = true;
+          break;
+        }
+        if (currentTipTreeSha && mergedTreeSha === currentTipTreeSha) {
+          continue;
+        }
+
+        const preservedMessage = buildReplayedCommitMessage(
+          entry.commit?.message,
+          entry.commit?.author
+        );
+        const linearCommitRes = await rest(`${repoBase}/git/commits`, {
+          method: "POST",
+          body: {
+            message: preservedMessage,
+            tree: mergedTreeSha,
+            parents: [currentTip],
+          },
+        });
+        if (!linearCommitRes.ok || typeof linearCommitRes.data?.sha !== "string") {
+          replayFailed = true;
+          break;
+        }
+        currentTip = linearCommitRes.data.sha.trim();
+        currentTipTreeSha = mergedTreeSha;
+        replayedCount += 1;
+      }
+    } finally {
+      await rest(`${repoBase}/git/refs/heads/${encodeRef(scratchBranch)}`, {
+        method: "DELETE",
+      }).catch(() => undefined);
+    }
+
+    if (replayFailed) return { status: "skipped" };
+
+    const latestTargetShaNow = await readTargetSha();
+    if (latestTargetShaNow && latestTargetShaNow !== initialTargetSha) {
+      if (casAttempt === 0) continue;
+      return { status: "skipped" };
+    }
+
+    const updated = await patchTargetRef(currentTip, true);
+    if (!updated) return { status: "skipped" };
+    return {
+      status: replayedCount === 0 ? "fast-forwarded" : "linear-replayed",
+      sha: currentTip,
+      replayedCount,
+    };
+  }
+
+  return { status: "skipped" };
+}
+
+async function cascadeReplayOpenWorkBranchesOntoBase({
+  repository,
+  rest,
+  devBranch,
+  newDevSha,
+  protectedMainBranch = "main",
+  releaseStem = "release",
+  hotfixStem = null,
+}) {
+  const [rawOwner = "", rawRepo = ""] = String(repository).split("/");
+  if (!rawOwner || !rawRepo || !devBranch || !newDevSha) return [];
+  const repoBase = `/repos/${encodeURIComponent(rawOwner)}/${encodeURIComponent(rawRepo)}`;
+
+  const items = [];
+  for (let page = 1; page <= 5; page += 1) {
+    const pagePath =
+      page === 1
+        ? `${repoBase}/pulls?state=open&base=${encodeURIComponent(devBranch)}&per_page=100`
+        : `${repoBase}/pulls?state=open&base=${encodeURIComponent(devBranch)}&per_page=100&page=${page}`;
+    const openPrs = await rest(pagePath);
+    if (!openPrs.ok || !Array.isArray(openPrs.data) || openPrs.data.length === 0) break;
+    items.push(...openPrs.data);
+    if (openPrs.data.length < 100) break;
+  }
+  if (items.length === 0) return [];
+
+  const relPrefix = `${releaseStem || "release"}/`;
+  const hfPrefix = hotfixStem ? `${hotfixStem}/` : "hotfix/";
+  const protectedHeads = new Set([
+    protectedMainBranch,
+    devBranch,
+    "main",
+    "dev",
+    "hotfix",
+    "release",
+    ...(hotfixStem ? [hotfixStem] : []),
+  ]);
+  const seenHeads = new Set();
+  const cascaded = [];
+  for (const pr of items) {
+    if (pr?.head?.repo?.fork === true) continue;
+    const headRepoName =
+      typeof pr?.head?.repo?.full_name === "string" ? pr.head.repo.full_name.trim() : "";
+    if (headRepoName && headRepoName.toLowerCase() !== String(repository).toLowerCase()) continue;
+    const headRef = typeof pr?.head?.ref === "string" ? pr.head.ref.trim() : "";
+    if (
+      !headRef ||
+      seenHeads.has(headRef) ||
+      protectedHeads.has(headRef) ||
+      headRef.startsWith("release/") ||
+      headRef.startsWith("hotfix/") ||
+      headRef.startsWith(relPrefix) ||
+      headRef.startsWith(hfPrefix) ||
+      headRef.startsWith("__eggy-")
+    ) {
+      continue;
+    }
+    seenHeads.add(headRef);
+    const outcome = await syncBranchOntoBaseZeroCommit({
+      repository,
+      rest,
+      baseBranch: devBranch,
+      baseSha: newDevSha,
+      targetBranch: headRef,
+      protectedMainBranch,
+      releaseStem,
+      hotfixStem,
+      allowScopedRulesetWindow: false,
+    }).catch(() => ({ status: "skipped" }));
+    if (outcome.status === "fast-forwarded" || outcome.status === "linear-replayed") {
+      cascaded.push(headRef);
+    }
+  }
+  return cascaded;
+}
+
+async function cascadeSyncActiveReleaseBranchesOntoMain({
+  repository,
+  rest,
+  mainBranch,
+  mainSha,
+  publishedTag,
+  releaseStem = "release",
+  hotfixStem = null,
+  excludePrNumber = null,
+  excludeBranch = null,
+  mainParentShas = [],
+  upsertBotComment = null,
+}) {
+  const summary = {
+    syncedReleaseBranches: [],
+    cascadedChildBranches: [],
+    versionCollisionPrs: [],
+    conflictReleaseBranches: [],
+  };
+  const [rawOwner = "", rawRepo = ""] = String(repository || "").split("/");
+  if (!rawOwner || !rawRepo || !mainBranch || !mainSha) return summary;
+  const repoBase = `/repos/${encodeURIComponent(rawOwner)}/${encodeURIComponent(rawRepo)}`;
+  const cleanReleaseStem = extractVersionedBranchStem(releaseStem, "release-branch") || "release";
+  const publishedSemver = parseSemver(publishedTag);
+  const parentSet = new Set((mainParentShas || []).filter(Boolean));
+
+  const openMainPrs = [];
+  for (let page = 1; page <= 5; page += 1) {
+    const pagePath =
+      page === 1
+        ? `${repoBase}/pulls?state=open&base=${encodeURIComponent(mainBranch)}&per_page=100`
+        : `${repoBase}/pulls?state=open&base=${encodeURIComponent(mainBranch)}&per_page=100&page=${page}`;
+    const res = await rest(pagePath);
+    if (!res.ok || !Array.isArray(res.data) || res.data.length === 0) break;
+    openMainPrs.push(...res.data);
+    if (res.data.length < 100) break;
+  }
+  if (openMainPrs.length === 0) return summary;
+
+  const seenBranches = new Set();
+  for (const pr of openMainPrs) {
+    const prNum = typeof pr?.number === "number" ? pr.number : null;
+    if (excludePrNumber !== null && prNum === excludePrNumber) continue;
+    if (typeof pr?.base?.ref === "string" && pr.base.ref !== mainBranch) continue;
+    if (pr?.head?.repo?.fork === true) continue;
+    const headRepoName =
+      typeof pr?.head?.repo?.full_name === "string" ? pr.head.repo.full_name.trim() : "";
+    if (headRepoName && headRepoName.toLowerCase() !== String(repository).toLowerCase()) continue;
+
+    const headRef = typeof pr?.head?.ref === "string" ? pr.head.ref.trim() : "";
+    const headSha = typeof pr?.head?.sha === "string" ? pr.head.sha.trim() : "";
+    if (!headRef || seenBranches.has(headRef) || headRef === excludeBranch) continue;
+    if (headSha && (headSha === mainSha || parentSet.has(headSha))) continue;
+
+    const relVer = parseReleaseBranchVersion(headRef, cleanReleaseStem);
+    if (!relVer) continue;
+    seenBranches.add(headRef);
+
+    if (publishedSemver && compareSemver(relVer.semver, publishedSemver) <= 0) {
+      if (prNum !== null) {
+        summary.versionCollisionPrs.push(prNum);
+        if (typeof upsertBotComment === "function") {
+          const suggested = `v${suggestNextPatchVersion(publishedSemver)}`;
+          await upsertBotComment(
+            prNum,
+            PR_GUARD_MARKER,
+            [
+              `⚠️ **Staged Release Version Collision (${formatInlineCode(headRef)} vs ${formatInlineCode(publishedTag)})**`,
+              "",
+              `- Release ${formatInlineCode(publishedTag)} (${formatInlineCode(mainSha.slice(0, 7))}) was just published on ${formatInlineCode(mainBranch)}, which is greater than or equal to this staged candidate (${formatInlineCode(relVer.tag)}).`,
+              `- Re-stage this candidate under a strictly higher SemVer version (e.g. ${formatInlineCode(suggested)}) before merging into ${formatInlineCode(mainBranch)}.`,
+            ].join("\n")
+          ).catch(() => undefined);
+        }
+      }
+      continue;
+    }
+
+    const syncOutcome = await syncBranchOntoBaseZeroCommit({
+      repository,
+      rest,
+      baseBranch: mainBranch,
+      baseSha: mainSha,
+      targetBranch: headRef,
+      protectedMainBranch: mainBranch,
+      releaseStem: cleanReleaseStem,
+      hotfixStem,
+      allowScopedRulesetWindow: true,
+    }).catch(() => ({ status: "skipped" }));
+
+    if (syncOutcome.status === "fast-forwarded" || syncOutcome.status === "linear-replayed") {
+      summary.syncedReleaseBranches.push(headRef);
+      if (syncOutcome.status === "linear-replayed" && syncOutcome.sha) {
+        const childCascaded = await cascadeReplayOpenWorkBranchesOntoBase({
+          repository,
+          rest,
+          devBranch: headRef,
+          newDevSha: syncOutcome.sha,
+          protectedMainBranch: mainBranch,
+          releaseStem: cleanReleaseStem,
+          hotfixStem,
+        }).catch(() => []);
+        summary.cascadedChildBranches.push(...childCascaded);
+      }
+    } else if (syncOutcome.status === "conflict") {
+      summary.conflictReleaseBranches.push(headRef);
+      if (prNum !== null && typeof upsertBotComment === "function") {
+        await upsertBotComment(
+          prNum,
+          PR_GUARD_MARKER,
+          [
+            `⚠️ **Hotfix Sync Conflict on Staged Release (${formatInlineCode(publishedTag)} → ${formatInlineCode(headRef)})**`,
+            "",
+            `- Release ${formatInlineCode(publishedTag)} (${formatInlineCode(mainSha.slice(0, 7))}) modified lines that overlap with staged changes on ${formatInlineCode(headRef)}.`,
+            `- Resolve the overlapping lines via a \`fix/*\` Pull Request targeting ${formatInlineCode(headRef)} before promoting to ${formatInlineCode(mainBranch)}.`,
+          ].join("\n")
+        ).catch(() => undefined);
+      }
+    }
+  }
+
+  return summary;
+}
+
+function extractValidatedTaskBaseFromIssueBody(rawBody, config, commitType = "fix") {
+  const text = typeof rawBody === "string" ? rawBody.slice(0, 65_536) : "";
+  const match = text.match(/<!--\s*eggy-task-base:\s*([^\s>]+)\s*-->/i);
+  if (!match?.[1]) return null;
+  let candidate;
+  try {
+    candidate = validateBranchName(match[1], "eggy-task-base");
+  } catch {
+    return null;
+  }
+  const releaseStem = getReleaseStem(config);
+  const hotfixStem = config.hotfixBranch || config.branchMatrix?.hotfixBranch || null;
+  const isAllowedStagingOrHotfix =
+    isReleaseStagingBranch(candidate, releaseStem) ||
+    Boolean(hotfixStem && (candidate === hotfixStem || isHotfixStagingBranch(candidate, hotfixStem)));
+  if (!isAllowedStagingOrHotfix) return null;
+  if (config.branchMatrix) {
+    const rule = resolveTargetBranchRule(config.branchMatrix, candidate);
+    if (rule && rule.allowedPrefixes.length > 0 && !rule.allowedPrefixes.includes(`${commitType}/`)) {
+      return null;
+    }
+  }
+  return candidate;
+}
+
+function isTrustedAuthorAssociation(association, allowedSet) {
+  if (allowedSet.has("*")) return true;
+  return allowedSet.has(String(association || "NONE").trim().toUpperCase());
+}
+
+function renderIssueBranchComment({ branchName, devBranch, issueTitle }) {
+  return [
+    `${ISSUE_BRANCH_MARKER_PREFIX}${branchName} -->`,
+    `✅ **Branch ${formatInlineCode(branchName)} ready (from ${formatInlineCode(devBranch)})**`,
+    "",
+    "```sh",
+    "git fetch origin",
+    `git checkout ${branchName}`,
+    "```",
+    "",
+    `When ready, open a Pull Request from ${formatInlineCode(branchName)} → ${formatInlineCode(devBranch)} with the exact title **${formatInlineCode(issueTitle)}** (Squash & Merge) — \`issues:\` and \`commits:\` in the PR description will be filled automatically.`,
+  ].join("\n");
+}
+
+function extractValidatedBranchFromComment(commentBody) {
+  for (const marker of extractLeadingBotMarkers(commentBody)) {
+    const match = marker.match(ISSUE_BRANCH_MARKER_LINE_RE);
+    if (!match?.[1]) continue;
+    try {
+      return validateBranchName(match[1], "existing issue branch");
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+async function resolveDevBranchRef(gh, config) {
+  const candidates = config.branchMatrix?.devCandidates || [config.devBranch, "development"];
+  for (const candidate of candidates) {
+    const res = await gh.rest(`/repos/${gh.repository}/git/ref/heads/${encodeRef(candidate)}`);
+    if (res.ok && typeof res.data?.object?.sha === "string") {
+      return { resolvedDev: candidate, sha: res.data.object.sha };
+    }
+  }
+  throw new ActionRuntimeError(
+    `Required dev branch (${candidates.map((c) => `'${c}'`).join(" or ")}) does not exist in ${gh.repository}.`
+  );
+}
+
+async function createBranchFromDev(
+  gh,
+  {
+    config,
+    issueNodeId,
+    repositoryNodeId,
+    issueNumber,
+    desiredBranch,
+    allowNumericSuffix = true,
+    explicitBaseBranch = null,
+  }
+) {
+  let resolvedDev;
+  let baseSha;
+  if (explicitBaseBranch) {
+    const explicitRes = await gh.rest(
+      `/repos/${gh.repository}/git/ref/heads/${encodeRef(explicitBaseBranch)}`
+    );
+    if (explicitRes.ok && typeof explicitRes.data?.object?.sha === "string") {
+      resolvedDev = explicitBaseBranch;
+      baseSha = explicitRes.data.object.sha;
+    }
+  }
+  if (!resolvedDev || !baseSha) {
+    const devResolved = await resolveDevBranchRef(gh, config);
+    resolvedDev = devResolved.resolvedDev;
+    baseSha = devResolved.sha;
+  }
+
+  let branchName = desiredBranch;
+  const checkExisting = await gh.rest(`/repos/${gh.repository}/git/ref/heads/${encodeRef(branchName)}`);
+  if (checkExisting.ok) {
+    if (issueNodeId) {
+      const linkedCheck = await gh.graphql(
+        `query($id: ID!) {
+          node(id: $id) {
+            ... on Issue {
+              linkedBranches(first: 10) {
+                nodes { ref { name } }
+              }
+            }
+          }
+        }`,
+        { id: issueNodeId }
+      );
+      const alreadyLinked = (linkedCheck.data?.node?.linkedBranches?.nodes || []).some(
+        (n) => n?.ref?.name === branchName
+      );
+      if (alreadyLinked) {
+        return { branchName, resolvedDev };
+      }
+    }
+    if (!allowNumericSuffix) {
+      return { branchName, resolvedDev };
+    }
+    branchName = `${desiredBranch}-${issueNumber}`;
+  }
+
+  if (issueNodeId) {
+    let repositoryId = repositoryNodeId || "";
+    if (!repositoryId) {
+      const repoQuery = await gh.graphql(
+        `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { id } }`,
+        { owner: gh.owner, name: gh.repo }
+      );
+      repositoryId = repoQuery.data?.repository?.id || "";
+    }
+    if (repositoryId) {
+      const linked = await gh.graphql(
+        `mutation($input: CreateLinkedBranchInput!) {
+          createLinkedBranch(input: $input) {
+            linkedBranch { ref { name } }
+          }
+        }`,
+        {
+          input: {
+            repositoryId,
+            issueId: issueNodeId,
+            oid: baseSha,
+            name: branchName,
+          },
+        }
+      );
+      const linkedName = linked.data?.createLinkedBranch?.linkedBranch?.ref?.name;
+      if (linked.ok && linkedName) {
+        return { branchName: validateBranchName(linkedName, "linked branch"), resolvedDev };
+      }
+    }
+  }
+
+  let created = await gh.rest(`/repos/${gh.repository}/git/refs`, {
+    method: "POST",
+    body: { ref: `refs/heads/${branchName}`, sha: baseSha },
+  });
+
+  const fallbackBranch = `${desiredBranch}-${issueNumber}`;
+  if (allowNumericSuffix && created.status === 422 && branchName !== fallbackBranch) {
+    branchName = fallbackBranch;
+    created = await gh.rest(`/repos/${gh.repository}/git/refs`, {
+      method: "POST",
+      body: { ref: `refs/heads/${branchName}`, sha: baseSha },
+    });
+  }
+
+  if (created.status !== 201) {
+    if (created.status === 422) {
+      const verifyExisting = await gh.rest(
+        `/repos/${gh.repository}/git/ref/heads/${encodeRef(branchName)}`
+      );
+      if (verifyExisting.ok && typeof verifyExisting.data?.object?.sha === "string") {
+        return { branchName, resolvedDev };
+      }
+    }
+    throw new ActionRuntimeError(
+      `Failed to create branch '${branchName}' from '${resolvedDev}' (HTTP ${created.status}).`
+    );
+  }
+  return { branchName, resolvedDev };
+}
+
+export async function runIssueMode(gh, event, config) {
+  if (event?.action && !["opened", "edited", "reopened"].includes(event.action)) {
+    console.log(`Skipping issues action '${event.action}'.`);
+    return;
+  }
+
+  const issue = event?.issue;
+  if (!issue || typeof issue.number !== "number") {
+    throw new ActionRuntimeError("Issue mode requires an 'issues' webhook event payload.");
+  }
+
+  const issueNumber = issue.number;
+  const issueTitle = issue.title || "";
+  const issueNodeId = issue.node_id || "";
+  const repositoryNodeId = event?.repository?.node_id || "";
+  const canProvisionBranch = isTrustedAuthorAssociation(
+    issue.author_association,
+    config.branchAuthorAssociations
+  );
+
+  let parsed;
+  try {
+    parsed = parseIssueOrPrTitle(issueTitle, config.allowedTypes);
+  } catch (err) {
+    await gh.upsertBotComment(
+      issueNumber,
+      ISSUE_GUARD_MARKER,
+      [
+        "⛔ **Invalid Issue Title**",
+        "",
+        sanitizeCommentText(err.message),
+        "",
+        "**Required formats:**",
+        "- Regular task: `<type>: <description>` (e.g. `chore: update md files`, `feat: add rate limit check`)",
+        "- Release task: `release: v<major>.<minor>.<patch>` (e.g. `release: v1.0.0`)",
+        "",
+        `_Rename this issue title to re-run validation${canProvisionBranch ? ` and create its branch from ${formatInlineCode(config.devBranch)} automatically` : ""}._`,
+      ].join("\n")
+    );
+    throw new ActionRuntimeError(err.message);
+  }
+
+  if (parsed.kind === "release") {
+    if (!canProvisionBranch) {
+      const msg = "Only repository maintainers/collaborators may open 'release: v<version>' issues.";
+      await gh.upsertBotComment(issueNumber, ISSUE_GUARD_MARKER, `⛔ **Release Issue Blocked**\n\n${msg}`);
+      const closeRes = await gh.rest(`/repos/${gh.repository}/issues/${issueNumber}`, {
+        method: "PATCH",
+        body: { state: "closed", state_reason: "not_planned" },
+      });
+      if (!closeRes.ok) {
+        logWarning(`Could not auto-close unauthorized release Issue #${issueNumber} (HTTP ${closeRes.status}).`);
+      }
+      throw new ActionRuntimeError(msg);
+    }
+
+    const tags = await gh.listAllTags();
+    const latest = findLatestVersion(tags);
+    if (latest && compareSemver(parsed.semver, latest) <= 0) {
+      const suggested = suggestNextPatchVersion(latest);
+      const msg = `Release version v${parsed.version} must be strictly higher than existing release v${latest.version}. Rename this issue to e.g. "release: v${suggested}".`;
+      await gh.upsertBotComment(issueNumber, ISSUE_GUARD_MARKER, `⛔ **Release Issue Blocked**\n\n${msg}`);
+      throw new ActionRuntimeError(msg);
+    }
+
+    const rawIssueBody = typeof issue.body === "string" ? issue.body : "";
+    const isHotfixReleaseIssue =
+      /<!--\s*eggy-release-source:\s*hotfix\b/i.test(rawIssueBody) ||
+      /\bhotfix\s*->\s*main\b/i.test(rawIssueBody);
+
+    if (isHotfixReleaseIssue) {
+      setOutput("branch", config.hotfixBranch || "hotfix");
+      await gh.upsertBotComment(
+        issueNumber,
+        ISSUE_GUARD_MARKER,
+        [
+          `✅ **Hotfix Release Issue Validated (\`${parsed.title}\`)**`,
+          "",
+          `- Hotfix branches are cut strictly from \`${config.mainBranch}\` (never \`${config.devBranch}\`) and merge into \`${config.mainBranch}\` via **Signed Merge Commit**.`,
+          `- Run \`eggy production\` (or comment \`/production\` / \`/release\` on the Pull Request) once CI & CodeRabbit checks pass.`,
+        ].join("\n")
+      );
+      return;
+    }
+
+    const releaseStem = getReleaseStem(config);
+    const desiredReleaseBranch = `${releaseStem}/${parsed.tag}`;
+    const { branchName: releaseBranchName, resolvedDev: releaseSourceDev } =
+      await createBranchFromDev(gh, {
+        config,
+        issueNodeId,
+        repositoryNodeId,
+        issueNumber,
+        desiredBranch: desiredReleaseBranch,
+        allowNumericSuffix: false,
+      });
+    setOutput("branch", releaseBranchName);
+    const compareUrl = `${gh.repoWebUrl}/compare/${encodeURIComponent(config.mainBranch)}...${encodeURIComponent(releaseBranchName)}?expand=1&title=${encodeURIComponent(parsed.title)}`;
+    await gh.upsertBotComment(
+      issueNumber,
+      ISSUE_GUARD_MARKER,
+      [
+        `✅ **Release Issue Validated & Branch \`${releaseBranchName}\` Ready (from \`${releaseSourceDev}\`)**`,
+        "",
+        `- Open the release Pull Request from \`${releaseBranchName}\` → \`${config.mainBranch}\` named **\`${parsed.title}\`**: [Create Release PR](${compareUrl})`,
+        `- \`issues:\` and \`commits:\` will be populated automatically; deploy \`${releaseStem}/v*\` to UAT/staging if needed (use \`eggy task fix "<title>" --release\` for UAT fixes), then run \`eggy production\` or comment \`/production\` (or \`/release\`) on the Pull Request once checks pass so the release bot merges it as a Verified merge commit.`,
+        ...(latest && parsed.semver.major > latest.major
+          ? [`- ⚠️ Major version bump (\`v${latest.version}\` → \`${parsed.tag}\`): include \`BREAKING CHANGE: ...\` at the top of the PR description.`]
+          : []),
+      ].join("\n")
+    );
+    return;
+  }
+
+  const requestedTaskBase = extractValidatedTaskBaseFromIssueBody(issue.body, config, parsed.type);
+
+  if (!canProvisionBranch) {
+    await gh.upsertBotComment(
+      issueNumber,
+      ISSUE_GUARD_MARKER,
+      [
+        "✅ **Issue Title Validated**",
+        "",
+        `Automatic in-repository branch creation from ${formatInlineCode(config.devBranch)} is restricted to repository collaborators. External contributors may fork ${formatInlineCode(config.devBranch)} into ${formatInlineCode(parsed.branchName)} and open a Pull Request targeting ${formatInlineCode(config.devBranch)} titled **${formatInlineCode(parsed.title)}** with \`Closes #${issueNumber}\`.`,
+      ].join("\n")
+    );
+    console.log(
+      `Validated Issue #${issueNumber}; skipped in-repo branch creation for author_association='${issue.author_association || "NONE"}'.`
+    );
+    return;
+  }
+
+  const existingBranchComment = await gh.findCommentWithMarker(issueNumber, ISSUE_BRANCH_MARKER_PREFIX);
+  const existingBranch = existingBranchComment
+    ? extractValidatedBranchFromComment(existingBranchComment.body)
+    : null;
+  if (existingBranch) {
+    setOutput("branch", existingBranch);
+    await gh.upsertBotComment(
+      issueNumber,
+      ISSUE_GUARD_MARKER,
+      renderIssueBranchComment({
+        branchName: existingBranch,
+        devBranch: requestedTaskBase || config.devBranch,
+        issueTitle: parsed.title,
+      })
+    );
+    console.log(
+      `Issue #${issueNumber} already has branch '${existingBranch}'; updated instructions for current title.`
+    );
+    return;
+  }
+
+  const { branchName, resolvedDev } = await createBranchFromDev(gh, {
+    config,
+    issueNodeId,
+    repositoryNodeId,
+    issueNumber,
+    desiredBranch: parsed.branchName,
+    explicitBaseBranch: requestedTaskBase,
+  });
+
+  setOutput("branch", branchName);
+  await gh.upsertBotComment(
+    issueNumber,
+    ISSUE_GUARD_MARKER,
+    renderIssueBranchComment({
+      branchName,
+      devBranch: resolvedDev,
+      issueTitle: parsed.title,
+    })
+  );
+  console.log(`Created branch '${branchName}' from '${resolvedDev}' for Issue #${issueNumber}.`);
+}
+
+async function findOpenIssuesByExactTitle(
+  gh,
+  targetTitle,
+  headRef,
+  { trustedAssociations = null, requireTrusted = false } = {}
+) {
+  const wanted = String(targetTitle ?? "").trim();
+  if (!wanted) return [];
+
+  let matches = [];
+  for (let page = 1; page <= 10; page += 1) {
+    const res = await gh.rest(`/repos/${gh.repository}/issues?state=open&per_page=100&page=${page}`);
+    if (!res.ok || !Array.isArray(res.data)) {
+      throw new ActionRuntimeError(`Failed to search open issues (HTTP ${res.status}).`);
+    }
+    if (res.data.length === 0) break;
+    for (const item of res.data) {
+      if (item?.pull_request) continue;
+      if (String(item?.title || "").trim() === wanted) {
+        matches.push({
+          number: item.number,
+          title: item.title || "",
+          state: typeof item.state === "string" ? item.state : "open",
+          authorAssociation:
+            typeof item.author_association === "string" ? item.author_association : undefined,
+          isPullRequest: false,
+        });
+      }
+    }
+    if (res.data.length < 100) break;
+  }
+
+  if (requireTrusted && trustedAssociations && !trustedAssociations.has("*")) {
+    matches = matches.filter(
+      (m) => !m.authorAssociation || isTrustedAuthorAssociation(m.authorAssociation, trustedAssociations)
+    );
+  }
+
+  if (matches.length > 1 && headRef) {
+    const suffixMatch = String(headRef).match(/-(\d+)$/);
+    if (suffixMatch) {
+      const bySuffix = matches.find((m) => m.number === Number(suffixMatch[1]));
+      if (bySuffix) return [bySuffix];
+    }
+  }
+
+  if (matches.length > 1 && trustedAssociations && !trustedAssociations.has("*")) {
+    const trustedOnly = matches.filter(
+      (m) => !m.authorAssociation || isTrustedAuthorAssociation(m.authorAssociation, trustedAssociations)
+    );
+    if (trustedOnly.length === 1) return trustedOnly;
+  }
+
+  return matches;
+}
+
+async function findConflictingOpenPrs(gh, { currentPrNumber, issueNumber, issueTitle }) {
+  const conflicts = [];
+  const wantedTitle = String(issueTitle ?? "").trim();
+
+  for (let page = 1; page <= 10; page += 1) {
+    const res = await gh.rest(`/repos/${gh.repository}/pulls?state=open&per_page=100&page=${page}`);
+    if (!res.ok || !Array.isArray(res.data)) {
+      throw new ActionRuntimeError(`Failed to list open Pull Requests (HTTP ${res.status}).`);
+    }
+    if (res.data.length === 0) break;
+    for (const other of res.data) {
+      if (typeof other?.number !== "number" || other.number === currentPrNumber) continue;
+      const otherIssues = extractLinkedIssueNumbers(other.body || "");
+      const claimsSameIssue =
+        otherIssues.includes(issueNumber) ||
+        (otherIssues.length === 0 && wantedTitle && String(other.title || "").trim() === wantedTitle);
+      if (claimsSameIssue) {
+        conflicts.push(`#${other.number}`);
+      }
+    }
+    if (res.data.length < 100) break;
+  }
+
+  return conflicts;
+}
+
+async function findBlockingActiveIntegrationPr(
+  gh,
+  { baseBranch, mainBranch, currentPrNumber, currentPrDraft = false, lockMode = "all", action }
+) {
+  const others = [];
+
+  for (let page = 1; page <= 10; page += 1) {
+    const res = await gh.rest(
+      `/repos/${gh.repository}/pulls?state=open&base=${encodeURIComponent(baseBranch)}&per_page=100&page=${page}`
+    );
+    if (!res.ok || !Array.isArray(res.data)) {
+      throw new ActionRuntimeError(
+        `Failed to inspect open Pull Requests on '${baseBranch}' (HTTP ${res.status}).`
+      );
+    }
+    if (res.data.length === 0) break;
+    for (const item of res.data) {
+      if (typeof item?.number !== "number" || item.number === currentPrNumber) continue;
+      if (typeof item?.base?.ref === "string" && item.base.ref !== baseBranch) continue;
+      others.push({
+        number: item.number,
+        title: typeof item.title === "string" ? item.title.trim() : "",
+        headRef: typeof item?.head?.ref === "string" ? item.head.ref : "",
+        draft: Boolean(item.draft),
+      });
+    }
+    if (res.data.length < 100) break;
+  }
+
+  if (others.length === 0) return null;
+
+  // Draft Tier-3 conflict-alert PRs (`draft && headRef === mainBranch`) must NEVER block `fix/* -> dev` conflict-resolution PRs!
+  const eligibleBlockers = others.filter((p) => !(p.draft && p.headRef === mainBranch));
+  if (eligibleBlockers.length === 0) return null;
+
+  const prioritySyncPr = eligibleBlockers.find(
+    (p) => !p.draft && (p.headRef === mainBranch || p.headRef.startsWith("chore/sync-"))
+  );
+  if (prioritySyncPr) return prioritySyncPr;
+
+  if (lockMode === "off") return null;
+  if (lockMode === "ready-only" && currentPrDraft) return null;
+
+  const blockingPool =
+    lockMode === "ready-only" ? eligibleBlockers.filter((p) => !p.draft) : eligibleBlockers;
+  if (blockingPool.length === 0) return null;
+
+  blockingPool.sort((a, b) => a.number - b.number);
+
+  if (action === "opened" || action === "reopened" || action === "ready_for_review") {
+    return blockingPool[0];
+  }
+  return blockingPool.find((p) => p.number < currentPrNumber) || null;
+}
+
+function isLockedIntegrationOrHotfixTarget(baseRef, config, matrix) {
+  const releaseStem = getReleaseStem(config);
+  const hotfixStem = config.hotfixBranch || matrix?.hotfixBranch || null;
+  return (
+    baseRef === config.devBranch ||
+    (Array.isArray(matrix?.devCandidates) && matrix.devCandidates.includes(baseRef)) ||
+    Boolean(hotfixStem && (baseRef === hotfixStem || isHotfixStagingBranch(baseRef, hotfixStem))) ||
+    isReleaseStagingBranch(baseRef, releaseStem)
+  );
+}
+
+function isPriorityMainToDevSyncPr({ headRef, baseRef, isSameRepo, config, matrix }) {
+  if (!isSameRepo) return false;
+  const isDevBase =
+    baseRef === config.devBranch ||
+    (Array.isArray(matrix?.devCandidates) && matrix.devCandidates.includes(baseRef));
+  return isDevBase && (headRef === config.mainBranch || headRef.startsWith("chore/sync-"));
+}
+
+async function fetchPullRequestCommits(gh, prNumber) {
+  const all = [];
+  for (let page = 1; page <= 10; page += 1) {
+    const res = await gh.rest(`/repos/${gh.repository}/pulls/${prNumber}/commits?per_page=100&page=${page}`);
+    if (!res.ok || !Array.isArray(res.data)) {
+      throw new ActionRuntimeError(`Failed to fetch commits for PR #${prNumber} (HTTP ${res.status}).`);
+    }
+    if (res.data.length === 0) break;
+    for (const item of res.data) {
+      all.push({
+        sha: item.sha || "",
+        message: item.commit?.message || "",
+        parentCount: item.parents?.length ?? 1,
+      });
+    }
+    if (res.data.length < 100) break;
+  }
+
+  const nonMerge = all.filter((c) => c.parentCount <= 1);
+  return nonMerge.length > 0 ? nonMerge : all;
+}
+
+export async function runPrValidateMode(gh, event, config) {
+  const pr = event?.pull_request;
+  if (!pr || typeof pr.number !== "number") {
+    throw new ActionRuntimeError("pr-validate mode requires a 'pull_request' event payload.");
+  }
+
+  const prNumber = pr.number;
+  const prTitle = pr.title || "";
+  let effectivePrBody = pr.body || "";
+  const baseRef = pr.base?.ref || "";
+  const headRef = pr.head?.ref || "";
+  const isSameRepo = pr.head?.repo?.full_name === pr.base?.repo?.full_name;
+  const authorLogin = pr.user?.login || "";
+  const authorType = pr.user?.type === "Bot" ? "Bot" : "User";
+  const matrix =
+    config.branchMatrix ||
+    buildBranchMatrix({
+      mainBranch: config.mainBranch,
+      devBranch: config.devBranch,
+      hotfixBranch: config.hotfixBranch,
+      allowedTypes: config.allowedTypes,
+    });
+  const targetRule = resolveTargetBranchRule(matrix, baseRef);
+  const isLockedQueueTarget = isLockedIntegrationOrHotfixTarget(baseRef, config, matrix);
+  const isPrioritySync = isPriorityMainToDevSyncPr({
+    headRef,
+    baseRef,
+    isSameRepo,
+    config,
+    matrix,
+  });
+
+  if (isLockedQueueTarget && !isPrioritySync) {
+    const resolvedLockMode =
+      config.devQueueLock || (config.accountType === "organization" ? "ready-only" : "all");
+    const blockingPr = await findBlockingActiveIntegrationPr(gh, {
+      baseBranch: baseRef,
+      mainBranch: config.mainBranch,
+      currentPrNumber: prNumber,
+      currentPrDraft: Boolean(pr.draft),
+      lockMode: resolvedLockMode,
+      action: String(event?.action || ""),
+    });
+    if (blockingPr) {
+      const lockMsg = `Target branch '${baseRef}' is currently locked while Pull Request #${blockingPr.number}${blockingPr.title ? ` ("${sanitizeCommentText(blockingPr.title)}")` : ""} is still being processed. Only 1 active Pull Request may be processed and squash-merged into '${baseRef}' at a time.`;
+      await gh.upsertBotComment(
+        prNumber,
+        PR_GUARD_MARKER,
+        [
+          `🔒 **Pull Request Queued — Target Branch \`${baseRef}\` Is Currently Locked**`,
+          "",
+          `- ${lockMsg}`,
+          `- This Pull Request remains open (preserving Dependabot updates & preview deployments) and its \`validate\` check will automatically unlock once Pull Request #${blockingPr.number} merges or closes.`,
+          `- Before merging, ensure your branch is synced with latest \`origin/${baseRef}\` (e.g. via \`eggy push\`).`,
+        ].join("\n")
+      );
+      throw new ActionRuntimeError(lockMsg);
+    }
+  }
+  const isTrustedBot = Boolean(
+    targetRule &&
+      matchTrustedBotRule({
+        headRef,
+        authorLogin,
+        authorType,
+        isSameRepo,
+        botRules: targetRule.allowedBots,
+      })
+  );
+
+  let linkedIssues = [];
+  let conflictingOpenPrs = [];
+  const isReleaseTarget =
+    targetRule?.kind === "release" || /^release:\s+v/i.test(String(prTitle).trim());
+
+  if (!isTrustedBot) {
+    const freshPrRes = await gh.rest(`/repos/${gh.repository}/pulls/${prNumber}`);
+    if (freshPrRes.ok && typeof freshPrRes.data?.body === "string") {
+      effectivePrBody = freshPrRes.data.body;
+    }
+
+    const issueNumbers = extractLinkedIssueNumbers(effectivePrBody);
+    if (issueNumbers.length > 0) {
+      for (const num of issueNumbers) {
+        const res = await gh.rest(`/repos/${gh.repository}/issues/${num}`);
+        if (!res.ok || !res.data) {
+          linkedIssues.push({ number: num, title: "", isPullRequest: false, missing: true });
+          continue;
+        }
+        linkedIssues.push({
+          number: num,
+          title: res.data.title || "",
+          state: typeof res.data.state === "string" ? res.data.state : "open",
+          authorAssociation:
+            typeof res.data.author_association === "string"
+              ? res.data.author_association
+              : undefined,
+          isPullRequest: Boolean(res.data.pull_request),
+        });
+      }
+    } else {
+      linkedIssues = await findOpenIssuesByExactTitle(gh, prTitle, headRef, {
+        trustedAssociations: config.branchAuthorAssociations,
+        requireTrusted: isReleaseTarget,
+      });
+    }
+
+    const missing = linkedIssues.filter((i) => i.missing);
+    if (missing.length > 0) {
+      const msg = `Linked issue(s) not found in ${gh.repository}: ${missing.map((i) => `#${i.number}`).join(", ")}.`;
+      await gh.upsertBotComment(prNumber, PR_GUARD_MARKER, `⛔ **Pull Request Blocked**\n\n- ${msg}`);
+      throw new ActionRuntimeError(msg);
+    }
+
+    if (
+      linkedIssues.length === 1 &&
+      !linkedIssues[0].missing &&
+      !linkedIssues[0].isPullRequest &&
+      String(linkedIssues[0].title || "").trim() !== String(prTitle || "").trim()
+    ) {
+      const rebound = await findOpenIssuesByExactTitle(gh, prTitle, headRef, {
+        trustedAssociations: config.branchAuthorAssociations,
+        requireTrusted: isReleaseTarget,
+      });
+      if (rebound.length === 1) {
+        linkedIssues = rebound;
+      }
+    }
+
+    if (
+      linkedIssues.length === 1 &&
+      !linkedIssues[0].isPullRequest &&
+      String(linkedIssues[0].state || "open").toLowerCase() === "open"
+    ) {
+      conflictingOpenPrs = await findConflictingOpenPrs(gh, {
+        currentPrNumber: prNumber,
+        issueNumber: linkedIssues[0].number,
+        issueTitle: linkedIssues[0].title,
+      });
+
+      if (conflictingOpenPrs.length === 0) {
+        const prCommits = await fetchPullRequestCommits(gh, prNumber);
+        const generatedBody = buildPrDescription({
+          issue: linkedIssues[0],
+          commits: prCommits,
+          existingBody: effectivePrBody,
+          isRelease: isReleaseTarget,
+        });
+
+        if (generatedBody && generatedBody.trim() !== String(effectivePrBody).trim()) {
+          const updateRes = await gh.rest(`/repos/${gh.repository}/pulls/${prNumber}`, {
+            method: "PATCH",
+            body: { body: generatedBody },
+          });
+          if (updateRes.ok) {
+            console.log(
+              `Auto-populated PR #${prNumber} description with Issue #${linkedIssues[0].number} and ${prCommits.length} commit(s).`
+            );
+          } else if (updateRes.status === 403) {
+            logWarning(
+              `Skipping PR #${prNumber} description auto-fill (read-only token on fork Pull Request).`
+            );
+          } else {
+            logWarning(`Could not update PR #${prNumber} description (HTTP ${updateRes.status}).`);
+          }
+          effectivePrBody = generatedBody;
+        }
+      }
+    }
+  }
+
+  const existingTagNames = targetRule?.kind === "release" ? await gh.listAllTags() : [];
+  const result = validatePullRequest({
+    prTitle,
+    prBody: effectivePrBody,
+    baseRef,
+    headRef,
+    mainBranch: config.mainBranch,
+    devBranch: config.devBranch,
+    releaseBranch: config.releaseBranch,
+    hotfixBranch: config.hotfixBranch,
+    allowedTypes: config.allowedTypes,
+    branchMatrix: matrix,
+    isSameRepo,
+    authorLogin,
+    authorType,
+    linkedIssues,
+    existingTagNames,
+    allowedIssueAuthorAssociations: config.branchAuthorAssociations,
+  });
+
+  if (conflictingOpenPrs.length > 0 && linkedIssues.length === 1) {
+    result.ok = false;
+    result.errors.push(
+      `Issue #${linkedIssues[0].number} is already linked to open Pull Request ${conflictingOpenPrs.join(", ")} (1 Issue = 1 PR).`
+    );
+  }
+
+  if (!result.ok) {
+    await gh.upsertBotComment(
+      prNumber,
+      PR_GUARD_MARKER,
+      [
+        "⛔ **Pull Request Governance Check Failed**",
+        "",
+        ...result.errors.map((e) => `- ${sanitizeCommentText(e)}`),
+        "",
+        "_Update the Pull Request title/description to automatically re-run this check._",
+      ].join("\n")
+    );
+    throw new ActionRuntimeError(result.errors.join(" | "));
+  }
+
+  const priorComment = await gh.findCommentWithMarker(prNumber, PR_GUARD_MARKER);
+  if (priorComment && (priorComment.body.includes("⛔") || priorComment.body.includes("🔒"))) {
+    await gh.upsertBotComment(prNumber, PR_GUARD_MARKER, "✅ **All Pull Request governance checks passed.**");
+  }
+  console.log(`PR #${prNumber} passed all GitOps governance checks.`);
+}
+
+async function revalidateNextQueuedPrInAction(gh, config, baseBranch, closedPrNumber) {
+  if (!config || !baseBranch) return;
+  const openItems = [];
+  for (let page = 1; page <= 10; page += 1) {
+    const res = await gh.rest(
+      `/repos/${gh.repository}/pulls?state=open&base=${encodeURIComponent(baseBranch)}&sort=created&direction=asc&per_page=100&page=${page}`
+    );
+    if (!res.ok || !Array.isArray(res.data) || res.data.length === 0) break;
+    openItems.push(...res.data);
+    if (res.data.length < 100) break;
+  }
+  if (openItems.length === 0) return;
+
+  const candidates = openItems
+    .filter(
+      (item) =>
+        typeof item?.number === "number" &&
+        item.number !== closedPrNumber &&
+        !(Boolean(item.draft) && String(item.head?.ref || "") === config.mainBranch)
+    )
+    .sort((a, b) => {
+      const aHead = String(a.head?.ref || "");
+      const bHead = String(b.head?.ref || "");
+      const aPrio =
+        !a.draft && (aHead === config.mainBranch || aHead.startsWith("chore/sync-")) ? 0 : 1;
+      const bPrio =
+        !b.draft && (bHead === config.mainBranch || bHead.startsWith("chore/sync-")) ? 0 : 1;
+      if (aPrio !== bPrio) return aPrio - bPrio;
+      return Number(a.number) - Number(b.number);
+    });
+
+  const nextItem = candidates[0];
+  if (!nextItem || typeof nextItem.number !== "number") return;
+
+  const fullRes = await gh.rest(`/repos/${gh.repository}/pulls/${nextItem.number}`);
+  const prPayload = fullRes.ok && fullRes.data ? fullRes.data : nextItem;
+  try {
+    await runPrValidateMode(gh, { action: "synchronize", pull_request: prPayload }, config);
+    const nextHeadSha = String(prPayload.head?.sha || "");
+    if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(nextHeadSha)) {
+      await gh.rest(`/repos/${gh.repository}/check-runs`, {
+        method: "POST",
+        body: {
+          name: "validate",
+          head_sha: nextHeadSha,
+          status: "completed",
+          conclusion: "success",
+          output: {
+            title: "All Pull Request governance checks passed",
+            summary: `Unlocked and validated PR #${nextItem.number} after PR #${closedPrNumber} closed.`,
+          },
+        },
+      });
+    }
+    console.log(`Unlocked and re-validated queued PR #${nextItem.number} on '${baseBranch}'.`);
+  } catch (err) {
+    logWarning(`Queued PR #${nextItem.number} re-validation failed: ${err?.message || err}`);
+  }
+}
+
+export async function runPrCloseMode(gh, event, config = null) {
+  const pr = event?.pull_request;
+  if (!pr) {
+    console.log("Missing pull_request payload; nothing to close.");
+    return;
+  }
+
+  const unlockNextIfNeeded = async () => {
+    if (!config) return;
+    const closedBaseRef = String(pr.base?.ref || "");
+    if (isLockedIntegrationOrHotfixTarget(closedBaseRef, config, config.branchMatrix)) {
+      await revalidateNextQueuedPrInAction(gh, config, closedBaseRef, pr.number);
+    }
+  };
+
+  if (!pr.merged) {
+    console.log("Pull Request was not merged; checking queued PRs to unlock.");
+    await unlockNextIfNeeded();
+    return;
+  }
+  if (pr.user?.type === "Bot") {
+    console.log("Bot Pull Request merged; skipping issue auto-close.");
+    await unlockNextIfNeeded();
+    return;
+  }
+
+  const issueNumbers = extractLinkedIssueNumbers(pr.body || "");
+  if (issueNumbers.length === 0) {
+    console.log("No linked issue found in merged PR; nothing to close.");
+    await unlockNextIfNeeded();
+    return;
+  }
+  if (issueNumbers.length > 1) {
+    logWarning(
+      `Merged PR #${pr.number} references multiple issues (${issueNumbers.map((n) => `#${n}`).join(", ")}); skipping auto-close to enforce 1 PR = 1 Issue.`
+    );
+    await unlockNextIfNeeded();
+    return;
+  }
+
+  const num = issueNumbers[0];
+  const issueRes = await gh.rest(`/repos/${gh.repository}/issues/${num}`);
+  if (!issueRes.ok || !issueRes.data || issueRes.data.pull_request) {
+    logWarning(`Could not load linked Issue #${num} (HTTP ${issueRes.status}); skipping auto-close.`);
+    await unlockNextIfNeeded();
+    return;
+  }
+
+  const prTitle = String(pr.title || "").trim();
+  const issueTitle = String(issueRes.data.title || "").trim();
+  if (prTitle !== issueTitle) {
+    logWarning(
+      `Skipping auto-close of Issue #${num}: title "${issueTitle}" does not match merged PR #${pr.number} title "${prTitle}".`
+    );
+    await unlockNextIfNeeded();
+    return;
+  }
+
+  if (issueRes.data.state === "closed") {
+    console.log(`Linked Issue #${num} is already closed.`);
+    await unlockNextIfNeeded();
+    return;
+  }
+
+  const closeRes = await gh.rest(`/repos/${gh.repository}/issues/${num}`, {
+    method: "PATCH",
+    body: { state: "closed", state_reason: "completed" },
+  });
+  if (closeRes.ok) {
+    console.log(`Closed linked Issue #${num} after merging PR #${pr.number}.`);
+  } else {
+    logWarning(`Could not close Issue #${num}: HTTP ${closeRes.status}.`);
+  }
+  await unlockNextIfNeeded();
+}
+
+async function verifyReleaseHeadChecks(gh, prNumber, headSha, requiredChecks = []) {
+  const allCheckRuns = [];
+  for (let page = 1; page <= 10; page += 1) {
+    const checksRes = await gh.rest(
+      `/repos/${gh.repository}/commits/${headSha}/check-runs?per_page=100&page=${page}`
+    );
+    if (!checksRes.ok || !Array.isArray(checksRes.data?.check_runs)) {
+      throw new ActionRuntimeError(
+        `Failed to verify CI check-runs for ${headSha} (HTTP ${checksRes.status}).`
+      );
+    }
+    allCheckRuns.push(...checksRes.data.check_runs);
+    if (checksRes.data.check_runs.length < 100) break;
+  }
+
+  const statusRes = await gh.rest(`/repos/${gh.repository}/commits/${headSha}/status`);
+  if (!statusRes.ok || !statusRes.data || typeof statusRes.data !== "object") {
+    throw new ActionRuntimeError(
+      `Failed to verify commit statuses for ${headSha} (HTTP ${statusRes.status}).`
+    );
+  }
+
+  const failingOrPendingNames = [];
+  const passingNames = new Set();
+
+  for (const run of allCheckRuns) {
+    const name = String(run?.name || "check");
+    if (name === "merge-release") continue;
+    const conclusion = String(run?.conclusion || "");
+    if (run?.status !== "completed" || !["success", "skipped", "neutral"].includes(conclusion)) {
+      failingOrPendingNames.push(name);
+    } else if (conclusion === "success") {
+      passingNames.add(name);
+    }
+  }
+
+  const seenContexts = new Set();
+  const rawStatuses = Array.isArray(statusRes.data.statuses) ? statusRes.data.statuses : [];
+  for (const item of rawStatuses) {
+    const context = String(item?.context || "status");
+    if (seenContexts.has(context)) continue;
+    seenContexts.add(context);
+    const state = String(item?.state || "");
+    if (state === "success") {
+      passingNames.add(context);
+    } else {
+      failingOrPendingNames.push(context);
+    }
+  }
+
+  if (failingOrPendingNames.length > 0) {
+    const uniqueNames = [...new Set(failingOrPendingNames)].map((n) => formatInlineCode(n)).join(", ");
+    const msg = `Cannot merge release while CI checks are pending or failing: ${uniqueNames}.`;
+    await gh.upsertBotComment(prNumber, PR_GUARD_MARKER, `⏳ **Release Merge Pending Checks**\n\n- ${msg}`);
+    throw new ActionRuntimeError(msg);
+  }
+
+  if (passingNames.size === 0) {
+    const msg = `Cannot merge release: no passing CI checks were found on ${headSha.slice(0, 7)}. Wait for CI checks to run and pass before commenting '/release'.`;
+    await gh.upsertBotComment(prNumber, PR_GUARD_MARKER, `⏳ **Release Merge Pending Checks**\n\n- ${msg}`);
+    throw new ActionRuntimeError(msg);
+  }
+
+  const missingRequired = (requiredChecks || []).filter((name) => !passingNames.has(name));
+  if (missingRequired.length > 0) {
+    const names = missingRequired.map((n) => formatInlineCode(n)).join(", ");
+    const msg = `Cannot merge release: required CI check(s) have not succeeded: ${names}.`;
+    await gh.upsertBotComment(prNumber, PR_GUARD_MARKER, `⏳ **Release Merge Pending Checks**\n\n- ${msg}`);
+    throw new ActionRuntimeError(msg);
+  }
+}
+
+export async function runPrMergeMode(gh, event, config) {
+  if (event?.action && event.action !== "created") {
+    console.log(`Skipping issue_comment action '${event.action}'.`);
+    return;
+  }
+  if (!event?.issue?.pull_request || typeof event.issue.number !== "number") {
+    console.log("Comment is not on a Pull Request; nothing to merge.");
+    return;
+  }
+
+  const prNumber = event.issue.number;
+  const rawComment = String(event?.comment?.body || "").trim();
+  const isSyncDevCommand = /^\/sync-dev(?:\s|$)/i.test(rawComment);
+  const isReleaseCommand = /^\/(?:release|production)(?:\s|$)/i.test(rawComment);
+  if (!isReleaseCommand && !isSyncDevCommand) {
+    console.log("Comment is not a '/release', '/production', or '/sync-dev' command; skipping.");
+    return;
+  }
+
+  const commenter = String(event?.comment?.user?.login || "").trim();
+  const association = event?.comment?.author_association || "NONE";
+  if (!commenter || !isTrustedAuthorAssociation(association, config.branchAuthorAssociations)) {
+    throw new ActionRuntimeError(
+      `User '${commenter || "unknown"}' (association '${association}') is not authorized to run '${isSyncDevCommand ? "/sync-dev" : "/release"}'.`
+    );
+  }
+
+  const permRes = await gh.rest(
+    `/repos/${gh.repository}/collaborators/${encodeURIComponent(commenter)}/permission`
+  );
+  const permLevel = String(permRes.data?.permission || "");
+  if (!permRes.ok || !["admin", "maintain", "write"].includes(permLevel)) {
+    throw new ActionRuntimeError(
+      `User '${commenter}' lacks repository write/admin permission required to merge.`
+    );
+  }
+
+  const prRes = await gh.rest(`/repos/${gh.repository}/pulls/${prNumber}`);
+  if (!prRes.ok || !prRes.data) {
+    throw new ActionRuntimeError(`Failed to load Pull Request #${prNumber} (HTTP ${prRes.status}).`);
+  }
+
+  const pr = prRes.data;
+  if (pr.state !== "open" || (!isSyncDevCommand && pr.draft)) {
+    throw new ActionRuntimeError(`Pull Request #${prNumber} must be open and non-draft to merge.`);
+  }
+
+  const baseRef = pr.base?.ref || "";
+  const headRef = pr.head?.ref || "";
+  const headSha = pr.head?.sha || "";
+
+  if (isSyncDevCommand) {
+    const isSameRepoSync = pr.head?.repo?.full_name === pr.base?.repo?.full_name;
+    if (
+      baseRef !== config.devBranch ||
+      !isSameRepoSync ||
+      (headRef !== config.mainBranch && !headRef.startsWith("chore/sync-"))
+    ) {
+      throw new ActionRuntimeError(
+        `'/sync-dev' may only sync same-repository '${config.mainBranch}' or 'chore/sync-*' Pull Requests targeting '${config.devBranch}'.`
+      );
+    }
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(headSha)) {
+      throw new ActionRuntimeError(`Invalid head SHA on Pull Request #${prNumber}.`);
+    }
+    const mainRefRes = await gh.rest(`/repos/${gh.repository}/git/ref/heads/${encodeRef(config.mainBranch)}`);
+    const mainSha = String(mainRefRes.data?.object?.sha || "");
+    if (!mainRefRes.ok || !mainSha) {
+      throw new ActionRuntimeError(`Failed to resolve '${config.mainBranch}' branch SHA (HTTP ${mainRefRes.status}).`);
+    }
+    if (mainSha !== headSha) {
+      const cmpMain = await gh.rest(
+        `/repos/${gh.repository}/compare/${encodeURIComponent(config.mainBranch)}...${encodeURIComponent(headSha)}`
+      );
+      if (!cmpMain.ok || Number(cmpMain.data?.behind_by ?? -1) !== 0) {
+        const msg = `Sync branch '${headRef}' (${headSha.slice(0, 7)}) does not contain latest '${config.mainBranch}' (${mainSha.slice(0, 7)}). Sync latest '${config.mainBranch}' first so 100% of '${config.mainBranch}' commit hashes are preserved in '${config.devBranch}'.`;
+        await gh.upsertBotComment(prNumber, PR_GUARD_MARKER, `⛔ **Sync Blocked**\n\n- ${msg}`);
+        throw new ActionRuntimeError(msg);
+      }
+    }
+
+    if (headRef !== config.mainBranch) {
+      await verifyReleaseHeadChecks(gh, prNumber, headSha, config.requiredChecks);
+    }
+
+    const releaseStem = getReleaseStem(config);
+    const syncSourceBranch = headRef === config.mainBranch ? config.mainBranch : headRef;
+    const syncSourceSha = headRef === config.mainBranch ? mainSha : headSha;
+    const syncRes = await syncBranchOntoBaseZeroCommit({
+      repository: gh.repository,
+      rest: gh.rest,
+      baseBranch: syncSourceBranch,
+      baseSha: syncSourceSha,
+      targetBranch: config.devBranch,
+      protectedMainBranch: config.mainBranch,
+      releaseStem,
+      hotfixStem: config.hotfixBranch,
+      allowScopedRulesetWindow: true,
+    });
+
+    if (syncRes.status === "conflict") {
+      const msg = `Line-level conflict remains between '${syncSourceBranch}' (${syncSourceSha.slice(0, 7)}) and '${config.devBranch}' at commit ${(syncRes.conflictCommitSha || "").slice(0, 7)}. Resolve overlapping lines via 'eggy sync' or a 'fix/*' PR into '${config.devBranch}'.`;
+      await gh.upsertBotComment(prNumber, PR_GUARD_MARKER, `⚠️ **Sync Conflict Remaining**\n\n- ${msg}`);
+      throw new ActionRuntimeError(msg);
+    }
+    if (
+      syncRes.status !== "already-synced" &&
+      syncRes.status !== "fast-forwarded" &&
+      syncRes.status !== "linear-replayed"
+    ) {
+      throw new ActionRuntimeError(
+        `Zero-sync-commit synchronization of '${syncSourceBranch}' into '${config.devBranch}' could not complete (${syncRes.status}).`
+      );
+    }
+
+    if (syncRes.status === "linear-replayed" && syncRes.sha) {
+      await cascadeReplayOpenWorkBranchesOntoBase({
+        repository: gh.repository,
+        rest: gh.rest,
+        devBranch: config.devBranch,
+        newDevSha: syncRes.sha,
+        protectedMainBranch: config.mainBranch,
+        releaseStem,
+        hotfixStem: config.hotfixBranch,
+      }).catch(() => []);
+    }
+
+    const syncedSha = String(syncRes.sha || syncSourceSha);
+    setOutput("merged-sha", syncedSha);
+    setOutput("dev-sync-status", syncRes.status);
+    await gh.upsertBotComment(
+      prNumber,
+      PR_GUARD_MARKER,
+      `🔄 **Synced ${formatInlineCode(config.mainBranch)} into ${formatInlineCode(config.devBranch)}** (${formatInlineCode(syncedSha.slice(0, 7))}, mode: ${formatInlineCode(syncRes.status)}) — zero synthetic sync commits created.`
+    );
+    await gh
+      .rest(`/repos/${gh.repository}/pulls/${prNumber}`, {
+        method: "PATCH",
+        body: { state: "closed" },
+      })
+      .catch(() => undefined);
+    if (headRef.startsWith("chore/sync-")) {
+      await gh
+        .rest(`/repos/${gh.repository}/git/refs/heads/${encodeRef(headRef)}`, {
+          method: "DELETE",
+        })
+        .catch(() => undefined);
+    }
+    return;
+  }
+
+  if (baseRef !== config.mainBranch) {
+    throw new ActionRuntimeError(
+      `'/release' may only merge Pull Requests targeting '${config.mainBranch}' (got '${baseRef}').`
+    );
+  }
+  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(headSha)) {
+    throw new ActionRuntimeError(`Invalid head SHA on Pull Request #${prNumber}.`);
+  }
+
+  const prTitle = pr.title || "";
+  let effectivePrBody = pr.body || "";
+  const isSameRepo = pr.head?.repo?.full_name === pr.base?.repo?.full_name;
+  const authorLogin = pr.user?.login || "";
+  const authorType = pr.user?.type === "Bot" ? "Bot" : "User";
+
+  let linkedIssues = [];
+  let conflictingOpenPrs = [];
+  const issueNumbers = extractLinkedIssueNumbers(effectivePrBody);
+  if (issueNumbers.length > 0) {
+    for (const num of issueNumbers) {
+      const res = await gh.rest(`/repos/${gh.repository}/issues/${num}`);
+      if (!res.ok || !res.data) {
+        linkedIssues.push({ number: num, title: "", isPullRequest: false, missing: true });
+        continue;
+      }
+      linkedIssues.push({
+        number: num,
+        title: res.data.title || "",
+        state: typeof res.data.state === "string" ? res.data.state : "open",
+        authorAssociation:
+          typeof res.data.author_association === "string"
+            ? res.data.author_association
+            : undefined,
+        isPullRequest: Boolean(res.data.pull_request),
+      });
+    }
+  } else {
+    linkedIssues = await findOpenIssuesByExactTitle(gh, prTitle, headRef, {
+      trustedAssociations: config.branchAuthorAssociations,
+      requireTrusted: true,
+    });
+  }
+
+  if (linkedIssues.some((i) => i.missing)) {
+    throw new ActionRuntimeError(`Linked issue not found on Pull Request #${prNumber}.`);
+  }
+
+  if (
+    linkedIssues.length === 1 &&
+    !linkedIssues[0].isPullRequest &&
+    String(linkedIssues[0].state || "open").toLowerCase() === "open"
+  ) {
+    conflictingOpenPrs = await findConflictingOpenPrs(gh, {
+      currentPrNumber: prNumber,
+      issueNumber: linkedIssues[0].number,
+      issueTitle: linkedIssues[0].title,
+    });
+
+    if (conflictingOpenPrs.length === 0) {
+      const prCommits = await fetchPullRequestCommits(gh, prNumber);
+      const generatedBody = buildPrDescription({
+        issue: linkedIssues[0],
+        commits: prCommits,
+        existingBody: effectivePrBody,
+        isRelease: true,
+      });
+      if (generatedBody && generatedBody.trim() !== String(effectivePrBody).trim()) {
+        await gh.rest(`/repos/${gh.repository}/pulls/${prNumber}`, {
+          method: "PATCH",
+          body: { body: generatedBody },
+        });
+        effectivePrBody = generatedBody;
+      }
+    }
+  }
+
+  const existingTagNames = await gh.listAllTags();
+  const validation = validatePullRequest({
+    prTitle,
+    prBody: effectivePrBody,
+    baseRef,
+    headRef,
+    mainBranch: config.mainBranch,
+    devBranch: config.devBranch,
+    releaseBranch: config.releaseBranch,
+    hotfixBranch: config.hotfixBranch,
+    allowedTypes: config.allowedTypes,
+    branchMatrix: config.branchMatrix,
+    isSameRepo,
+    authorLogin,
+    authorType,
+    linkedIssues,
+    existingTagNames,
+    allowedIssueAuthorAssociations: config.branchAuthorAssociations,
+  });
+
+  if (conflictingOpenPrs.length > 0 && linkedIssues.length === 1) {
+    validation.ok = false;
+    validation.errors.push(
+      `Issue #${linkedIssues[0].number} is already linked to open Pull Request ${conflictingOpenPrs.join(", ")} (1 Issue = 1 PR).`
+    );
+  }
+
+  if (!validation.ok || !validation.parsedTitle || validation.parsedTitle.kind !== "release") {
+    await gh.upsertBotComment(
+      prNumber,
+      PR_GUARD_MARKER,
+      [
+        "⛔ **Release Merge Blocked**",
+        "",
+        ...validation.errors.map((e) => `- ${sanitizeCommentText(e)}`),
+      ].join("\n")
+    );
+    throw new ActionRuntimeError(validation.errors.join(" | ") || "Release validation failed.");
+  }
+
+  await verifyReleaseHeadChecks(gh, prNumber, headSha, config.requiredChecks);
+
+  const commitTitle = `${validation.parsedTitle.title} (#${prNumber})`;
+  const mergeRes = await gh.rest(`/repos/${gh.repository}/pulls/${prNumber}/merge`, {
+    method: "PUT",
+    body: {
+      commit_title: commitTitle,
+      commit_message: effectivePrBody,
+      sha: headSha,
+      merge_method: "merge",
+    },
+  });
+
+  if (!mergeRes.ok || !mergeRes.data?.merged) {
+    throw new ActionRuntimeError(
+      `Failed to merge Release Pull Request #${prNumber} (HTTP ${mergeRes.status}).`
+    );
+  }
+
+  const mergedSha = String(mergeRes.data.sha || "");
+  setOutput("merged-sha", mergedSha);
+  setOutput("version", validation.parsedTitle.version);
+  setOutput("tag", validation.parsedTitle.tag);
+
+  const releaseStem = getReleaseStem(config);
+  const isEphemeralReleaseOrHotfix =
+    isReleaseStagingBranch(headRef, releaseStem) ||
+    headRef.startsWith(`${releaseStem}/`) ||
+    headRef.startsWith("release/") ||
+    Boolean(
+      config.hotfixBranch &&
+        (headRef === config.hotfixBranch ||
+          headRef.startsWith(`${config.hotfixBranch}/`) ||
+          isHotfixStagingBranch(headRef, config.hotfixBranch))
+    );
+  if (
+    isEphemeralReleaseOrHotfix &&
+    headRef !== config.mainBranch &&
+    headRef !== config.devBranch
+  ) {
+    try {
+      await gh.rest(`/repos/${gh.repository}/git/refs/heads/${encodeRef(headRef)}`, {
+        method: "DELETE",
+      });
+    } catch {
+      // Best-effort cleanup of merged ephemeral release/v* or hotfix/v* branch
+    }
+  }
+
+  await gh.upsertBotComment(
+    prNumber,
+    PR_GUARD_MARKER,
+    `🚀 **Merged ${formatInlineCode(commitTitle)} into ${formatInlineCode(config.mainBranch)}** (${formatInlineCode(mergedSha.slice(0, 7))}) — release workflow triggered.`
+  );
+  console.log(`Merged Release PR #${prNumber} into '${config.mainBranch}' -> ${mergedSha}`);
+}
+
+async function fetchCommitsForRelease(gh, previousTag, headSha) {
+  if (previousTag) {
+    const commits = [];
+    for (let page = 1; page <= 10; page += 1) {
+      const cmp = await gh.rest(
+        `/repos/${gh.repository}/compare/${encodeURIComponent(previousTag)}...${encodeURIComponent(headSha)}?per_page=100&page=${page}`
+      );
+      if (!cmp.ok || !Array.isArray(cmp.data?.commits)) {
+        throw new ActionRuntimeError(
+          `Failed to compare commits ${previousTag}...${headSha} (HTTP ${cmp.status}).`
+        );
+      }
+      for (const c of cmp.data.commits) {
+        if ((c.parents?.length ?? 0) <= 1) {
+          commits.push({ sha: c.sha, message: c.commit?.message || "" });
+        }
+      }
+      if (cmp.data.commits.length < 100) break;
+    }
+    return commits.reverse();
+  }
+
+  const commits = [];
+  for (let page = 1; page <= 10; page += 1) {
+    const res = await gh.rest(
+      `/repos/${gh.repository}/commits?sha=${encodeURIComponent(headSha)}&per_page=100&page=${page}`
+    );
+    if (!res.ok || !Array.isArray(res.data)) {
+      throw new ActionRuntimeError(`Failed to list commits for ${headSha} (HTTP ${res.status}).`);
+    }
+    if (res.data.length === 0) break;
+    for (const c of res.data) {
+      if ((c.parents?.length ?? 0) <= 1) {
+        commits.push({ sha: c.sha, message: c.commit?.message || "" });
+      }
+    }
+    if (res.data.length < 100) break;
+  }
+  return commits;
+}
+
+export async function runReleaseMode(gh, config, { headSha, gitRef = "", event = {} }) {
+  if (event?.deleted || /^0+$/.test(String(headSha || ""))) {
+    console.log("Ref deletion event detected; skipping release.");
+    return;
+  }
+
+  const expectedRef = `refs/heads/${config.mainBranch}`;
+  if (gitRef && gitRef !== expectedRef) {
+    throw new ActionRuntimeError(
+      `Release mode must run on '${expectedRef}' (got '${gitRef}').`
+    );
+  }
+
+  if (!headSha || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(headSha)) {
+    throw new ActionRuntimeError(`Invalid GITHUB_SHA for release: '${headSha}'.`);
+  }
+
+  const headCommitRes = await gh.rest(`/repos/${gh.repository}/commits/${headSha}`);
+  if (!headCommitRes.ok || !headCommitRes.data) {
+    throw new ActionRuntimeError(`Failed to fetch HEAD commit ${headSha} (HTTP ${headCommitRes.status}).`);
+  }
+
+  const parents = headCommitRes.data.parents || [];
+  if (parents.length < 2) {
+    throw new ActionRuntimeError(
+      `Release aborted: push to '${config.mainBranch}' must be a merge commit from 'dev'/'development', 'hotfix', or 'release' (not squash or rebase).`
+    );
+  }
+
+  const rawMessage = String(headCommitRes.data.commit?.message || "");
+  const [headSubject, ...bodyLines] = rawMessage.split(/\r?\n/);
+  const headBody = bodyLines.join("\n").trim();
+
+  let target;
+  try {
+    target = parseReleaseCommitSubject(headSubject, config.mainBranch);
+  } catch (err) {
+    throw new ActionRuntimeError(`Release aborted: ${err.message}`);
+  }
+
+  const allTags = await gh.listAllTags();
+  const existingSameTag = allTags.find((t) => t.name === target.tag);
+  if (existingSameTag && existingSameTag.sha !== headSha) {
+    throw new ActionRuntimeError(
+      `Release aborted: tag ${target.tag} already exists on commit ${existingSameTag.sha}.`
+    );
+  }
+
+  const otherTags = allTags.filter((t) => t.sha !== headSha && t.name !== target.tag);
+  const latest = findLatestVersion(otherTags);
+
+  if (latest && compareSemver(target.semver, latest) <= 0) {
+    throw new ActionRuntimeError(
+      `Release aborted: target version ${target.tag} is lower than or equal to existing release v${latest.version}.`
+    );
+  }
+
+  const isPrerelease = Boolean(target.semver.prereleaseChannel);
+  const baseline = !isPrerelease
+    ? findLatestVersion(otherTags, { stableOnly: true }) || latest
+    : latest;
+  const previousTag = baseline ? `v${baseline.version}` : null;
+  const commits = await fetchCommitsForRelease(gh, previousTag, headSha);
+
+  if (
+    baseline &&
+    target.semver.major > baseline.major &&
+    !hasBreakingChangeMarker(headBody) &&
+    !hasBreakingCommit(commits)
+  ) {
+    throw new ActionRuntimeError(
+      `Release aborted: ${target.tag} increments MAJOR version from v${baseline.version} without a BREAKING CHANGE note in the PR/merge commit or commits.`
+    );
+  }
+
+  const commitDate = headCommitRes.data.commit?.committer?.date || new Date().toISOString();
+  const breakingItems = [...extractBreakingNotes(headBody)];
+  for (const c of commits) {
+    const rawMsg = String(c.message || "").trim();
+    if (!rawMsg) continue;
+    const [firstLine = "", ...rest] = rawMsg.split(/\r?\n/);
+    const bangMatch = firstLine.trim().match(/^[a-z][a-z0-9-]*(?:\([^)]+\))?!:\s*(.+)$/);
+    if (bangMatch?.[1] && !breakingItems.includes(bangMatch[1].trim())) {
+      breakingItems.push(bangMatch[1].trim());
+    }
+    for (const note of extractBreakingNotes(rest.join("\n"))) {
+      if (!breakingItems.includes(note)) breakingItems.push(note);
+    }
+  }
+
+  let generatedReleaseBody = "";
+  try {
+    const genNotesRes = await gh.rest(`/repos/${gh.repository}/releases/generate-notes`, {
+      method: "POST",
+      body: {
+        tag_name: target.tag,
+        target_commitish: headSha,
+        ...(previousTag ? { previous_tag_name: previousTag } : {}),
+      },
+    });
+    if (genNotesRes.ok && typeof genNotesRes.data?.body === "string" && genNotesRes.data.body.trim()) {
+      generatedReleaseBody = genNotesRes.data.body.trim();
+    }
+  } catch {
+    // Fall back to deterministic Conventional Commits changelog
+  }
+
+  const summary = extractReleaseSummary(headBody, { stripBreakingLines: true });
+  let fullNotes;
+  if (generatedReleaseBody) {
+    const breakingHeader =
+      breakingItems.length > 0
+        ? `### ⚠ BREAKING CHANGES\n\n${breakingItems.map((n) => `* ${n}`).join("\n")}`
+        : "";
+    fullNotes = [breakingHeader, summary, generatedReleaseBody].filter(Boolean).join("\n\n");
+  } else {
+    const changelog = generateChangelogMarkdown({
+      version: target.version,
+      previousTag,
+      currentTag: target.tag,
+      repoWebUrl: gh.repoWebUrl,
+      dateIso: commitDate,
+      commits,
+      headBody,
+    });
+    fullNotes = [summary, changelog].filter(Boolean).join("\n\n");
+  }
+
+  let tagVerified = false;
+  if (!existingSameTag) {
+    const createdTag = await gh.createSignedReleaseTag(
+      target.tag,
+      headSha,
+      `Release ${target.tag}`
+    );
+    tagVerified = createdTag.verified;
+  } else {
+    console.log(
+      `Tag ${target.tag} already points to ${headSha}; verifying GitHub Release and floating tags.`
+    );
+  }
+
+  let releaseUrl = "";
+  let releaseExists = false;
+  if (existingSameTag) {
+    const existingRel = await gh.rest(
+      `/repos/${gh.repository}/releases/tags/${encodeURIComponent(target.tag)}`
+    );
+    if (existingRel.status === 200) {
+      releaseExists = true;
+      releaseUrl = existingRel.data?.html_url || "";
+    } else if (existingRel.status !== 404) {
+      throw new ActionRuntimeError(
+        `Failed to inspect existing GitHub Release ${target.tag} (HTTP ${existingRel.status}).`
+      );
+    }
+  }
+
+  if (!releaseExists) {
+    const releaseRes = await gh.rest(`/repos/${gh.repository}/releases`, {
+      method: "POST",
+      body: {
+        tag_name: target.tag,
+        name: target.tag,
+        body: fullNotes,
+        prerelease: isPrerelease,
+        make_latest: isPrerelease ? "false" : "true",
+      },
+    });
+
+    if (!releaseRes.ok) {
+      throw new ActionRuntimeError(
+        `Failed to publish GitHub Release ${target.tag} (HTTP ${releaseRes.status}).`
+      );
+    }
+    releaseUrl = releaseRes.data?.html_url || "";
+  }
+
+  setOutput("version", target.version);
+  setOutput("tag", target.tag);
+  setOutput("release-url", releaseUrl);
+  console.log(
+    `Published ${tagVerified ? "verified " : ""}annotated Git tag and GitHub Release ${target.tag} -> ${headSha}`
+  );
+
+  if (!isPrerelease && config.syncFloatingTags) {
+    const majorTag = `v${target.semver.major}`;
+    const minorTag = `v${target.semver.major}.${target.semver.minor}`;
+    await gh.syncFloatingTag(majorTag, headSha, target.tag);
+    await gh.syncFloatingTag(minorTag, headSha, target.tag);
+    setOutput("major-tag", majorTag);
+    setOutput("minor-tag", minorTag);
+    console.log(`Synced signed floating tags ${majorTag} and ${minorTag} -> ${headSha}`);
+  }
+
+  const mergedPrMatch = /\(#(\d+)\)\s*$/.exec(String(headSubject || "").trim());
+  const mergedPrNumber = mergedPrMatch ? Number(mergedPrMatch[1]) : null;
+  const parentShas = Array.isArray(parents)
+    ? parents.map((p) => (typeof p?.sha === "string" ? p.sha.trim() : "")).filter(Boolean)
+    : [];
+
+  await syncBranchesAfterReleaseInAction(gh, config, headSha, target.tag, {
+    mergedPrNumber,
+    mainParentShas: parentShas,
+  });
+}
+
+async function syncBranchesAfterReleaseInAction(
+  gh,
+  config,
+  mainSha,
+  tag,
+  { mergedPrNumber = null, mainParentShas = [] } = {}
+) {
+  const releaseStem = getReleaseStem(config);
+
+  // 1. Cascade sync any active `release/v*` staging PRs onto latest `mainSha` (e.g. after a production hotfix)
+  try {
+    await cascadeSyncActiveReleaseBranchesOntoMain({
+      repository: gh.repository,
+      rest: gh.rest,
+      mainBranch: config.mainBranch,
+      mainSha,
+      publishedTag: tag,
+      releaseStem,
+      hotfixStem: config.hotfixBranch,
+      excludePrNumber: mergedPrNumber,
+      mainParentShas,
+      upsertBotComment: (num, marker, body) => gh.upsertBotComment(num, marker, body),
+    });
+  } catch {
+    // Non-fatal best-effort active release/v* cascade sync
+  }
+
+  // 2. Best-effort fast-forward/replay static `hotfix` branch if configured and existing
+  if (
+    config.hotfixBranch &&
+    config.hotfixBranch !== config.mainBranch &&
+    config.hotfixBranch !== config.devBranch &&
+    !config.hotfixBranch.includes("*")
+  ) {
+    try {
+      const hotfixSync = await syncBranchOntoBaseZeroCommit({
+        repository: gh.repository,
+        rest: gh.rest,
+        baseBranch: config.mainBranch,
+        baseSha: mainSha,
+        targetBranch: config.hotfixBranch,
+        protectedMainBranch: config.mainBranch,
+        releaseStem,
+        hotfixStem: config.hotfixBranch,
+        allowScopedRulesetWindow: true,
+      });
+      if (hotfixSync.status === "fast-forwarded" || hotfixSync.status === "linear-replayed") {
+        console.log(`Synced '${config.hotfixBranch}' to '${config.mainBranch}' (${hotfixSync.sha}).`);
+      }
+    } catch {
+      // Non-fatal best-effort hotfix sync
+    }
+  }
+
+  // 3. 3-Tier Zero-Sync-Commit synchronization of `main` (`mainSha`) into `dev` (`config.devBranch`)
+  if (!config.devBranch || config.devBranch === config.mainBranch) return;
+
+  try {
+    const syncRes = await syncBranchOntoBaseZeroCommit({
+      repository: gh.repository,
+      rest: gh.rest,
+      baseBranch: config.mainBranch,
+      baseSha: mainSha,
+      targetBranch: config.devBranch,
+      protectedMainBranch: config.mainBranch,
+      releaseStem,
+      hotfixStem: config.hotfixBranch,
+      allowScopedRulesetWindow: true,
+    });
+
+    if (
+      syncRes.status === "already-synced" ||
+      syncRes.status === "fast-forwarded" ||
+      syncRes.status === "linear-replayed"
+    ) {
+      setOutput("dev-sync-status", syncRes.status);
+      if (syncRes.status === "linear-replayed" && syncRes.sha) {
+        await cascadeReplayOpenWorkBranchesOntoBase({
+          repository: gh.repository,
+          rest: gh.rest,
+          devBranch: config.devBranch,
+          newDevSha: syncRes.sha,
+          protectedMainBranch: config.mainBranch,
+          releaseStem,
+          hotfixStem: config.hotfixBranch,
+        }).catch(() => []);
+      }
+      if (syncRes.status !== "already-synced") {
+        console.log(
+          `Synced '${config.devBranch}' onto '${config.mainBranch}' via ${syncRes.status} (${syncRes.sha}).`
+        );
+      }
+      return;
+    }
+
+    // Tier 3 (True line-level HTTP 409 conflict): open a Draft conflict-alert PR without auto-merging any `chore: sync` commit
+    if (syncRes.status === "conflict") {
+      const [repoOwner = ""] = String(gh.repository || "").split("/");
+      const existingSyncPrs = await gh.rest(
+        `/repos/${gh.repository}/pulls?state=open&head=${encodeURIComponent(`${repoOwner}:${config.mainBranch}`)}&base=${encodeURIComponent(config.devBranch)}&per_page=5`
+      );
+      let syncPrNumber =
+        existingSyncPrs.ok &&
+        Array.isArray(existingSyncPrs.data) &&
+        typeof existingSyncPrs.data[0]?.number === "number"
+          ? existingSyncPrs.data[0].number
+          : null;
+
+      const syncTitle = `fix: resolve ${tag} conflict on ${config.devBranch}`;
+      if (syncPrNumber === null) {
+        const createdPr = await gh.rest(`/repos/${gh.repository}/pulls`, {
+          method: "POST",
+          body: {
+            title: syncTitle,
+            head: config.mainBranch,
+            base: config.devBranch,
+            draft: true,
+            body: [
+              `Release ${formatInlineCode(tag)} (${formatInlineCode(mainSha.slice(0, 7))}) modified lines that overlap with unreleased commit ${formatInlineCode((syncRes.conflictCommitSha || "").slice(0, 7))} on ${formatInlineCode(config.devBranch)}.`,
+              "",
+              `- Resolve the overlapping lines on a \`fix/*\` branch targeting ${formatInlineCode(config.devBranch)} so ${formatInlineCode(config.devBranch)} stays 100% linear with zero synthetic sync commits.`,
+            ].join("\n"),
+          },
+        });
+        if (createdPr.ok && typeof createdPr.data?.number === "number") {
+          syncPrNumber = createdPr.data.number;
+        }
+      }
+
+      if (syncPrNumber !== null) {
+        setOutput("dev-sync-status", "conflict-pr-opened");
+        await gh.upsertBotComment(
+          syncPrNumber,
+          PR_GUARD_MARKER,
+          [
+            `⚠️ **Line-Level Conflict Detected (${formatInlineCode(config.mainBranch)} ${formatInlineCode(tag)} → ${formatInlineCode(config.devBranch)})**`,
+            "",
+            `- Release ${formatInlineCode(tag)} (${formatInlineCode(mainSha.slice(0, 7))}) has overlapping line edits with unreleased commit ${formatInlineCode((syncRes.conflictCommitSha || "").slice(0, 7))} on ${formatInlineCode(config.devBranch)}.`,
+            `- Resolve the conflict via \`eggy sync\` / \`eggy push\` so ${formatInlineCode(config.devBranch)} preserves 100% linear history without extra sync commits.`,
+          ].join("\n")
+        );
+      }
+    }
+  } catch (err) {
+    logWarning(`Post-release sync of '${config.mainBranch}' into '${config.devBranch}' skipped: ${err?.message || err}`);
+  }
+}
