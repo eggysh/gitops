@@ -1138,9 +1138,7 @@ async function findBlockingActiveIntegrationPr(
 
   blockingPool.sort((a, b) => a.number - b.number);
 
-  if (action === "opened" || action === "reopened" || action === "ready_for_review") {
-    return blockingPool[0];
-  }
+  // Always enforce strict FIFO by PR number so simultaneous PRs never mutually deadlock.
   return blockingPool.find((p) => p.number < currentPrNumber) || null;
 }
 
