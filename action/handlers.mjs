@@ -976,12 +976,24 @@ export async function runIssueMode(gh, event, config) {
     return;
   }
 
+function extractValidatedExistingBranchFromIssueBody(issueBody, expectedBranch) {
+  const m = /<!--\s*eggy-existing-branch:\s*([^\s>]+)\s*-->/.exec(String(issueBody ?? ""));
+  if (!m?.[1]) return false;
+  return m[1].trim() === expectedBranch;
+}
+
+  const hasMatchingExistingBranchMarker = extractValidatedExistingBranchFromIssueBody(
+    issue.body,
+    parsed.branchName
+  );
+
   const { branchName, resolvedDev } = await createBranchFromDev(gh, {
     config,
     issueNodeId,
     repositoryNodeId,
     issueNumber,
     desiredBranch: parsed.branchName,
+    allowNumericSuffix: !hasMatchingExistingBranchMarker,
     explicitBaseBranch: requestedTaskBase,
   });
 
@@ -1466,6 +1478,43 @@ async function revalidateNextQueuedPrInAction(gh, config, baseBranch, closedPrNu
   }
 }
 
+async function cleanupClosedEphemeralBotBranch(gh, pr, config) {
+  if (pr.merged) return;
+  if (pr.user?.type !== "Bot") return;
+  const headRef = String(pr.head?.ref || "").trim();
+  if (!headRef) return;
+  const headRepoFullName = String(pr.head?.repo?.full_name || "").trim();
+  if (headRepoFullName && headRepoFullName.toLowerCase() !== gh.repository.toLowerCase()) {
+    return;
+  }
+  const isEphemeralBotBranch =
+    headRef.startsWith("dependabot/") ||
+    headRef.startsWith("renovate/") ||
+    headRef.startsWith("stepsecurity/");
+  if (!isEphemeralBotBranch) return;
+  const protectedSet = new Set([config?.mainBranch || "main", config?.devBranch || "dev"]);
+  if (protectedSet.has(headRef) || headRef.startsWith("release/") || headRef.startsWith("hotfix")) {
+    return;
+  }
+  try {
+    const owner = gh.repository.split("/")[0] || "";
+    const openRes = await gh.rest(
+      `/repos/${gh.repository}/pulls?state=open&head=${encodeURIComponent(`${owner}:${headRef}`)}&per_page=5`
+    );
+    if (openRes.ok && Array.isArray(openRes.data) && openRes.data.length > 0) {
+      return;
+    }
+    const delRes = await gh.rest(`/repos/${gh.repository}/git/refs/heads/${encodeRef(headRef)}`, {
+      method: "DELETE",
+    });
+    if (delRes.ok) {
+      console.log(`Deleted closed bot branch '${headRef}' in ${gh.repository}.`);
+    }
+  } catch {
+    // Best-effort non-fatal cleanup
+  }
+}
+
 export async function runPrCloseMode(gh, event, config = null) {
   const pr = event?.pull_request;
   if (!pr) {
@@ -1483,6 +1532,7 @@ export async function runPrCloseMode(gh, event, config = null) {
 
   if (!pr.merged) {
     console.log("Pull Request was not merged; checking queued PRs to unlock.");
+    await cleanupClosedEphemeralBotBranch(gh, pr, config);
     await unlockNextIfNeeded();
     return;
   }
