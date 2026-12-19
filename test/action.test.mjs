@@ -426,3 +426,142 @@ test("Unified Action supports 'token' mode + post-job revocation and single-step
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("runIssueMode reuses existing branch when <!-- eggy-existing-branch: ... --> marker is present and runPrCloseMode cleans closed dependabot branches", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "eggy-gitops-leak-"));
+  const deletedRefs = [];
+  const createdRefs = [];
+  try {
+    await withMockServer(
+      async (req, res) => {
+        let raw = "";
+        for await (const chunk of req) raw += chunk;
+        const body = raw ? JSON.parse(raw) : null;
+        if (req.url === "/graphql") {
+          const query = String(body?.query || "");
+          if (query.includes("linkedBranches")) {
+            res.writeHead(200);
+            res.end(JSON.stringify({ data: { node: { linkedBranches: { nodes: [] } } } }));
+            return;
+          }
+          if (query.includes("repository(owner:")) {
+            res.writeHead(200);
+            res.end(JSON.stringify({ data: { repository: { id: "R_1" } } }));
+            return;
+          }
+          res.writeHead(200);
+          res.end(JSON.stringify({ data: {} }));
+          return;
+        }
+        if (req.url === "/repos/mnrendra/demo/git/ref/heads/dev" && req.method === "GET") {
+          res.writeHead(200);
+          res.end(JSON.stringify({ object: { sha: "aaaa1111" } }));
+          return;
+        }
+        if (req.url === "/repos/mnrendra/demo/git/ref/heads/chore/clean-branch" && req.method === "GET") {
+          res.writeHead(200);
+          res.end(JSON.stringify({ object: { sha: "bbbb2222" } }));
+          return;
+        }
+        if (req.url === "/repos/mnrendra/demo/git/refs" && req.method === "POST") {
+          createdRefs.push(body?.ref);
+          res.writeHead(201);
+          res.end(JSON.stringify({ ref: body?.ref }));
+          return;
+        }
+        if (req.url?.startsWith("/repos/mnrendra/demo/pulls?state=open&head=")) {
+          res.writeHead(200);
+          res.end(JSON.stringify([]));
+          return;
+        }
+        if (req.url?.startsWith("/repos/mnrendra/demo/pulls?state=open&base=")) {
+          res.writeHead(200);
+          res.end(JSON.stringify([]));
+          return;
+        }
+        if (req.url?.startsWith("/repos/mnrendra/demo/git/refs/heads/") && req.method === "DELETE") {
+          deletedRefs.push(req.url);
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (req.url?.includes("/comments")) {
+          res.writeHead(req.method === "POST" ? 201 : 200);
+          res.end(JSON.stringify(req.method === "POST" ? { id: 1 } : []));
+          return;
+        }
+        res.writeHead(200);
+        res.end(JSON.stringify({}));
+      },
+      async (origin) => {
+        const outIssuePath = join(tmp, "out-issue.txt");
+        writeFileSync(outIssuePath, "");
+        const evIssuePath = join(tmp, "ev-issue.json");
+        writeFileSync(
+          evIssuePath,
+          JSON.stringify({
+            action: "opened",
+            repository: { node_id: "R_1" },
+            issue: {
+              number: 42,
+              node_id: "I_42",
+              title: "chore: clean branch",
+              body: "Summary\n\n<!-- eggy-existing-branch: chore/clean-branch -->",
+              author_association: "OWNER",
+            },
+          })
+        );
+        const run1 = await runNodeScript(MAIN_ENTRY, {
+          PATH: process.env.PATH,
+          "INPUT_GITHUB-TOKEN": "ghs_explicitToken0123456789abcdef",
+          GITHUB_EVENT_NAME: "issues",
+          GITHUB_EVENT_PATH: evIssuePath,
+          GITHUB_REPOSITORY: "mnrendra/demo",
+          GITHUB_API_URL: origin,
+          GITHUB_GRAPHQL_URL: `${origin}/graphql`,
+          GITHUB_SERVER_URL: origin,
+          GITHUB_OUTPUT: outIssuePath,
+        });
+        assert.equal(run1.status, 0, run1.stderr);
+        const outputs = parseRunnerFile(readFileSync(outIssuePath, "utf8"));
+        assert.equal(outputs.branch, "chore/clean-branch");
+        assert.equal(createdRefs.length, 0);
+
+        const evPrClosePath = join(tmp, "ev-pr-close.json");
+        writeFileSync(
+          evPrClosePath,
+          JSON.stringify({
+            action: "closed",
+            pull_request: {
+              number: 9,
+              merged: false,
+              user: { login: "dependabot[bot]", type: "Bot" },
+              head: {
+                ref: "dependabot/npm_and_yarn/dev/turbo-2.11.14",
+                repo: { full_name: "mnrendra/demo" },
+              },
+              base: { ref: "dev" },
+            },
+          })
+        );
+        const run2 = await runNodeScript(MAIN_ENTRY, {
+          PATH: process.env.PATH,
+          "INPUT_GITHUB-TOKEN": "ghs_explicitToken0123456789abcdef",
+          GITHUB_EVENT_NAME: "pull_request_target",
+          GITHUB_EVENT_PATH: evPrClosePath,
+          GITHUB_REPOSITORY: "mnrendra/demo",
+          GITHUB_API_URL: origin,
+          GITHUB_GRAPHQL_URL: `${origin}/graphql`,
+          GITHUB_SERVER_URL: origin,
+        });
+        assert.equal(run2.status, 0, run2.stderr);
+        assert.equal(
+          deletedRefs.some((u) => u.includes("dependabot/npm_and_yarn/dev/turbo-2.11.14")),
+          true
+        );
+      }
+    );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
