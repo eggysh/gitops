@@ -1,8 +1,14 @@
+@eggy/GITFLOW_STRICT.md
+@eggy/AI_AUTOPILOT.md
+@eggy/PRODUCTION_READINESS.md
+@eggy/THIRD_PARTY_STACK.md
+
 # AGENTS.md
 
 Instructions for AI coding agents working in **@eggysh/gitops** (the unified, zero-runtime-dependency Node 24 GitHub Marketplace Action **Eggy GitOps**).
 
 Mandatory specifications referenced by this repository:
+- `eggy/GITFLOW_STRICT.md`
 - `eggy/PRODUCTION_READINESS.md`
 - `eggy/AI_AUTOPILOT.md`
 
@@ -18,4 +24,4 @@ Mandatory specifications referenced by this repository:
 
 1. **Zero npm runtime dependencies.** Keep `action/*.mjs` strictly on Node 24 built-ins.
 2. **Prevent workflow command injection & secret leakage.** Mask tokens via `::add-mask::`, escape `%`, `\r`, `\n` before `::error::`/`::warning::`, and enforce `redirect: "error"` + `AbortSignal.timeout(...)` on every `fetch`.
-3. **Never require untrusted code checkout & always fail closed.** Verify `pnpm verify` passes cleanly; do not commit, tag, or push unless explicitly requested by the user.
+3. **Never require untrusted code checkout, always fail closed, & follow strict Eggy GitFlow (`1 prompt completed = 1 new commit` via `eggy commit` — `eggy/GITFLOW_STRICT.md`).** Verify `pnpm verify` passes cleanly; never commit directly on protected branches (`main`, `dev`, `release/*`, `hotfix/*`) and never push, tag, or release unless explicitly requested by the user. Every single time you finish executing **any** user prompt that modifies, adds, or deletes any file (`git status --porcelain` non-empty; pure read-only Q&A skips committing) and passes 100% of checks (`pnpm verify`), always sync from `origin/dev` first, resolve any conflicts semantically, fast re-check uncommitted files (`eggy commit --check`) until 100% pass, and **before ending your reply**, auto-commit locally via `eggy commit --check` (or `npx --yes @eggysh/cli commit --check` if `eggy` is not globally in `PATH`, without pushing).
