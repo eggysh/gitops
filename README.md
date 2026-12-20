@@ -6,7 +6,7 @@ Unified, zero-runtime-dependency **Node 24** GitHub Marketplace Action implement
 
 - **Zero Runtime Dependencies**: Runs directly on Node 24 built-ins (`action/*.mjs`, `<100 KB` tarball, zero `node_modules` supply-chain risk).
 - **Single-Step OIDC Token Exchange**: Mints short-lived, single-repository Verified GitHub App installation tokens via `https://api.eggy.sh` and automatically revokes them in `runs.post`.
-- **3-Tier Zero-Sync-Commit & Cascade Replay**: Keeps `dev` and `main` at zero diff after every production release or emergency hotfix without synthetic merge commits, and automatically cascade-replays open work PRs.
+- **3-Tier Zero-Sync-Commit & Bot-Only Dependabot Pool**: Keeps `dev` and `main` (and `dev -> chore/dependabot`) at zero diff without synthetic merge commits, cascade-replays open work PRs, auto-retargets Dependabot Security PRs onto `chore/dependabot`, parks major bumps as Drafts, and enforces bot-aware `devQueueLock`.
 
 ## Verification
 
