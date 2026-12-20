@@ -617,6 +617,67 @@ test("gitops security hardening: GraphQL host mismatch and private/rebinding bro
   );
 });
 
+test("gitops security hardening: trailing root dot and normalized IPv6 private hosts rejected", async () => {
+  const { isDisallowedNonLoopbackHost, parseIpv6Groups, validateEndpointUrl } = await import("../action/github.mjs");
+  const { normalizeBrokerUrl } = await import("../action/oidc.mjs");
+
+  // Trailing DNS root dots must not bypass suffix checks.
+  for (const raw of ["https://10.0.0.1.nip.io.", "https://foo.internal.", "https://10.0.0.1.", "https://printer.local.."]) {
+    assert.throws(() => validateEndpointUrl("GITHUB_API_URL", raw), /disallowed private or rebinding host/, raw);
+  }
+  assert.throws(() => normalizeBrokerUrl("https://127.0.0.1.sslip.io."), /disallowed private or rebinding host/);
+
+  // Node normalizes IPv4-mapped literals to hex groups (e.g. [::ffff:a00:1]); classify by address bits.
+  assert.equal(new URL("https://[::ffff:10.0.0.1]").hostname, "[::ffff:a00:1]");
+  for (const raw of [
+    "https://[::ffff:10.0.0.1]",
+    "https://[::ffff:127.0.0.1]",
+    "https://[::ffff:169.254.169.254]",
+    "https://[::ffff:172.16.0.1]",
+    "https://[::ffff:0.0.0.0]",
+    "https://[::]",
+    "https://[::2]",
+    "https://[::10.0.0.1]",
+    "https://[64:ff9b::a9fe:a9fe]",
+    "https://[2002:a00:1::]",
+    "https://[fe90::1]",
+    "https://[febf::1]",
+    "https://[fec0::1]",
+    "https://[fc00::1]",
+    "https://[fdff::1]",
+    "https://[ff02::1]",
+  ]) {
+    assert.throws(() => validateEndpointUrl("GITHUB_API_URL", raw), /disallowed private or rebinding host/, raw);
+  }
+  assert.equal(isDisallowedNonLoopbackHost("::1"), true);
+  assert.equal(isDisallowedNonLoopbackHost("fe80::1%eth0"), true);
+  assert.equal(isDisallowedNonLoopbackHost("::ffff:192.168.1.1"), true);
+  assert.equal(isDisallowedNonLoopbackHost("1:2:3:4:5:6:7:8:9"), true);
+  assert.equal(isDisallowedNonLoopbackHost("::ffff:999.0.0.1"), true);
+  assert.equal(isDisallowedNonLoopbackHost("1::2::3"), true);
+  assert.equal(isDisallowedNonLoopbackHost("::gggg"), true);
+
+  // Public addresses remain allowed.
+  for (const raw of [
+    "https://api.github.com.",
+    "https://8.8.8.8",
+    "https://[2606:4700:4700::1111]",
+    "https://[::ffff:8.8.8.8]",
+    "https://[64:ff9b::808:808]",
+    "https://[2002:808:808::]",
+    "https://[fe7f::1]",
+  ]) {
+    assert.doesNotThrow(() => validateEndpointUrl("GITHUB_API_URL", raw), raw);
+  }
+
+  assert.deepEqual(parseIpv6Groups("::ffff:10.0.0.1"), [0, 0, 0, 0, 0, 0xffff, 0x0a00, 0x0001]);
+  assert.deepEqual(parseIpv6Groups("1:2:3:4:5:6:7:8"), [1, 2, 3, 4, 5, 6, 7, 8]);
+  assert.deepEqual(parseIpv6Groups("1:2:3:4:5:6:1.2.3.4"), [1, 2, 3, 4, 5, 6, 0x0102, 0x0304]);
+  assert.equal(parseIpv6Groups("1:2:3:4:5:6:7"), null);
+  assert.equal(parseIpv6Groups("1:2:3:4::5:6:7:8"), null);
+  assert.equal(parseIpv6Groups("10.0.0.1"), null);
+});
+
 test("Virtual Draft Pool: security PR auto-retarget main->dev, auto-draft on opened, & bot-aware devQueueLock", async () => {
   const { resolveRepoEggyConfig } = await import("../action/gitops.mjs");
   const { runPrValidateMode } = await import("../action/handlers.mjs");
@@ -1030,7 +1091,7 @@ test("dependabot pool branch is validated against the resolved release namespace
   assert.equal(matrix.releaseBranch, "chore/releases");
 });
 
-function makeQueueMockGh({ openPrs, queuedPrNumbers = [], fullPrs = {}, issues = {}, commits = {} }) {
+function makeQueueMockGh({ openPrs, queuedPrNumbers = [], queuedBehind = {}, fullPrs = {}, issues = {}, commits = {} }) {
   const calls = [];
   const comments = [];
   return {
@@ -1071,6 +1132,18 @@ function makeQueueMockGh({ openPrs, queuedPrNumbers = [], fullPrs = {}, issues =
       return { status: 200, ok: true, data: {} };
     },
     async findCommentWithMarker(prNumber) {
+      if (queuedBehind[prNumber]) {
+        return {
+          id: prNumber,
+          body: [
+            "<!-- eggy-pr-guard -->",
+            "🔒 **Pull Request Queued — Target Branch `dev` Is Currently Locked**",
+            "",
+            `- Target branch 'dev' is currently locked while Pull Request #${queuedBehind[prNumber]} (\"feat: owner\") is still being processed.`,
+          ].join("\n"),
+        };
+      }
+      // Legacy/unparseable queue notice without a blocker PR number.
       if (queuedPrNumbers.includes(prNumber)) {
         return { id: prNumber, body: "<!-- eggy-pr-guard -->\n🔒 **Pull Request Queued — Target Branch `dev` Is Currently Locked**" };
       }
@@ -1123,7 +1196,7 @@ test("devQueueLock preserves active queue ownership when an older PR reopens", a
   );
 
   // The active owner #10 keeps passing while #5 sits queued behind it (no mutual deadlock).
-  const ownerGh = makeQueueMockGh({ openPrs: [pr5, pr10], queuedPrNumbers: [5], ...shared });
+  const ownerGh = makeQueueMockGh({ openPrs: [pr5, pr10], queuedBehind: { 5: 10 }, ...shared });
   await runPrValidateMode(ownerGh, { action: "synchronize", pull_request: pr10 }, cfg);
 
   // Strict FIFO still applies to a non-queued older PR.
@@ -1133,10 +1206,65 @@ test("devQueueLock preserves active queue ownership when an older PR reopens", a
     /locked while Pull Request #5/
   );
 
-  // A reopened PR with no other active owner proceeds.
-  const soloGh = makeQueueMockGh({ openPrs: [pr5, pr10], queuedPrNumbers: [10], ...shared });
+  // A reopened owner proceeds while the only other PR is still queued behind it.
+  const soloGh = makeQueueMockGh({ openPrs: [pr5, pr10], queuedBehind: { 10: 5 }, ...shared });
   await runPrValidateMode(soloGh, { action: "reopened", pull_request: pr5 }, cfg);
 });
+
+test("devQueueLock keeps a stale queued FIFO head blocking until the close handler unlocks it", async () => {
+  const { resolveRepoEggyConfig } = await import("../action/gitops.mjs");
+  const { runPrValidateMode } = await import("../action/handlers.mjs");
+  const cfg = resolveRepoEggyConfig(JSON.stringify({ mainBranch: "main", devBranch: "dev", devQueueLock: "all" }));
+
+  const pr10 = makeHumanPr(10, "queued-head");
+  const pr11 = makeHumanPr(11, "queued-middle");
+  const pr12 = makeHumanPr(12, "queued-tail");
+  const shared = {
+    issues: { 12: { number: 12, title: "feat: queued-tail", state: "open", author_association: "OWNER" } },
+    commits: { 12: [{ sha: pr12.head.sha, commit: { message: "feat: queued-tail" }, parents: [{}] }] },
+    fullPrs: { 10: pr10, 11: pr11, 12: pr12 },
+  };
+
+  // Owner #5 closed but its close handler has not run yet: #10 still shows a stale queue notice.
+  // A synchronize on #12 must not skip the pending FIFO head #10.
+  const staleGh = makeQueueMockGh({ openPrs: [pr10, pr12], queuedBehind: { 10: 5 }, ...shared });
+  await assert.rejects(
+    runPrValidateMode(staleGh, { action: "synchronize", pull_request: pr12 }, cfg),
+    /locked while Pull Request #10/
+  );
+
+  // A queued PR is skipped only while the PR named in its notice is still open; the live owner blocks.
+  const liveGh = makeQueueMockGh({ openPrs: [pr10, pr11, pr12], queuedBehind: { 10: 11 }, ...shared });
+  await assert.rejects(
+    runPrValidateMode(liveGh, { action: "synchronize", pull_request: pr12 }, cfg),
+    /locked while Pull Request #11/
+  );
+
+  // A queue notice without a parseable blocker number fails closed (the PR stays the FIFO head).
+  const legacyGh = makeQueueMockGh({ openPrs: [pr10, pr12], queuedPrNumbers: [10], ...shared });
+  await assert.rejects(
+    runPrValidateMode(legacyGh, { action: "synchronize", pull_request: pr12 }, cfg),
+    /locked while Pull Request #10/
+  );
+
+  // Once the head is unblocked (no queue notice), #12 still queues behind it.
+  const headGh = makeQueueMockGh({ openPrs: [pr10, pr12], ...shared });
+  await assert.rejects(
+    runPrValidateMode(headGh, { action: "synchronize", pull_request: pr12 }, cfg),
+    /locked while Pull Request #10/
+  );
+
+  // With no open predecessor, #12 passes.
+  const soloGh = makeQueueMockGh({ openPrs: [pr12], ...shared });
+  await runPrValidateMode(soloGh, { action: "synchronize", pull_request: pr12 }, cfg);
+});
+
+function getValidateCheckRuns(gh) {
+  return gh.calls
+    .filter((c) => c.method === "POST" && c.path === "/repos/mnrendra/demo/check-runs")
+    .map((c) => c.body)
+    .filter((body) => body?.name === "validate");
+}
 
 test("queue unlock revalidates the FIFO head (ready bot #11 before human #12)", async () => {
   const { resolveRepoEggyConfig } = await import("../action/gitops.mjs");
@@ -1167,11 +1295,21 @@ test("queue unlock revalidates the FIFO head (ready bot #11 before human #12)", 
 
   // Priority sync PRs still go first.
   const syncPr = makeHumanPr(20, "sync", { title: "chore: sync main", head: { ref: "main", sha: "c".repeat(40), repo: { full_name: "mnrendra/demo" } } });
-  const syncGh = makeQueueMockGh({ openPrs: [pr11, syncPr], fullPrs: { 11: pr11, 20: syncPr } });
+  const syncGh = makeQueueMockGh({
+    openPrs: [pr11, syncPr],
+    fullPrs: { 11: pr11, 20: syncPr },
+    issues: { 20: { number: 20, title: "chore: sync main", state: "open", author_association: "OWNER" } },
+    commits: { 20: [{ sha: syncPr.head.sha, commit: { message: "chore: sync main" }, parents: [{}] }] },
+  });
   await runPrCloseMode(syncGh, closedEvent, allCfg);
   assert.equal(
     syncGh.calls.find((c) => /^\/repos\/mnrendra\/demo\/pulls\/\d+$/.test(c.path))?.path,
     "/repos/mnrendra/demo/pulls/20"
+  );
+  const syncChecks = getValidateCheckRuns(syncGh);
+  assert.deepEqual(
+    syncChecks.map((b) => [b.head_sha, b.conclusion]),
+    [[syncPr.head.sha, "success"]]
   );
 
   // In ready-only mode Draft PRs never block, so the Ready FIFO head is unlocked first.
@@ -1179,11 +1317,21 @@ test("queue unlock revalidates the FIFO head (ready bot #11 before human #12)", 
     JSON.stringify({ mainBranch: "main", devBranch: "dev", devQueueLock: "ready-only" })
   );
   const draftFirst = makeHumanPr(3, "early-draft", { draft: true });
-  const roGh = makeQueueMockGh({ openPrs: [draftFirst, pr12], fullPrs: { 3: draftFirst, 12: pr12 } });
+  const roGh = makeQueueMockGh({
+    openPrs: [draftFirst, pr12],
+    fullPrs: { 3: draftFirst, 12: pr12 },
+    issues: { 12: { number: 12, title: "feat: human", state: "open", author_association: "OWNER" } },
+    commits: { 12: [{ sha: pr12.head.sha, commit: { message: "feat: human" }, parents: [{}] }] },
+  });
   await runPrCloseMode(roGh, closedEvent, readyOnlyCfg);
   assert.equal(
     roGh.calls.find((c) => /^\/repos\/mnrendra\/demo\/pulls\/\d+$/.test(c.path))?.path,
     "/repos/mnrendra/demo/pulls/12"
+  );
+  const roChecks = getValidateCheckRuns(roGh);
+  assert.deepEqual(
+    roChecks.map((b) => [b.head_sha, b.conclusion]),
+    [[pr12.head.sha, "success"]]
   );
 });
 

@@ -1290,24 +1290,32 @@ async function findBlockingActiveIntegrationPr(
 
   // Enforce strict FIFO by PR number so simultaneous PRs never mutually deadlock. A reopened PR
   // must never steal ownership from a higher-numbered PR that already holds the queue, so it
-  // queues behind any other open PR. PRs that are themselves queued (guard comment shows the
-  // lock notice) never own the queue, so they are skipped to keep the active owner unblocked.
+  // queues behind any other open PR. A queued PR (guard comment shows the lock notice) is skipped
+  // only while the PR named in its notice is still open and enforcing the lock (e.g. a reopened
+  // PR queued behind the current owner). A stale notice whose blocker already closed does not
+  // prove anything: that PR is the pending FIFO head, so it keeps blocking later PRs.
+  const liveOwnerNumbers = new Set([currentPrNumber, ...blockingPool.map((p) => p.number)]);
   const candidates =
     action === "reopened" ? blockingPool : blockingPool.filter((p) => p.number < currentPrNumber);
   for (const candidate of candidates) {
-    if (await isPrQueuedBehindAnotherPr(gh, candidate.number)) continue;
+    if (await isPrQueuedBehindLiveOwner(gh, candidate.number, liveOwnerNumbers)) continue;
     return candidate;
   }
   return null;
 }
 
 const PR_QUEUED_NOTICE = "🔒 **Pull Request Queued";
+const PR_QUEUED_BLOCKER_RE = /is currently locked while Pull Request #(\d+)\b/;
 
-async function isPrQueuedBehindAnotherPr(gh, prNumber) {
+async function isPrQueuedBehindLiveOwner(gh, prNumber, liveOwnerNumbers) {
   if (typeof gh?.findCommentWithMarker !== "function") return false;
   try {
     const comment = await gh.findCommentWithMarker(prNumber, PR_GUARD_MARKER);
-    return typeof comment?.body === "string" && comment.body.includes(PR_QUEUED_NOTICE);
+    if (typeof comment?.body !== "string" || !comment.body.includes(PR_QUEUED_NOTICE)) return false;
+    const blocker = PR_QUEUED_BLOCKER_RE.exec(comment.body);
+    if (!blocker) return false;
+    const blockerNumber = Number(blocker[1]);
+    return blockerNumber !== prNumber && liveOwnerNumbers.has(blockerNumber);
   } catch {
     return false;
   }
