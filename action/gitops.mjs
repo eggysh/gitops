@@ -288,6 +288,10 @@ export function isDependabotSecurityPrTargetingMain({
 export const DEFAULT_DEPENDABOT_POOL_BRANCH = "chore/dependabot";
 export const DEFAULT_DEPENDABOT_POOL_ISSUE_TITLE = "chore: dependabot";
 
+function isConflictingRefNamespace(branch, stem) {
+  return branch === stem || branch.startsWith(`${stem}/`) || stem.startsWith(`${branch}/`);
+}
+
 export function validateDependabotPoolBranch(raw, reserved) {
   const valid = validateBranchName(raw, "dependabot-pool-branch");
   const lower = valid.toLowerCase();
@@ -303,12 +307,12 @@ export function validateDependabotPoolBranch(raw, reserved) {
       `Invalid dependabot-pool-branch '${valid}': would collide with bot PR refs (e.g. 'dependabot/*'). Use '${DEFAULT_DEPENDABOT_POOL_BRANCH}'.`
     );
   }
+  const releaseStem = reserved.releaseStem || "release";
   if (
     valid === reserved.mainBranch ||
     valid === reserved.devBranch ||
-    (reserved.hotfixBranch &&
-      (valid === reserved.hotfixBranch || valid.startsWith(`${reserved.hotfixBranch}/`))) ||
-    valid.startsWith("release/")
+    (reserved.hotfixBranch && isConflictingRefNamespace(valid, reserved.hotfixBranch)) ||
+    isConflictingRefNamespace(valid, releaseStem)
   ) {
     throw new GitOpsError(
       `Invalid dependabot-pool-branch '${valid}': cannot conflict with protected branches.`
@@ -564,6 +568,7 @@ export function buildBranchMatrix({
       mainBranch: validMain,
       devBranch: validDev,
       hotfixBranch: validHotfix,
+      releaseStem: validReleaseStem,
       allowedTypes,
     });
     targets.set(validPoolBranch, {

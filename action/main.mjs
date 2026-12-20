@@ -234,6 +234,8 @@ async function run() {
           devBranch: resolvedDev,
           releaseBranch: resolvedRelease,
           hotfixBranch: resolvedHotfix,
+          dependabotPoolBranch:
+            repoConfig?.dependabotMode === "branch-pool" ? repoConfig.dependabotPoolBranch ?? null : null,
           mainAllowedSources: getInput("main-allowed-sources", ""),
           mainAllowedPrefixes: getInput("main-allowed-prefixes", ""),
           devAllowedSources: getInput("dev-allowed-sources", ""),
@@ -255,7 +257,7 @@ async function run() {
     hotfixBranch: branchMatrix.hotfixBranch,
     branchMatrix,
     dependabotMode: repoConfig?.dependabotMode || "draft-pool",
-    dependabotPoolBranch: repoConfig?.dependabotPoolBranch ?? null,
+    dependabotPoolBranch: branchMatrix.dependabotPoolBranch ?? null,
     ...(repoConfig?.accountType ? { accountType: repoConfig.accountType } : {}),
     ...(repoConfig?.devQueueLock ? { devQueueLock: repoConfig.devQueueLock } : {}),
     allowedTypes,
