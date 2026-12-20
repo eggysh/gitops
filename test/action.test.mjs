@@ -841,3 +841,86 @@ test("branch-pool mode in Action: rejects D/F collision, blocks human PR to chor
   );
   assert.equal(gqlCalls.some((q) => q.includes("convertPullRequestToDraft")), true);
 });
+
+test("runIssueMode reuses chore/dependabot without creating chore/dependabot-<issueNumber> even without body marker or with open PR", async () => {
+  const { resolveRepoEggyConfig } = await import("../action/gitops.mjs");
+  const { runIssueMode } = await import("../action/handlers.mjs");
+  const createdRefs = [];
+  const gqlMutations = [];
+  const botComments = [];
+  const mockGh = {
+    owner: "eggysh",
+    repo: "demo",
+    repository: "eggysh/demo",
+    repoWebUrl: "https://github.com/eggysh/demo",
+    async rest(path, init = {}) {
+      if (path === "/repos/eggysh/demo/git/ref/heads/dev") {
+        return { ok: true, status: 200, data: { object: { sha: "d".repeat(40) } } };
+      }
+      if (path === "/repos/eggysh/demo/git/ref/heads/chore/dependabot") {
+        return { ok: true, status: 200, data: { object: { sha: "d".repeat(40) } } };
+      }
+      if (path.startsWith("/repos/eggysh/demo/pulls?state=open&head=")) {
+        return {
+          ok: true,
+          status: 200,
+          data: [{ number: 99, title: "chore: dependabot", head: { repo: { full_name: "eggysh/demo" } } }],
+        };
+      }
+      if (init.method === "POST" && path === "/repos/eggysh/demo/git/refs") {
+        if (init.body?.ref) createdRefs.push(init.body.ref);
+        return { ok: true, status: 201, data: {} };
+      }
+      if (path.includes("/issues/15/comments")) {
+        return { ok: true, status: 200, data: [] };
+      }
+      return { ok: true, status: 200, data: {} };
+    },
+    async graphql(query, variables = {}) {
+      if (query.includes("linkedBranches")) {
+        return { ok: true, status: 200, data: { node: { linkedBranches: { nodes: [] } } } };
+      }
+      gqlMutations.push({ query, variables });
+      return { ok: true, status: 200, data: {} };
+    },
+    async findCommentWithMarker() {
+      return null;
+    },
+    async upsertBotComment(_issueNumber, _marker, body) {
+      botComments.push(body);
+      return { id: 1 };
+    },
+  };
+
+  const poolCfg = resolveRepoEggyConfig(
+    JSON.stringify({
+      mainBranch: "main",
+      devBranch: "dev",
+      dependabotMode: "branch-pool",
+      dependabotPoolBranch: "chore/dependabot",
+      workflowMode: "action",
+    })
+  );
+
+  await runIssueMode(
+    mockGh,
+    {
+      action: "opened",
+      issue: {
+        number: 15,
+        node_id: "I_pool_15",
+        title: "chore: dependabot",
+        body: "Automated Dependabot pool tracking issue (no existing-branch marker).",
+        author_association: "OWNER",
+        user: { login: "mnrendra" },
+      },
+      repository: { node_id: "R_demo" },
+    },
+    poolCfg
+  );
+
+  assert.deepEqual(createdRefs, []);
+  assert.deepEqual(gqlMutations, []);
+  assert.equal(botComments.some((b) => b.includes("chore/dependabot-15")), false);
+  assert.equal(botComments.some((b) => b.includes("chore/dependabot")), true);
+});

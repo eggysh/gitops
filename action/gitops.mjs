@@ -286,6 +286,7 @@ export function isDependabotSecurityPrTargetingMain({
 }
 
 export const DEFAULT_DEPENDABOT_POOL_BRANCH = "chore/dependabot";
+export const DEFAULT_DEPENDABOT_POOL_ISSUE_TITLE = "chore: dependabot";
 
 export function validateDependabotPoolBranch(raw, reserved) {
   const valid = validateBranchName(raw, "dependabot-pool-branch");

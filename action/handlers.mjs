@@ -2,6 +2,8 @@ import {
   buildBranchMatrix,
   buildPrDescription,
   compareSemver,
+  DEFAULT_DEPENDABOT_POOL_BRANCH,
+  DEFAULT_DEPENDABOT_POOL_ISSUE_TITLE,
   extractBreakingNotes,
   extractLinkedIssueNumbers,
   extractReleaseSummary,
@@ -743,6 +745,7 @@ async function createBranchFromDev(
     desiredBranch,
     allowNumericSuffix = true,
     reuseExistingBranch = false,
+    alwaysReuseExisting = false,
     expectedTitle = "",
     issueAuthor = "",
     explicitBaseBranch = null,
@@ -787,6 +790,9 @@ async function createBranchFromDev(
       if (alreadyLinked) {
         return { branchName, resolvedDev };
       }
+    }
+    if (alwaysReuseExisting) {
+      return { branchName, resolvedDev };
     }
     if (!allowNumericSuffix) {
       if (await hasOpenPullRequestForHead(gh, branchName, { issueNumber, expectedTitle, issueAuthor })) {
@@ -868,6 +874,9 @@ async function createBranchFromDev(
         `/repos/${gh.repository}/git/ref/heads/${encodeRef(branchName)}`
       );
       if (verifyExisting.ok && typeof verifyExisting.data?.object?.sha === "string") {
+        if (alwaysReuseExisting) {
+          return { branchName, resolvedDev };
+        }
         if (await hasOpenPullRequestForHead(gh, branchName, { issueNumber, expectedTitle, issueAuthor })) {
           throw new ActionRuntimeError(
             `Branch '${branchName}' already exists and is in use by an open Pull Request.`
@@ -1053,6 +1062,11 @@ export async function runIssueMode(gh, event, config) {
     parsed.branchName
   );
   const issueAuthor = String(issue.user?.login || "").trim();
+  const effectivePoolBranch =
+    config.dependabotPoolBranch?.trim() || DEFAULT_DEPENDABOT_POOL_BRANCH;
+  const isDependabotPoolIssue =
+    parsed.title === DEFAULT_DEPENDABOT_POOL_ISSUE_TITLE ||
+    parsed.branchName === effectivePoolBranch;
 
   const { branchName, resolvedDev } = await createBranchFromDev(gh, {
     config,
@@ -1060,7 +1074,9 @@ export async function runIssueMode(gh, event, config) {
     repositoryNodeId,
     issueNumber,
     desiredBranch: parsed.branchName,
-    reuseExistingBranch: hasMatchingExistingBranchMarker,
+    allowNumericSuffix: !isDependabotPoolIssue,
+    reuseExistingBranch: hasMatchingExistingBranchMarker || isDependabotPoolIssue,
+    alwaysReuseExisting: isDependabotPoolIssue,
     expectedTitle: parsed.title,
     issueAuthor,
     explicitBaseBranch: requestedTaskBase,
