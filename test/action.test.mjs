@@ -559,9 +559,60 @@ test("runIssueMode reuses existing branch when <!-- eggy-existing-branch: ... --
           deletedRefs.some((u) => u.includes("dependabot/npm_and_yarn/dev/turbo-2.11.14")),
           true
         );
+
+        const countBeforeNullRepo = deletedRefs.length;
+        const evNullRepoPath = join(tmp, "ev-pr-close-null.json");
+        writeFileSync(
+          evNullRepoPath,
+          JSON.stringify({
+            action: "closed",
+            pull_request: {
+              number: 10,
+              merged: false,
+              user: { login: "renovate[bot]", type: "Bot" },
+              head: {
+                ref: "renovate/pending",
+                repo: null,
+              },
+              base: { ref: "dev" },
+            },
+          })
+        );
+        const run3 = await runNodeScript(MAIN_ENTRY, {
+          PATH: process.env.PATH,
+          "INPUT_GITHUB-TOKEN": "ghs_explicitToken0123456789abcdef",
+          GITHUB_EVENT_NAME: "pull_request_target",
+          GITHUB_EVENT_PATH: evNullRepoPath,
+          GITHUB_REPOSITORY: "mnrendra/demo",
+          GITHUB_API_URL: origin,
+          GITHUB_GRAPHQL_URL: `${origin}/graphql`,
+          GITHUB_SERVER_URL: origin,
+        });
+        assert.equal(run3.status, 0, run3.stderr);
+        assert.equal(deletedRefs.length, countBeforeNullRepo);
       }
     );
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("gitops security hardening: GraphQL host mismatch and private/rebinding broker-url rejected", async () => {
+  const { createGitHubClient } = await import("../action/github.mjs");
+  const { normalizeBrokerUrl } = await import("../action/oidc.mjs");
+
+  assert.throws(
+    () =>
+      createGitHubClient({
+        token: "ghs_explicitToken0123456789abcdef",
+        repository: "eggysh/gitops",
+        apiUrl: "https://api.github.com",
+        graphqlUrl: "https://attacker.example.com/graphql",
+      }),
+    /must match GITHUB_API_URL host/
+  );
+  assert.throws(
+    () => normalizeBrokerUrl("https://169.254.169.254"),
+    /disallowed private or rebinding host/
+  );
 });

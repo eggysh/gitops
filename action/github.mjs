@@ -67,6 +67,75 @@ export function setOutput(key, value, env = process.env) {
   setFileKeyValue(filePath, key, value);
 }
 
+const MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
+const REBIND_WILDCARD_DOMAIN_RE = /\.(?:nip|sslip|xip|localtest|lvh)\.me$|\.(?:nip|sslip|xip)\.io$/i;
+
+export function isDisallowedNonLoopbackHost(rawHost) {
+  const host = String(rawHost || "").toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host || host.endsWith(".internal") || host.endsWith(".local") || REBIND_WILDCARD_DOMAIN_RE.test(host)) {
+    return true;
+  }
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (ipv4Match) {
+    const a = Number(ipv4Match[1]);
+    const b = Number(ipv4Match[2]);
+    return (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      a >= 224
+    );
+  }
+  if (host.includes(":")) {
+    return (
+      host === "::" ||
+      host === "::1" ||
+      host.startsWith("fc") ||
+      host.startsWith("fd") ||
+      host.startsWith("fe80") ||
+      host.startsWith("::ffff:127.") ||
+      host.startsWith("::ffff:10.") ||
+      host.startsWith("::ffff:169.254.") ||
+      host.startsWith("::ffff:192.168.")
+    );
+  }
+  return false;
+}
+
+async function readBoundedResponseText(res, maxBytes = MAX_RESPONSE_BYTES) {
+  if (!res.body) {
+    const text = await res.text();
+    if (Buffer.byteLength(text, "utf8") > maxBytes) {
+      throw new ActionRuntimeError(`GitHub API response exceeded ${maxBytes} bytes limit.`);
+    }
+    return text;
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new ActionRuntimeError(`GitHub API response exceeded ${maxBytes} bytes limit.`);
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total).toString("utf8");
+}
+
 export function validateEndpointUrl(name, rawUrl) {
   let url;
   try {
@@ -83,6 +152,9 @@ export function validateEndpointUrl(name, rawUrl) {
   const isLoopback = LOOPBACK_HOSTS.has(url.hostname);
   if (url.protocol !== "https:" && !(url.protocol === "http:" && isLoopback)) {
     throw new ActionRuntimeError(`${name} must use HTTPS.`);
+  }
+  if (!isLoopback && isDisallowedNonLoopbackHost(url.hostname)) {
+    throw new ActionRuntimeError(`${name} points to a disallowed private or rebinding host.`);
   }
   return url.toString().replace(/\/+$/, "");
 }
@@ -140,6 +212,9 @@ export function createGitHubClient({ token, repository, apiUrl, graphqlUrl, serv
 
   const baseApi = validateEndpointUrl("GITHUB_API_URL", apiUrl || "https://api.github.com");
   const baseGraphql = validateEndpointUrl("GITHUB_GRAPHQL_URL", graphqlUrl || `${baseApi}/graphql`);
+  if (new URL(baseGraphql).hostname.toLowerCase() !== new URL(baseApi).hostname.toLowerCase()) {
+    throw new ActionRuntimeError("GITHUB_GRAPHQL_URL host must match GITHUB_API_URL host.");
+  }
   const baseServer = validateEndpointUrl("GITHUB_SERVER_URL", serverUrl || "https://github.com");
   const [owner, repo] = repository.split("/");
 
@@ -166,7 +241,7 @@ export function createGitHubClient({ token, repository, apiUrl, graphqlUrl, serv
       throw new ActionRuntimeError(`GitHub API request failed (${method} ${path}): ${err?.message || err}`);
     }
 
-    const text = await res.text();
+    const text = await readBoundedResponseText(res);
     let data = null;
     try {
       data = text ? JSON.parse(text) : null;
@@ -194,7 +269,13 @@ export function createGitHubClient({ token, repository, apiUrl, graphqlUrl, serv
     } catch (err) {
       return { status: 0, ok: false, data: null, errors: [{ message: String(err?.message || err) }] };
     }
-    const json = await res.json().catch(() => ({}));
+    const text = await readBoundedResponseText(res);
+    let json = {};
+    try {
+      json = text ? JSON.parse(text) : {};
+    } catch {
+      json = {};
+    }
     return { status: res.status, ok: res.ok && !json.errors?.length, data: json.data, errors: json.errors };
   }
 

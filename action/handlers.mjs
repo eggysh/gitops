@@ -444,10 +444,10 @@ async function cascadeReplayOpenWorkBranchesOntoBase({
   const seenHeads = new Set();
   const cascaded = [];
   for (const pr of items) {
-    if (pr?.head?.repo?.fork === true) continue;
+    if (!pr?.head?.repo || pr.head.repo.fork === true) continue;
     const headRepoName =
       typeof pr?.head?.repo?.full_name === "string" ? pr.head.repo.full_name.trim() : "";
-    if (headRepoName && headRepoName.toLowerCase() !== String(repository).toLowerCase()) continue;
+    if (headRepoName.toLowerCase() !== String(repository).toLowerCase()) continue;
     const headRef = typeof pr?.head?.ref === "string" ? pr.head.ref.trim() : "";
     if (
       !headRef ||
@@ -524,10 +524,10 @@ async function cascadeSyncActiveReleaseBranchesOntoMain({
     const prNum = typeof pr?.number === "number" ? pr.number : null;
     if (excludePrNumber !== null && prNum === excludePrNumber) continue;
     if (typeof pr?.base?.ref === "string" && pr.base.ref !== mainBranch) continue;
-    if (pr?.head?.repo?.fork === true) continue;
+    if (!pr?.head?.repo || pr.head.repo.fork === true) continue;
     const headRepoName =
       typeof pr?.head?.repo?.full_name === "string" ? pr.head.repo.full_name.trim() : "";
-    if (headRepoName && headRepoName.toLowerCase() !== String(repository).toLowerCase()) continue;
+    if (headRepoName.toLowerCase() !== String(repository).toLowerCase()) continue;
 
     const headRef = typeof pr?.head?.ref === "string" ? pr.head.ref.trim() : "";
     const headSha = typeof pr?.head?.sha === "string" ? pr.head.sha.trim() : "";
@@ -697,6 +697,38 @@ async function resolveDevBranchRef(gh, config) {
   );
 }
 
+async function hasOpenPullRequestForHead(gh, branchName, ownIssueCtx = null) {
+  const owner = gh.owner || gh.repository.split("/")[0] || "";
+  const openPrsRes = await gh.rest(
+    `/repos/${gh.repository}/pulls?state=open&head=${encodeURIComponent(`${owner}:${branchName}`)}&per_page=5`
+  );
+  if (!openPrsRes.ok || !Array.isArray(openPrsRes.data)) return true;
+  if (openPrsRes.data.length === 0) return false;
+  if (ownIssueCtx && ownIssueCtx.issueNumber) {
+    const issueNum = ownIssueCtx.issueNumber;
+    const issueRefRe = new RegExp(`(?:^|[^\\w#])#${issueNum}(?:$|\\D)`, "i");
+    const otherPrs = openPrsRes.data.filter((item) => {
+      const prHeadRepo = String(item?.head?.repo?.full_name || "").trim();
+      if (!prHeadRepo || prHeadRepo.toLowerCase() !== gh.repository.toLowerCase()) return true;
+      const prBody = String(item?.body || "");
+      if (issueRefRe.test(prBody)) return false;
+      const prTitle = String(item?.title || "").trim();
+      const prAuthor = String(item?.user?.login || "").trim().toLowerCase();
+      if (
+        ownIssueCtx.expectedTitle &&
+        ownIssueCtx.issueAuthor &&
+        prTitle === ownIssueCtx.expectedTitle &&
+        prAuthor === ownIssueCtx.issueAuthor.toLowerCase()
+      ) {
+        return false;
+      }
+      return true;
+    });
+    return otherPrs.length > 0;
+  }
+  return true;
+}
+
 async function createBranchFromDev(
   gh,
   {
@@ -706,6 +738,9 @@ async function createBranchFromDev(
     issueNumber,
     desiredBranch,
     allowNumericSuffix = true,
+    reuseExistingBranch = false,
+    expectedTitle = "",
+    issueAuthor = "",
     explicitBaseBranch = null,
   }
 ) {
@@ -750,9 +785,31 @@ async function createBranchFromDev(
       }
     }
     if (!allowNumericSuffix) {
+      if (await hasOpenPullRequestForHead(gh, branchName, { issueNumber, expectedTitle, issueAuthor })) {
+        throw new ActionRuntimeError(
+          `Branch '${branchName}' already exists and is in use by an open Pull Request.`
+        );
+      }
+      return { branchName, resolvedDev };
+    }
+    if (
+      reuseExistingBranch &&
+      !(await hasOpenPullRequestForHead(gh, branchName, { issueNumber, expectedTitle, issueAuthor }))
+    ) {
       return { branchName, resolvedDev };
     }
     branchName = `${desiredBranch}-${issueNumber}`;
+    const checkSuffixed = await gh.rest(
+      `/repos/${gh.repository}/git/ref/heads/${encodeRef(branchName)}`
+    );
+    if (
+      checkSuffixed.ok &&
+      (await hasOpenPullRequestForHead(gh, branchName, { issueNumber, expectedTitle, issueAuthor }))
+    ) {
+      throw new ActionRuntimeError(
+        `Branch '${branchName}' already exists and is in use by an open Pull Request.`
+      );
+    }
   }
 
   if (issueNodeId) {
@@ -807,6 +864,11 @@ async function createBranchFromDev(
         `/repos/${gh.repository}/git/ref/heads/${encodeRef(branchName)}`
       );
       if (verifyExisting.ok && typeof verifyExisting.data?.object?.sha === "string") {
+        if (await hasOpenPullRequestForHead(gh, branchName, { issueNumber, expectedTitle, issueAuthor })) {
+          throw new ActionRuntimeError(
+            `Branch '${branchName}' already exists and is in use by an open Pull Request.`
+          );
+        }
         return { branchName, resolvedDev };
       }
     }
@@ -976,16 +1038,17 @@ export async function runIssueMode(gh, event, config) {
     return;
   }
 
-function extractValidatedExistingBranchFromIssueBody(issueBody, expectedBranch) {
-  const m = /<!--\s*eggy-existing-branch:\s*([^\s>]+)\s*-->/.exec(String(issueBody ?? ""));
-  if (!m?.[1]) return false;
-  return m[1].trim() === expectedBranch;
-}
+  const extractValidatedExistingBranchFromIssueBody = (issueBody, expectedBranch) => {
+    const m = /<!--\s*eggy-existing-branch:\s*([^\s>]+)\s*-->/.exec(String(issueBody ?? ""));
+    if (!m?.[1]) return false;
+    return m[1].trim() === expectedBranch;
+  };
 
   const hasMatchingExistingBranchMarker = extractValidatedExistingBranchFromIssueBody(
     issue.body,
     parsed.branchName
   );
+  const issueAuthor = String(issue.user?.login || "").trim();
 
   const { branchName, resolvedDev } = await createBranchFromDev(gh, {
     config,
@@ -993,7 +1056,9 @@ function extractValidatedExistingBranchFromIssueBody(issueBody, expectedBranch) 
     repositoryNodeId,
     issueNumber,
     desiredBranch: parsed.branchName,
-    allowNumericSuffix: !hasMatchingExistingBranchMarker,
+    reuseExistingBranch: hasMatchingExistingBranchMarker,
+    expectedTitle: parsed.title,
+    issueAuthor,
     explicitBaseBranch: requestedTaskBase,
   });
 
@@ -1458,7 +1523,7 @@ async function revalidateNextQueuedPrInAction(gh, config, baseBranch, closedPrNu
     await runPrValidateMode(gh, { action: "synchronize", pull_request: prPayload }, config);
     const nextHeadSha = String(prPayload.head?.sha || "");
     if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(nextHeadSha)) {
-      await gh.rest(`/repos/${gh.repository}/check-runs`, {
+      const checkRes = await gh.rest(`/repos/${gh.repository}/check-runs`, {
         method: "POST",
         body: {
           name: "validate",
@@ -1471,9 +1536,28 @@ async function revalidateNextQueuedPrInAction(gh, config, baseBranch, closedPrNu
           },
         },
       });
+      if (!checkRes.ok) {
+        logWarning(`Failed to post unlocked validate check-run on PR #${nextItem.number} (HTTP ${checkRes.status}).`);
+      }
     }
     console.log(`Unlocked and re-validated queued PR #${nextItem.number} on '${baseBranch}'.`);
   } catch (err) {
+    const nextHeadSha = String(prPayload.head?.sha || "");
+    if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(nextHeadSha)) {
+      await gh.rest(`/repos/${gh.repository}/check-runs`, {
+        method: "POST",
+        body: {
+          name: "validate",
+          head_sha: nextHeadSha,
+          status: "completed",
+          conclusion: "failure",
+          output: {
+            title: "Pull Request governance checks failed after queue unlock",
+            summary: String(err?.message || err).slice(0, 1000),
+          },
+        },
+      }).catch(() => {});
+    }
     logWarning(`Queued PR #${nextItem.number} re-validation failed: ${err?.message || err}`);
   }
 }
@@ -1484,7 +1568,7 @@ async function cleanupClosedEphemeralBotBranch(gh, pr, config) {
   const headRef = String(pr.head?.ref || "").trim();
   if (!headRef) return;
   const headRepoFullName = String(pr.head?.repo?.full_name || "").trim();
-  if (headRepoFullName && headRepoFullName.toLowerCase() !== gh.repository.toLowerCase()) {
+  if (headRepoFullName.toLowerCase() !== gh.repository.toLowerCase()) {
     return;
   }
   const isEphemeralBotBranch =
@@ -1493,15 +1577,36 @@ async function cleanupClosedEphemeralBotBranch(gh, pr, config) {
     headRef.startsWith("stepsecurity/");
   if (!isEphemeralBotBranch) return;
   const protectedSet = new Set([config?.mainBranch || "main", config?.devBranch || "dev"]);
-  if (protectedSet.has(headRef) || headRef.startsWith("release/") || headRef.startsWith("hotfix")) {
+  const releaseStem = config?.releaseBranch
+    ? extractVersionedBranchStem(config.releaseBranch, "release-branch") || "release"
+    : "release";
+  const hotfixBranchRaw = config?.hotfixBranch ?? config?.branchMatrix?.hotfixBranch ?? null;
+  const hotfixStem = (hotfixBranchRaw || "hotfix").replace(/\/\*+$/, "");
+  if (
+    protectedSet.has(headRef) ||
+    headRef.startsWith("release/") ||
+    headRef.startsWith("hotfix") ||
+    isReleaseStagingBranch(headRef, releaseStem) ||
+    (releaseStem && (headRef === releaseStem || headRef.startsWith(`${releaseStem}/`))) ||
+    Boolean(hotfixBranchRaw && (headRef === hotfixBranchRaw || isHotfixStagingBranch(headRef, hotfixBranchRaw))) ||
+    (hotfixStem && (headRef === hotfixStem || headRef.startsWith(`${hotfixStem}/`)))
+  ) {
     return;
   }
   try {
     const owner = gh.repository.split("/")[0] || "";
-    const openRes = await gh.rest(
-      `/repos/${gh.repository}/pulls?state=open&head=${encodeURIComponent(`${owner}:${headRef}`)}&per_page=5`
-    );
-    if (openRes.ok && Array.isArray(openRes.data) && openRes.data.length > 0) {
+    const [openHeadRes, openBaseRes] = await Promise.all([
+      gh.rest(`/repos/${gh.repository}/pulls?state=open&head=${encodeURIComponent(`${owner}:${headRef}`)}&per_page=5`),
+      gh.rest(`/repos/${gh.repository}/pulls?state=open&base=${encodeURIComponent(headRef)}&per_page=5`),
+    ]);
+    if (
+      !openHeadRes.ok ||
+      !Array.isArray(openHeadRes.data) ||
+      openHeadRes.data.length > 0 ||
+      !openBaseRes.ok ||
+      !Array.isArray(openBaseRes.data) ||
+      openBaseRes.data.length > 0
+    ) {
       return;
     }
     const delRes = await gh.rest(`/repos/${gh.repository}/git/refs/heads/${encodeRef(headRef)}`, {

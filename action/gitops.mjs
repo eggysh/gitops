@@ -478,7 +478,11 @@ const UTF8_ENCODER = new TextEncoder();
 const TRUSTED_PRE_RELEASE_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 const TRUSTED_PRE_RELEASE_BOTS = new Set([
   "eggysh[bot]",
+  "eggysh-hot[bot]",
+  "eggysh-stg[bot]",
   "eggysh-dev[bot]",
+  "eggysh-local[bot]",
+  "eggysh-rc[bot]",
   "dependabot[bot]",
   "renovate[bot]",
   "step-security-bot[bot]",
@@ -532,7 +536,9 @@ export function resolveRepoEggyConfig(rawJson) {
   }
   let parsed;
   try {
-    parsed = JSON.parse(text);
+    parsed = JSON.parse(text, (key, value) =>
+      key === "__proto__" || key === "constructor" || key === "prototype" ? undefined : value
+    );
   } catch {
     throw new GitOpsError("Invalid JSON in .github/eggy.json.");
   }
