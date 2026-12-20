@@ -735,3 +735,109 @@ test("Virtual Draft Pool: security PR auto-retarget main->dev, auto-draft on ope
     cfg
   );
 });
+
+test("branch-pool mode in Action: rejects D/F collision, blocks human PR to chore/dependabot, keeps minor/patch Ready & parks major as Draft", async () => {
+  const { resolveRepoEggyConfig, validateDependabotPoolBranch } = await import("../action/gitops.mjs");
+  const { runPrValidateMode } = await import("../action/handlers.mjs");
+
+  assert.throws(
+    () =>
+      validateDependabotPoolBranch("dependabot", {
+        mainBranch: "main",
+        devBranch: "dev",
+        hotfixBranch: "hotfix",
+      }),
+    /collide with bot PR refs/
+  );
+
+  const poolCfg = resolveRepoEggyConfig(
+    JSON.stringify({ mainBranch: "main", devBranch: "dev", dependabotMode: "branch-pool" })
+  );
+  assert.equal(poolCfg.dependabotPoolBranch, "chore/dependabot");
+
+  const gqlCalls = [];
+  const mockGh = {
+    repository: "mnrendra/demo",
+    async rest(path) {
+      if (path.includes("/pulls?state=open&base=chore%2Fdependabot")) {
+        return { status: 200, ok: true, data: [] };
+      }
+      if (path.startsWith("/repos/mnrendra/demo/issues?state=open")) {
+        return { status: 200, ok: true, data: [] };
+      }
+      return { status: 404, ok: false, data: null };
+    },
+    async graphql(query) {
+      gqlCalls.push(query);
+      return { status: 200, ok: true, data: { convertPullRequestToDraft: { pullRequest: { id: "x", isDraft: true } } } };
+    },
+    async findCommentWithMarker() {
+      return null;
+    },
+    async upsertBotComment() {},
+  };
+
+  // Human PR targeting chore/dependabot is blocked
+  await assert.rejects(
+    runPrValidateMode(
+      mockGh,
+      {
+        action: "opened",
+        pull_request: {
+          number: 30,
+          title: "feat: sneak",
+          body: "",
+          state: "open",
+          draft: false,
+          base: { ref: "chore/dependabot", repo: { full_name: "mnrendra/demo" } },
+          head: { ref: "feat/sneak", sha: "1".repeat(40), repo: { full_name: "mnrendra/demo" } },
+          user: { login: "attacker", type: "User" },
+        },
+      },
+      poolCfg
+    ),
+    /only accepts Pull Requests from/
+  );
+
+  // Minor/patch bot PR stays Ready
+  await runPrValidateMode(
+    mockGh,
+    {
+      action: "opened",
+      pull_request: {
+        number: 31,
+        node_id: "PR_31",
+        title: "chore(deps): bump lodash from 4.17.20 to 4.17.21",
+        body: "",
+        state: "open",
+        draft: false,
+        base: { ref: "chore/dependabot", repo: { full_name: "mnrendra/demo" } },
+        head: { ref: "dependabot/npm_and_yarn/lodash-4.17.21", sha: "2".repeat(40), repo: { full_name: "mnrendra/demo" } },
+        user: { login: "dependabot[bot]", type: "Bot" },
+      },
+    },
+    poolCfg
+  );
+  assert.equal(gqlCalls.length, 0);
+
+  // Major bot PR is converted to Draft
+  await runPrValidateMode(
+    mockGh,
+    {
+      action: "opened",
+      pull_request: {
+        number: 32,
+        node_id: "PR_32",
+        title: "chore(deps): bump react from 18.3.1 to 19.0.0",
+        body: "",
+        state: "open",
+        draft: false,
+        base: { ref: "chore/dependabot", repo: { full_name: "mnrendra/demo" } },
+        head: { ref: "dependabot/npm_and_yarn/react-19.0.0", sha: "3".repeat(40), repo: { full_name: "mnrendra/demo" } },
+        user: { login: "dependabot[bot]", type: "Bot" },
+      },
+    },
+    poolCfg
+  );
+  assert.equal(gqlCalls.some((q) => q.includes("convertPullRequestToDraft")), true);
+});

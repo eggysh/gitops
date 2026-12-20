@@ -10,6 +10,7 @@ import {
   generateChangelogMarkdown,
   hasBreakingChangeMarker,
   hasBreakingCommit,
+  isDependabotPrSafeMinorOrPatch,
   isDependabotSecurityPrTargetingMain,
   isHotfixStagingBranch,
   isReleaseStagingBranch,
@@ -19,6 +20,7 @@ import {
   parseReleaseBranchVersion,
   parseReleaseCommitSubject,
   parseSemver,
+  resolveDependabotTargetBranch,
   resolveTargetBranchRule,
   suggestNextPatchVersion,
   validateBranchName,
@@ -1277,9 +1279,12 @@ async function findBlockingActiveIntegrationPr(
 function isLockedIntegrationOrHotfixTarget(baseRef, config, matrix) {
   const releaseStem = getReleaseStem(config);
   const hotfixStem = config.hotfixBranch || matrix?.hotfixBranch || null;
+  const poolBranch =
+    config.dependabotMode === "branch-pool" ? config.dependabotPoolBranch || null : null;
   return (
     baseRef === config.devBranch ||
     (Array.isArray(matrix?.devCandidates) && matrix.devCandidates.includes(baseRef)) ||
+    Boolean(poolBranch && baseRef === poolBranch) ||
     Boolean(hotfixStem && (baseRef === hotfixStem || isHotfixStagingBranch(baseRef, hotfixStem))) ||
     isReleaseStagingBranch(baseRef, releaseStem)
   );
@@ -1352,13 +1357,26 @@ export async function runPrValidateMode(gh, event, config) {
       config: effectiveConfig,
     })
   ) {
+    let retargetBase = resolveDependabotTargetBranch(effectiveConfig);
+    if (retargetBase !== effectiveConfig.devBranch) {
+      const poolExistsRes = await gh.rest(
+        `/repos/${gh.repository}/git/ref/heads/${encodeRef(retargetBase)}`
+      );
+      if (!poolExistsRes.ok) {
+        retargetBase = effectiveConfig.devBranch;
+      }
+    }
     const retargetRes = await gh.rest(`/repos/${gh.repository}/pulls/${prNumber}`, {
       method: "PATCH",
-      body: { base: effectiveConfig.devBranch },
+      body: { base: retargetBase },
     });
     if (retargetRes.ok) {
+      const safeMinorPatchInPool =
+        effectiveConfig.dependabotMode === "branch-pool" &&
+        retargetBase === effectiveConfig.dependabotPoolBranch &&
+        isDependabotPrSafeMinorOrPatch({ title: prTitle, headRef, body: effectivePrBody });
       let parkedAsDraft = Boolean(pr.draft);
-      if (effectiveConfig.dependabotMode !== "auto-merge" && !parkedAsDraft && prNodeId) {
+      if (effectiveConfig.dependabotMode !== "auto-merge" && !safeMinorPatchInPool && !parkedAsDraft && prNodeId) {
         const draftRes = await gh.graphql(
           `mutation($pullRequestId: ID!) {
             convertPullRequestToDraft(input: { pullRequestId: $pullRequestId }) {
@@ -1381,10 +1399,10 @@ export async function runPrValidateMode(gh, event, config) {
         prNumber,
         PR_GUARD_MARKER,
         [
-          `🛡️ **Dependabot Security Update Retargeted (\`${effectiveConfig.mainBranch}\` → \`${effectiveConfig.devBranch}\`)**`,
+          `🛡️ **Dependabot Security Update Retargeted (\`${effectiveConfig.mainBranch}\` → \`${retargetBase}\`)**`,
           "",
           `- GitHub Security Updates target \`${effectiveConfig.mainBranch}\` by default, which is reserved for signed SemVer releases.`,
-          `- Eggy automatically retargeted this PR onto \`${effectiveConfig.devBranch}\`${parkedAsDraft ? " and parked it in the **Virtual Draft Pool** so it never blocks `eggy push`" : ""}.`,
+          `- Eggy automatically retargeted this PR onto \`${retargetBase}\`${parkedAsDraft ? " and parked it as Draft" : ""}.`,
           `- Run \`eggy deps\` (or \`eggy dependabot\`) or mark this PR **Ready for review** when you are ready to promote it.`,
         ].join("\n")
       );
@@ -1400,7 +1418,7 @@ export async function runPrValidateMode(gh, event, config) {
           .catch(() => undefined);
       }
       console.log(
-        `PR #${prNumber} security update retargeted from '${effectiveConfig.mainBranch}' to '${effectiveConfig.devBranch}'.`
+        `PR #${prNumber} security update retargeted from '${effectiveConfig.mainBranch}' to '${retargetBase}'.`
       );
       return;
     }
@@ -1416,10 +1434,15 @@ export async function runPrValidateMode(gh, event, config) {
   });
 
   // Auto-park newly opened trusted-bot PRs as Draft ("Virtual Draft Pool") when `dependabotMode !== 'auto-merge'`.
+  const isMinorPatchIntoBranchPool =
+    effectiveConfig.dependabotMode === "branch-pool" &&
+    baseRef === effectiveConfig.dependabotPoolBranch &&
+    isDependabotPrSafeMinorOrPatch({ title: prTitle, headRef, body: effectivePrBody });
   let effectiveDraft = Boolean(pr.draft);
   if (
     isTrustedBot &&
     effectiveConfig.dependabotMode !== "auto-merge" &&
+    !isMinorPatchIntoBranchPool &&
     String(event?.action || "") === "opened" &&
     !effectiveDraft &&
     prNodeId

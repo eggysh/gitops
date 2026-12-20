@@ -285,6 +285,91 @@ export function isDependabotSecurityPrTargetingMain({
   );
 }
 
+export const DEFAULT_DEPENDABOT_POOL_BRANCH = "chore/dependabot";
+
+export function validateDependabotPoolBranch(raw, reserved) {
+  const valid = validateBranchName(raw, "dependabot-pool-branch");
+  const lower = valid.toLowerCase();
+  if (
+    lower === "dependabot" ||
+    lower.startsWith("dependabot/") ||
+    lower === "renovate" ||
+    lower.startsWith("renovate/") ||
+    lower === "stepsecurity" ||
+    lower.startsWith("stepsecurity/")
+  ) {
+    throw new GitOpsError(
+      `Invalid dependabot-pool-branch '${valid}': would collide with bot PR refs (e.g. 'dependabot/*'). Use '${DEFAULT_DEPENDABOT_POOL_BRANCH}'.`
+    );
+  }
+  if (
+    valid === reserved.mainBranch ||
+    valid === reserved.devBranch ||
+    (reserved.hotfixBranch &&
+      (valid === reserved.hotfixBranch || valid.startsWith(`${reserved.hotfixBranch}/`))) ||
+    valid.startsWith("release/")
+  ) {
+    throw new GitOpsError(
+      `Invalid dependabot-pool-branch '${valid}': cannot conflict with protected branches.`
+    );
+  }
+  const slashIdx = valid.indexOf("/");
+  const typePrefix = slashIdx > 0 ? valid.slice(0, slashIdx) : "";
+  const allowed = reserved.allowedTypes || DEFAULT_COMMIT_TYPES;
+  if (!typePrefix || !allowed.includes(typePrefix)) {
+    throw new GitOpsError(
+      `Invalid dependabot-pool-branch '${valid}': must use '<type>/<slug>' (e.g. '${DEFAULT_DEPENDABOT_POOL_BRANCH}').`
+    );
+  }
+  return valid;
+}
+
+export function resolveDependabotTargetBranch(config) {
+  return config?.dependabotMode === "branch-pool" && config?.dependabotPoolBranch
+    ? config.dependabotPoolBranch
+    : config?.devBranch || "dev";
+}
+
+export function isDependabotPrSafeMinorOrPatch({ title = "", headRef = "", body = "" } = {}) {
+  const cleanTitle = String(title ?? "").trim();
+  const cleanHead = String(headRef ?? "").trim();
+  const cleanBody = String(body ?? "").trim();
+  if (!cleanTitle) return false;
+
+  const combined = `${cleanTitle}\n${cleanBody}`;
+  if (/\bbreaking\b/i.test(cleanTitle) || /\bmajor\s+(?:update|bump|version)\b/i.test(combined)) {
+    return false;
+  }
+
+  const rangeRe =
+    /\bfrom\s+v?(\d+)\.(\d+)(?:\.(\d+))?(?:-[0-9A-Za-z.-]+)?\s+to\s+v?(\d+)\.(\d+)(?:\.(\d+))?(?:-[0-9A-Za-z.-]+)?\b/gi;
+  const matches = [...cleanTitle.matchAll(rangeRe)];
+  if (matches.length > 0) {
+    for (const m of matches) {
+      const oldMajor = Number(m[1]);
+      const oldMinor = Number(m[2]);
+      const newMajor = Number(m[4]);
+      const newMinor = Number(m[5]);
+      if (!Number.isSafeInteger(oldMajor) || !Number.isSafeInteger(newMajor) || newMajor !== oldMajor) {
+        return false;
+      }
+      if (oldMajor === 0 && newMinor !== oldMinor) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  if (
+    /\bbump\s+the\s+(?:npm-minor-and-patch|github-actions|codeql-action)\b/i.test(cleanTitle) ||
+    cleanHead.includes("minor-and-patch")
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
 /**
  * Build the complete target-branch governance matrix from configurable inputs
  * (with sensible defaults) plus optional `branch-matrix` JSON overrides.
@@ -294,6 +379,7 @@ export function buildBranchMatrix({
   devBranch = "dev",
   releaseBranch = "release/v*",
   hotfixBranch = "hotfix",
+  dependabotPoolBranch = null,
   mainAllowedSources,
   mainAllowedPrefixes,
   devAllowedSources,
@@ -466,11 +552,34 @@ export function buildBranchMatrix({
     }
   }
 
+  let validPoolBranch = null;
+  if (
+    dependabotPoolBranch !== undefined &&
+    dependabotPoolBranch !== null &&
+    String(dependabotPoolBranch).trim() !== "" &&
+    !isNoneKeyword(dependabotPoolBranch)
+  ) {
+    validPoolBranch = validateDependabotPoolBranch(dependabotPoolBranch, {
+      mainBranch: validMain,
+      devBranch: validDev,
+      hotfixBranch: validHotfix,
+      allowedTypes,
+    });
+    targets.set(validPoolBranch, {
+      kind: "integration",
+      allowedSources: [],
+      allowedPrefixes: [],
+      allowedBots: [...resolvedDevBots],
+      sameRepoForSources: true,
+    });
+  }
+
   return {
     mainBranch: validMain,
     devBranch: validDev,
     releaseBranch: validReleaseStem,
     hotfixBranch: validHotfix,
+    dependabotPoolBranch: validPoolBranch,
     devCandidates: devTargetCandidates,
     targets,
   };
@@ -593,6 +702,19 @@ export function resolveRepoEggyConfig(rawJson) {
   }
 
   const allowedTypes = parseAllowedTypes(parsed.allowedTypes);
+  const dependabotMode =
+    parsed.dependabotMode === "auto-merge"
+      ? "auto-merge"
+      : parsed.dependabotMode === "branch-pool"
+        ? "branch-pool"
+        : "draft-pool";
+  const rawPoolBranch =
+    dependabotMode === "branch-pool"
+      ? typeof parsed.dependabotPoolBranch === "string" && parsed.dependabotPoolBranch.trim()
+        ? parsed.dependabotPoolBranch
+        : DEFAULT_DEPENDABOT_POOL_BRANCH
+      : null;
+
   const branchMatrix = buildBranchMatrix({
     mainBranch: typeof parsed.mainBranch === "string" ? parsed.mainBranch : "main",
     devBranch: typeof parsed.devBranch === "string" ? parsed.devBranch : "dev",
@@ -604,6 +726,7 @@ export function resolveRepoEggyConfig(rawJson) {
         : typeof parsed.hotfixBranch === "string"
           ? parsed.hotfixBranch
           : "hotfix",
+    dependabotPoolBranch: rawPoolBranch,
     mainAllowedSources: parsed.mainAllowedSources,
     mainAllowedPrefixes: parsed.mainAllowedPrefixes,
     devAllowedSources: parsed.devAllowedSources,
@@ -643,13 +766,12 @@ export function resolveRepoEggyConfig(rawJson) {
       : accountType === "organization"
         ? "ready-only"
         : undefined;
-  const dependabotMode = parsed.dependabotMode === "auto-merge" ? "auto-merge" : "draft-pool";
-
   return {
     mainBranch: branchMatrix.mainBranch,
     devBranch: branchMatrix.devBranch,
     releaseBranch: branchMatrix.releaseBranch,
     hotfixBranch: branchMatrix.hotfixBranch,
+    dependabotPoolBranch: branchMatrix.dependabotPoolBranch ?? null,
     branchMatrix,
     allowedTypes,
     syncFloatingTags: parsed.syncFloatingTags !== false,
