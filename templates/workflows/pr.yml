@@ -50,16 +50,17 @@ jobs:
           github-token: ${{ steps.token.outputs.token }}
 
   close-linked-issue:
-    if: github.event_name == 'pull_request_target' && github.event.action == 'closed'
+    # The pinned v0.1.1 close handler only acts on merged PRs (linked-issue auto-close).
+    # Widen this to all closes (and grant checks/contents/pull-requests write) only after
+    # re-pinning to a release whose close handler also cleans up unmerged PRs.
+    if: github.event_name == 'pull_request_target' && github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
       group: pr-close-${{ github.event.pull_request.number }}
       cancel-in-progress: false
     permissions:
-      checks: write
-      contents: write
       issues: write
-      pull-requests: write
+      pull-requests: read
     steps:
       - uses: mnrendra/eggy-gitops@2ab9954e11e7c3f341d5043d3dcd012f1b813652 # v0.1.1
