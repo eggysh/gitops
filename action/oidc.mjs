@@ -1,5 +1,6 @@
 import {
   ActionRuntimeError,
+  isDisallowedNonLoopbackHost,
   setFileKeyValue,
   validateEndpointUrl,
 } from "./github.mjs";
@@ -33,6 +34,9 @@ export function normalizeBrokerUrl(raw) {
   const isLoopback = LOOPBACK_HOSTS.has(url.hostname);
   if (url.protocol !== "https:" && !(url.protocol === "http:" && isLoopback)) {
     throw new ActionRuntimeError("broker-url must use HTTPS.");
+  }
+  if (!isLoopback && isDisallowedNonLoopbackHost(url.hostname)) {
+    throw new ActionRuntimeError("broker-url points to a disallowed private or rebinding host.");
   }
 
   return url.origin;

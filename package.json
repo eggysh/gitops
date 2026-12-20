@@ -49,5 +49,5 @@
     "test:watch": "node --test --watch test/action.test.mjs",
     "verify": "pnpm check:production && pnpm check && pnpm test"
   },
-  "packageManager": "pnpm@12.26.0"
+  "packageManager": "pnpm@12.30.1"
 }
