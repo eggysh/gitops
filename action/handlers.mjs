@@ -1288,8 +1288,33 @@ async function findBlockingActiveIntegrationPr(
 
   blockingPool.sort((a, b) => a.number - b.number);
 
-  // Always enforce strict FIFO by PR number so simultaneous PRs never mutually deadlock.
-  return blockingPool.find((p) => p.number < currentPrNumber) || null;
+  // Enforce strict FIFO by PR number so simultaneous PRs never mutually deadlock. A reopened PR
+  // must never steal ownership from a higher-numbered PR that already holds the queue, so it
+  // queues behind any other open PR. PRs that are themselves queued (guard comment shows the
+  // lock notice) never own the queue, so they are skipped to keep the active owner unblocked.
+  const candidates =
+    action === "reopened" ? blockingPool : blockingPool.filter((p) => p.number < currentPrNumber);
+  for (const candidate of candidates) {
+    if (await isPrQueuedBehindAnotherPr(gh, candidate.number)) continue;
+    return candidate;
+  }
+  return null;
+}
+
+const PR_QUEUED_NOTICE = "🔒 **Pull Request Queued";
+
+async function isPrQueuedBehindAnotherPr(gh, prNumber) {
+  if (typeof gh?.findCommentWithMarker !== "function") return false;
+  try {
+    const comment = await gh.findCommentWithMarker(prNumber, PR_GUARD_MARKER);
+    return typeof comment?.body === "string" && comment.body.includes(PR_QUEUED_NOTICE);
+  } catch {
+    return false;
+  }
+}
+
+function resolveQueueLockMode(config) {
+  return config?.devQueueLock || (config?.accountType === "organization" ? "ready-only" : "all");
 }
 
 function isLockedIntegrationOrHotfixTarget(baseRef, config, matrix) {
@@ -1503,9 +1528,7 @@ export async function runPrValidateMode(gh, event, config) {
   });
 
   if (isLockedQueueTarget && !isPrioritySync) {
-    const resolvedLockMode =
-      effectiveConfig.devQueueLock ||
-      (effectiveConfig.accountType === "organization" ? "ready-only" : "all");
+    const resolvedLockMode = resolveQueueLockMode(effectiveConfig);
     const blockingPr = await findBlockingActiveIntegrationPr(gh, {
       baseBranch: baseRef,
       mainBranch: effectiveConfig.mainBranch,
@@ -1701,14 +1724,15 @@ async function revalidateNextQueuedPrInAction(gh, config, baseBranch, closedPrNu
   if (openItems.length === 0) return;
 
   const baseRule = resolveTargetBranchRule(config.branchMatrix, baseBranch);
+  const lockMode = resolveQueueLockMode(config);
+  // Mirror `findBlockingActiveIntegrationPr`: priority sync PRs first, then strict FIFO by PR
+  // number (in `ready-only` mode Draft PRs never block, so Ready PRs are unlocked first).
   const getRevalidatePriority = (item) => {
     const head = String(item?.head?.ref || "");
     const isDraft = Boolean(item?.draft);
     if (!isDraft && (head === config.mainBranch || head.startsWith("chore/sync-"))) return 0;
-    const itemIsBot = isOpenPrItemTrustedBot(item, baseRule, gh.repository);
-    if (!isDraft && !itemIsBot) return 1;
-    if (!isDraft && itemIsBot) return 2;
-    return 3;
+    if (isDraft && lockMode === "ready-only") return 2;
+    return 1;
   };
 
   const candidates = openItems

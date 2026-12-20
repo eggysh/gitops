@@ -924,3 +924,333 @@ test("runIssueMode reuses chore/dependabot without creating chore/dependabot-<is
   assert.equal(botComments.some((b) => b.includes("chore/dependabot-15")), false);
   assert.equal(botComments.some((b) => b.includes("chore/dependabot")), true);
 });
+
+test("pre-commit hook keeps .env.test subject to sensitive-file rejection", () => {
+  const hook = readFileSync(join(ROOT_DIR, ".githooks", "pre-commit"), "utf8");
+  const exemptLine = hook.split(/\r?\n/).find((l) => l.startsWith("sensitive_files="));
+  assert.ok(exemptLine);
+  assert.match(exemptLine, /\\\.\(example\|sample\|template\)\$/);
+  assert.doesNotMatch(exemptLine, /\|test\)\$/);
+});
+
+test("graphql converts bounded-read failures into the GraphQL failure result", async () => {
+  const { createGitHubClient } = await import("../action/github.mjs");
+  let mode = "truncate";
+  await withMockServer(
+    (req, res) => {
+      if (mode === "truncate") {
+        res.writeHead(200, { "Content-Type": "application/json", "Content-Length": "4096" });
+        res.write('{"data":{"partial":');
+        setTimeout(() => res.destroy(), 20);
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      const chunk = "x".repeat(1024 * 1024);
+      let sent = 0;
+      const pump = () => {
+        while (sent < 11) {
+          sent += 1;
+          if (!res.write(chunk)) {
+            res.once("drain", pump);
+            return;
+          }
+        }
+        res.end();
+      };
+      res.on("error", () => {});
+      pump();
+    },
+    async (origin) => {
+      const gh = createGitHubClient({
+        token: "ghs_explicitToken0123456789abcdef",
+        repository: "mnrendra/demo",
+        apiUrl: origin,
+        graphqlUrl: `${origin}/graphql`,
+        serverUrl: origin,
+        timeoutMs: 5000,
+      });
+      const truncated = await gh.graphql("query { viewer { login } }");
+      assert.equal(truncated.ok, false);
+      assert.equal(truncated.status, 200);
+      assert.equal(truncated.data, null);
+      assert.equal(Array.isArray(truncated.errors) && truncated.errors.length === 1, true);
+
+      mode = "oversize";
+      const oversize = await gh.graphql("query { viewer { login } }");
+      assert.equal(oversize.ok, false);
+      assert.match(oversize.errors[0].message, /exceeded \d+ bytes limit/);
+    }
+  );
+});
+
+test("dependabot pool branch is validated against the resolved release namespace", async () => {
+  const { buildBranchMatrix, resolveRepoEggyConfig, validateDependabotPoolBranch } = await import(
+    "../action/gitops.mjs"
+  );
+  const reserved = { mainBranch: "main", devBranch: "dev", hotfixBranch: "hotfix" };
+
+  assert.equal(validateDependabotPoolBranch("chore/dependabot", reserved), "chore/dependabot");
+  assert.equal(
+    validateDependabotPoolBranch("chore/dependabot", { ...reserved, releaseStem: "chore/releases" }),
+    "chore/dependabot"
+  );
+  assert.throws(() => validateDependabotPoolBranch("release/v1.2.3", reserved), /protected branches/);
+  assert.throws(
+    () => validateDependabotPoolBranch("chore/releases/v1.2.3", { ...reserved, releaseStem: "chore/releases" }),
+    /protected branches/
+  );
+  assert.throws(
+    () => validateDependabotPoolBranch("chore/releases", { ...reserved, releaseStem: "chore/releases" }),
+    /protected branches/
+  );
+  assert.throws(
+    () => validateDependabotPoolBranch("chore/pool", { ...reserved, releaseStem: "chore/pool/rel" }),
+    /protected branches/
+  );
+  assert.throws(() => validateDependabotPoolBranch("fix/hotfix", { ...reserved, hotfixBranch: "fix/hotfix/x" }), /protected branches/);
+
+  assert.throws(
+    () =>
+      resolveRepoEggyConfig(
+        JSON.stringify({
+          mainBranch: "main",
+          devBranch: "dev",
+          releaseBranch: "chore/releases/v*",
+          dependabotMode: "branch-pool",
+          dependabotPoolBranch: "chore/releases/v1.2.3",
+        })
+      ),
+    /cannot conflict with protected branches/
+  );
+  const matrix = buildBranchMatrix({
+    releaseBranch: "chore/releases/v*",
+    dependabotPoolBranch: "chore/dependabot",
+  });
+  assert.equal(matrix.dependabotPoolBranch, "chore/dependabot");
+  assert.equal(matrix.releaseBranch, "chore/releases");
+});
+
+function makeQueueMockGh({ openPrs, queuedPrNumbers = [], fullPrs = {}, issues = {}, commits = {} }) {
+  const calls = [];
+  const comments = [];
+  return {
+    calls,
+    comments,
+    repository: "mnrendra/demo",
+    async rest(path, init) {
+      const method = init?.method || "GET";
+      calls.push({ method, path, body: init?.body });
+      if (method === "POST" && path.endsWith("/check-runs")) {
+        return { status: 201, ok: true, data: {} };
+      }
+      if (method !== "GET") return { status: 200, ok: true, data: {} };
+      if (path.includes("/pulls?state=open&base=dev")) {
+        return { status: 200, ok: true, data: openPrs };
+      }
+      if (path.startsWith("/repos/mnrendra/demo/pulls?state=open&per_page=100")) {
+        return { status: 200, ok: true, data: openPrs };
+      }
+      const pullMatch = path.match(/^\/repos\/mnrendra\/demo\/pulls\/(\d+)$/);
+      if (pullMatch && fullPrs[pullMatch[1]]) {
+        return { status: 200, ok: true, data: fullPrs[pullMatch[1]] };
+      }
+      const commitsMatch = path.match(/^\/repos\/mnrendra\/demo\/pulls\/(\d+)\/commits\?per_page=100&page=1$/);
+      if (commitsMatch && commits[commitsMatch[1]]) {
+        return { status: 200, ok: true, data: commits[commitsMatch[1]] };
+      }
+      const issueMatch = path.match(/^\/repos\/mnrendra\/demo\/issues\/(\d+)$/);
+      if (issueMatch && issues[issueMatch[1]]) {
+        return { status: 200, ok: true, data: issues[issueMatch[1]] };
+      }
+      if (path.includes("/comments")) {
+        return { status: 200, ok: true, data: [] };
+      }
+      return { status: 404, ok: false, data: null };
+    },
+    async graphql() {
+      return { status: 200, ok: true, data: {} };
+    },
+    async findCommentWithMarker(prNumber) {
+      if (queuedPrNumbers.includes(prNumber)) {
+        return { id: prNumber, body: "<!-- eggy-pr-guard -->\n🔒 **Pull Request Queued — Target Branch `dev` Is Currently Locked**" };
+      }
+      return null;
+    },
+    async upsertBotComment(prNumber, _marker, body) {
+      comments.push({ prNumber, body });
+    },
+  };
+}
+
+function makeHumanPr(number, slug, overrides = {}) {
+  return {
+    number,
+    title: `feat: ${slug}`,
+    body: `Closes #${number}`,
+    state: "open",
+    draft: false,
+    base: { ref: "dev", repo: { full_name: "mnrendra/demo" } },
+    head: { ref: `feat/${slug}`, sha: String(number % 10).repeat(40), repo: { full_name: "mnrendra/demo" } },
+    user: { login: "mnrendra", type: "User" },
+    ...overrides,
+  };
+}
+
+test("devQueueLock preserves active queue ownership when an older PR reopens", async () => {
+  const { resolveRepoEggyConfig } = await import("../action/gitops.mjs");
+  const { runPrValidateMode } = await import("../action/handlers.mjs");
+  const cfg = resolveRepoEggyConfig(JSON.stringify({ mainBranch: "main", devBranch: "dev", devQueueLock: "all" }));
+
+  const pr5 = makeHumanPr(5, "older");
+  const pr10 = makeHumanPr(10, "active");
+  const shared = {
+    issues: {
+      5: { number: 5, title: "feat: older", state: "open", author_association: "OWNER" },
+      10: { number: 10, title: "feat: active", state: "open", author_association: "OWNER" },
+    },
+    commits: {
+      5: [{ sha: pr5.head.sha, commit: { message: "feat: older" }, parents: [{}] }],
+      10: [{ sha: pr10.head.sha, commit: { message: "feat: active" }, parents: [{}] }],
+    },
+    fullPrs: { 5: pr5, 10: pr10 },
+  };
+
+  // Reopening #5 while #10 holds the queue must queue #5 behind #10.
+  const reopenGh = makeQueueMockGh({ openPrs: [pr5, pr10], ...shared });
+  await assert.rejects(
+    runPrValidateMode(reopenGh, { action: "reopened", pull_request: pr5 }, cfg),
+    /locked while Pull Request #10/
+  );
+
+  // The active owner #10 keeps passing while #5 sits queued behind it (no mutual deadlock).
+  const ownerGh = makeQueueMockGh({ openPrs: [pr5, pr10], queuedPrNumbers: [5], ...shared });
+  await runPrValidateMode(ownerGh, { action: "synchronize", pull_request: pr10 }, cfg);
+
+  // Strict FIFO still applies to a non-queued older PR.
+  const fifoGh = makeQueueMockGh({ openPrs: [pr5, pr10], ...shared });
+  await assert.rejects(
+    runPrValidateMode(fifoGh, { action: "synchronize", pull_request: pr10 }, cfg),
+    /locked while Pull Request #5/
+  );
+
+  // A reopened PR with no other active owner proceeds.
+  const soloGh = makeQueueMockGh({ openPrs: [pr5, pr10], queuedPrNumbers: [10], ...shared });
+  await runPrValidateMode(soloGh, { action: "reopened", pull_request: pr5 }, cfg);
+});
+
+test("queue unlock revalidates the FIFO head (ready bot #11 before human #12)", async () => {
+  const { resolveRepoEggyConfig } = await import("../action/gitops.mjs");
+  const { runPrCloseMode } = await import("../action/handlers.mjs");
+
+  const pr11 = {
+    number: 11,
+    title: "chore(deps): bump lodash from 4.17.20 to 4.17.21",
+    state: "open",
+    draft: false,
+    base: { ref: "dev", repo: { full_name: "mnrendra/demo" } },
+    head: { ref: "dependabot/npm_and_yarn/lodash-4.17.21", sha: "b".repeat(40), repo: { full_name: "mnrendra/demo" } },
+    user: { login: "dependabot[bot]", type: "Bot" },
+  };
+  const pr12 = makeHumanPr(12, "human");
+  const pr13Draft = makeHumanPr(13, "draft", { draft: true });
+  const closedEvent = {
+    action: "closed",
+    pull_request: { ...makeHumanPr(10, "active"), merged: false },
+  };
+
+  const allCfg = resolveRepoEggyConfig(JSON.stringify({ mainBranch: "main", devBranch: "dev", devQueueLock: "all" }));
+  const gh = makeQueueMockGh({ openPrs: [pr13Draft, pr12, pr11], fullPrs: { 11: pr11, 12: pr12, 13: pr13Draft } });
+  await runPrCloseMode(gh, closedEvent, allCfg);
+  const fetched = gh.calls.filter((c) => /^\/repos\/mnrendra\/demo\/pulls\/\d+$/.test(c.path)).map((c) => c.path);
+  assert.equal(fetched[0], "/repos/mnrendra/demo/pulls/11");
+  assert.equal(fetched.includes("/repos/mnrendra/demo/pulls/12"), false);
+
+  // Priority sync PRs still go first.
+  const syncPr = makeHumanPr(20, "sync", { title: "chore: sync main", head: { ref: "main", sha: "c".repeat(40), repo: { full_name: "mnrendra/demo" } } });
+  const syncGh = makeQueueMockGh({ openPrs: [pr11, syncPr], fullPrs: { 11: pr11, 20: syncPr } });
+  await runPrCloseMode(syncGh, closedEvent, allCfg);
+  assert.equal(
+    syncGh.calls.find((c) => /^\/repos\/mnrendra\/demo\/pulls\/\d+$/.test(c.path))?.path,
+    "/repos/mnrendra/demo/pulls/20"
+  );
+
+  // In ready-only mode Draft PRs never block, so the Ready FIFO head is unlocked first.
+  const readyOnlyCfg = resolveRepoEggyConfig(
+    JSON.stringify({ mainBranch: "main", devBranch: "dev", devQueueLock: "ready-only" })
+  );
+  const draftFirst = makeHumanPr(3, "early-draft", { draft: true });
+  const roGh = makeQueueMockGh({ openPrs: [draftFirst, pr12], fullPrs: { 3: draftFirst, 12: pr12 } });
+  await runPrCloseMode(roGh, closedEvent, readyOnlyCfg);
+  assert.equal(
+    roGh.calls.find((c) => /^\/repos\/mnrendra\/demo\/pulls\/\d+$/.test(c.path))?.path,
+    "/repos/mnrendra/demo/pulls/12"
+  );
+});
+
+test("custom matrix inputs preserve the configured dependabot pool target rule", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "eggy-gitops-pool-"));
+  const eggyJson = JSON.stringify({ mainBranch: "main", devBranch: "dev", dependabotMode: "branch-pool" });
+  try {
+    await withMockServer(
+      (req, res) => {
+        const url = req.url || "/";
+        res.setHeader("Content-Type", "application/json");
+        if (url === "/repos/mnrendra/demo/contents/.github/eggy.json") {
+          res.writeHead(200);
+          res.end(
+            JSON.stringify({
+              type: "file",
+              size: eggyJson.length,
+              encoding: "base64",
+              content: Buffer.from(eggyJson, "utf8").toString("base64"),
+            })
+          );
+          return;
+        }
+        if (url.includes("/pulls?") || url.includes("/comments") || url.includes("/issues?")) {
+          res.writeHead(200);
+          res.end(JSON.stringify([]));
+          return;
+        }
+        res.writeHead(404);
+        res.end(JSON.stringify({ message: "Not Found" }));
+      },
+      async (origin) => {
+        const evPath = join(tmp, "ev-pr.json");
+        writeFileSync(
+          evPath,
+          JSON.stringify({
+            action: "opened",
+            pull_request: {
+              number: 31,
+              title: "feat: sneak",
+              body: "",
+              state: "open",
+              draft: false,
+              base: { ref: "chore/dependabot", repo: { full_name: "mnrendra/demo" } },
+              head: { ref: "feat/sneak", sha: "1".repeat(40), repo: { full_name: "mnrendra/demo" } },
+              user: { login: "attacker", type: "User" },
+            },
+          })
+        );
+        const run = await runNodeScript(MAIN_ENTRY, {
+          PATH: process.env.PATH,
+          "INPUT_GITHUB-TOKEN": "ghs_explicitToken0123456789abcdef",
+          "INPUT_DEV-ALLOWED-BOTS": "dependabot[bot]:dependabot/",
+          GITHUB_EVENT_NAME: "pull_request_target",
+          GITHUB_EVENT_PATH: evPath,
+          GITHUB_REPOSITORY: "mnrendra/demo",
+          GITHUB_API_URL: origin,
+          GITHUB_GRAPHQL_URL: `${origin}/graphql`,
+          GITHUB_SERVER_URL: origin,
+        });
+        const output = `${run.stdout}\n${run.stderr}`;
+        assert.notEqual(run.status, 0);
+        assert.doesNotMatch(output, /may only target/);
+        assert.match(output, /'chore\/dependabot' only accepts Pull Requests from/);
+      }
+    );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

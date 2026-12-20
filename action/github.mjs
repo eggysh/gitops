@@ -269,7 +269,12 @@ export function createGitHubClient({ token, repository, apiUrl, graphqlUrl, serv
     } catch (err) {
       return { status: 0, ok: false, data: null, errors: [{ message: String(err?.message || err) }] };
     }
-    const text = await readBoundedResponseText(res);
+    let text;
+    try {
+      text = await readBoundedResponseText(res);
+    } catch (err) {
+      return { status: res.status, ok: false, data: null, errors: [{ message: String(err?.message || err) }] };
+    }
     let json = {};
     try {
       json = text ? JSON.parse(text) : {};
