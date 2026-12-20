@@ -616,3 +616,122 @@ test("gitops security hardening: GraphQL host mismatch and private/rebinding bro
     /disallowed private or rebinding host/
   );
 });
+
+test("Virtual Draft Pool: security PR auto-retarget main->dev, auto-draft on opened, & bot-aware devQueueLock", async () => {
+  const { resolveRepoEggyConfig } = await import("../action/gitops.mjs");
+  const { runPrValidateMode } = await import("../action/handlers.mjs");
+
+  const cfg = resolveRepoEggyConfig(
+    JSON.stringify({ mainBranch: "main", devBranch: "dev", devQueueLock: "all" })
+  );
+  assert.equal(cfg.dependabotMode, "draft-pool");
+
+  const patchCalls = [];
+  const gqlCalls = [];
+  const commentCalls = [];
+
+  const openPrsOnDev = [
+    {
+      number: 10,
+      title: "chore(deps): bump lodash from 4.17.20 to 4.17.21",
+      draft: true,
+      base: { ref: "dev", repo: { full_name: "mnrendra/demo" } },
+      head: { ref: "dependabot/npm_and_yarn/lodash-4.17.21", sha: "botsha1", repo: { full_name: "mnrendra/demo" } },
+      user: { login: "dependabot[bot]", type: "Bot" },
+    },
+    {
+      number: 11,
+      title: "feat: human feature",
+      draft: false,
+      body: "Closes #1",
+      base: { ref: "dev", repo: { full_name: "mnrendra/demo" } },
+      head: { ref: "feat/human-feature", sha: "humansha1", repo: { full_name: "mnrendra/demo" } },
+      user: { login: "mnrendra", type: "User" },
+    },
+  ];
+
+  const mockGh = {
+    repository: "mnrendra/demo",
+    async rest(path, init) {
+      const method = init?.method || "GET";
+      if (method === "PATCH" && path.startsWith("/repos/mnrendra/demo/pulls/")) {
+        patchCalls.push({ path, body: init?.body });
+        return { status: 200, ok: true, data: {} };
+      }
+      if (method === "POST" && path.endsWith("/comments")) {
+        commentCalls.push(String(init?.body?.body || ""));
+        return { status: 201, ok: true, data: {} };
+      }
+      if (method === "POST" && path.endsWith("/labels")) {
+        return { status: 200, ok: true, data: [] };
+      }
+      if (path.includes("/pulls?state=open&base=dev")) {
+        return { status: 200, ok: true, data: openPrsOnDev };
+      }
+      if (path === "/repos/mnrendra/demo/pulls/11") {
+        return { status: 200, ok: true, data: openPrsOnDev[1] };
+      }
+      if (path === "/repos/mnrendra/demo/issues/1") {
+        return {
+          status: 200,
+          ok: true,
+          data: { number: 1, title: "feat: human feature", state: "open", author_association: "OWNER" },
+        };
+      }
+      if (path.startsWith("/repos/mnrendra/demo/pulls?state=open&per_page=100")) {
+        return { status: 200, ok: true, data: openPrsOnDev };
+      }
+      if (path === "/repos/mnrendra/demo/pulls/11/commits?per_page=100&page=1") {
+        return {
+          status: 200,
+          ok: true,
+          data: [{ sha: "humansha1", commit: { message: "feat: human feature" }, parents: [{}] }],
+        };
+      }
+      if (path.includes("/comments")) {
+        return { status: 200, ok: true, data: [] };
+      }
+      return { status: 404, ok: false, data: null };
+    },
+    async graphql(query) {
+      gqlCalls.push(query);
+      return { status: 200, ok: true, data: { convertPullRequestToDraft: { pullRequest: { id: "x", isDraft: true } } } };
+    },
+    async findCommentWithMarker() {
+      return null;
+    },
+    async upsertBotComment() {},
+  };
+
+  // 1. Security update PR targeting `main` is retargeted to `dev` and converted to Draft
+  await runPrValidateMode(
+    mockGh,
+    {
+      action: "opened",
+      pull_request: {
+        number: 99,
+        node_id: "PR_kwDOSec99",
+        title: "chore(deps): bump tar from 6.1.0 to 6.2.1",
+        state: "open",
+        draft: false,
+        base: { ref: "main", repo: { full_name: "mnrendra/demo" } },
+        head: { ref: "dependabot/npm_and_yarn/tar-6.2.1", sha: "secsha99", repo: { full_name: "mnrendra/demo" } },
+        user: { login: "dependabot[bot]", type: "Bot" },
+      },
+    },
+    cfg
+  );
+  assert.equal(patchCalls.some((c) => c.path.endsWith("/pulls/99") && c.body?.base === "dev"), true);
+  assert.equal(gqlCalls.some((q) => q.includes("convertPullRequestToDraft")), true);
+  assert.equal(commentCalls.includes("@dependabot rebase"), true);
+
+  // 2. Human PR #11 is NOT blocked by parked Draft Dependabot PR #10 even when devQueueLock='all'
+  await runPrValidateMode(
+    mockGh,
+    {
+      action: "opened",
+      pull_request: openPrsOnDev[1],
+    },
+    cfg
+  );
+});

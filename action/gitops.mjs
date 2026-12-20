@@ -231,12 +231,58 @@ export function matchTrustedBotRule({
   const login = String(authorLogin ?? "").trim().toLowerCase();
 
   for (const rule of botRules || []) {
-    if (rule.actor && rule.actor.toLowerCase() !== login) continue;
+    if (rule.actor && rule.actor.toLowerCase() !== login) continue
     if (branch.startsWith(rule.prefix) && branch.length > rule.prefix.length) {
       return rule;
     }
   }
   return null;
+}
+
+export function isTrustedBotPullRequest({
+  headRef,
+  authorLogin = "",
+  authorType = "",
+  isSameRepo = true,
+  targetRule,
+}) {
+  if (!targetRule) return false;
+  return Boolean(
+    matchTrustedBotRule({
+      headRef,
+      authorLogin,
+      authorType,
+      isSameRepo,
+      botRules: targetRule.allowedBots,
+    })
+  );
+}
+
+export function isDependabotSecurityPrTargetingMain({
+  headRef,
+  baseRef,
+  authorLogin = "",
+  authorType = "",
+  isSameRepo = true,
+  config,
+}) {
+  if (!isSameRepo || String(authorType ?? "").trim() !== "Bot") {
+    return false;
+  }
+  if (!baseRef || baseRef !== config.mainBranch || config.devBranch === config.mainBranch) {
+    return false;
+  }
+  const devRule = config.branchMatrix?.targets?.get(config.devBranch);
+  if (!devRule) return false;
+  return Boolean(
+    matchTrustedBotRule({
+      headRef,
+      authorLogin,
+      authorType,
+      isSameRepo: true,
+      botRules: devRule.allowedBots,
+    })
+  );
 }
 
 /**
@@ -597,6 +643,7 @@ export function resolveRepoEggyConfig(rawJson) {
       : accountType === "organization"
         ? "ready-only"
         : undefined;
+  const dependabotMode = parsed.dependabotMode === "auto-merge" ? "auto-merge" : "draft-pool";
 
   return {
     mainBranch: branchMatrix.mainBranch,
@@ -608,6 +655,7 @@ export function resolveRepoEggyConfig(rawJson) {
     syncFloatingTags: parsed.syncFloatingTags !== false,
     branchAuthorAssociations: parseAuthorAssociations(parsed.branchAuthorAssociations),
     requiredChecks,
+    dependabotMode,
     ...(accountType ? { accountType } : {}),
     ...(gitopsMode ? { gitopsMode } : {}),
     ...(devQueueLock ? { devQueueLock } : {}),

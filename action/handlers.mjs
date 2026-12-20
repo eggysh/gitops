@@ -10,8 +10,10 @@ import {
   generateChangelogMarkdown,
   hasBreakingChangeMarker,
   hasBreakingCommit,
+  isDependabotSecurityPrTargetingMain,
   isHotfixStagingBranch,
   isReleaseStagingBranch,
+  isTrustedBotPullRequest,
   matchTrustedBotRule,
   parseIssueOrPrTitle,
   parseReleaseBranchVersion,
@@ -1166,10 +1168,59 @@ async function findConflictingOpenPrs(gh, { currentPrNumber, issueNumber, issueT
   return conflicts;
 }
 
+function isOpenPrItemTrustedBot(item, targetRule, repoFullName) {
+  if (!targetRule) return false;
+  const headRef = typeof item?.head?.ref === "string" ? item.head.ref : "";
+  const headRepoFullName =
+    typeof item?.head?.repo?.full_name === "string" ? item.head.repo.full_name : "";
+  const isSameRepo =
+    Boolean(headRepoFullName) &&
+    headRepoFullName.toLowerCase() === String(repoFullName || "").toLowerCase();
+  const authorLogin = typeof item?.user?.login === "string" ? item.user.login : "";
+  const authorType = item?.user?.type === "Bot" ? "Bot" : "User";
+  return isTrustedBotPullRequest({
+    headRef,
+    authorLogin,
+    authorType,
+    isSameRepo,
+    targetRule,
+  });
+}
+
+async function hasExistingBotRebaseComment(gh, prNumber) {
+  try {
+    const commentsRes = await gh.rest(
+      `/repos/${gh.repository}/issues/${prNumber}/comments?per_page=50`
+    );
+    if (!commentsRes.ok || !Array.isArray(commentsRes.data)) return false;
+    return commentsRes.data.some(
+      (c) =>
+        c?.user?.type === "Bot" &&
+        typeof c.body === "string" &&
+        /@dependabot\s+rebase\b/i.test(c.body)
+    );
+  } catch {
+    return false;
+  }
+}
+
 async function findBlockingActiveIntegrationPr(
   gh,
-  { baseBranch, mainBranch, currentPrNumber, currentPrDraft = false, lockMode = "all", action }
+  {
+    baseBranch,
+    mainBranch,
+    currentPrNumber,
+    currentPrDraft = false,
+    currentIsTrustedBot = false,
+    targetRule = null,
+    lockMode = "all",
+    action,
+  }
 ) {
+  if (currentIsTrustedBot && currentPrDraft) {
+    return null;
+  }
+
   const others = [];
 
   for (let page = 1; page <= 10; page += 1) {
@@ -1190,6 +1241,7 @@ async function findBlockingActiveIntegrationPr(
         title: typeof item.title === "string" ? item.title.trim() : "",
         headRef: typeof item?.head?.ref === "string" ? item.head.ref : "",
         draft: Boolean(item.draft),
+        isTrustedBot: isOpenPrItemTrustedBot(item, targetRule, gh.repository),
       });
     }
     if (res.data.length < 100) break;
@@ -1197,8 +1249,11 @@ async function findBlockingActiveIntegrationPr(
 
   if (others.length === 0) return null;
 
-  // Draft Tier-3 conflict-alert PRs (`draft && headRef === mainBranch`) must NEVER block `fix/* -> dev` conflict-resolution PRs!
-  const eligibleBlockers = others.filter((p) => !(p.draft && p.headRef === mainBranch));
+  // Draft Tier-3 conflict-alert PRs (`draft && headRef === mainBranch`) and parked Draft trusted-bot PRs
+  // must NEVER block human feature/fix PRs from shipping to `dev`!
+  const eligibleBlockers = others.filter(
+    (p) => !(p.draft && (p.headRef === mainBranch || p.isTrustedBot))
+  );
   if (eligibleBlockers.length === 0) return null;
 
   const prioritySyncPr = eligibleBlockers.find(
@@ -1267,6 +1322,7 @@ export async function runPrValidateMode(gh, event, config) {
   }
 
   const prNumber = pr.number;
+  const prNodeId = typeof pr.node_id === "string" ? pr.node_id : "";
   const prTitle = pr.title || "";
   let effectivePrBody = pr.body || "";
   const baseRef = pr.base?.ref || "";
@@ -1282,24 +1338,142 @@ export async function runPrValidateMode(gh, event, config) {
       hotfixBranch: config.hotfixBranch,
       allowedTypes: config.allowedTypes,
     });
+  const effectiveConfig = { ...config, branchMatrix: matrix };
+
+  // Auto-retarget Dependabot Security Updates that GitHub forces onto `main` -> `dev`
+  if (
+    String(pr.state || "open").toLowerCase() === "open" &&
+    isDependabotSecurityPrTargetingMain({
+      headRef,
+      baseRef,
+      authorLogin,
+      authorType,
+      isSameRepo,
+      config: effectiveConfig,
+    })
+  ) {
+    const retargetRes = await gh.rest(`/repos/${gh.repository}/pulls/${prNumber}`, {
+      method: "PATCH",
+      body: { base: effectiveConfig.devBranch },
+    });
+    if (retargetRes.ok) {
+      let parkedAsDraft = Boolean(pr.draft);
+      if (effectiveConfig.dependabotMode !== "auto-merge" && !parkedAsDraft && prNodeId) {
+        const draftRes = await gh.graphql(
+          `mutation($pullRequestId: ID!) {
+            convertPullRequestToDraft(input: { pullRequestId: $pullRequestId }) {
+              pullRequest { id isDraft }
+            }
+          }`,
+          { pullRequestId: prNodeId }
+        );
+        if (draftRes.ok && !draftRes.errors?.length) {
+          parkedAsDraft = true;
+        }
+      }
+      await gh
+        .rest(`/repos/${gh.repository}/issues/${prNumber}/labels`, {
+          method: "POST",
+          body: { labels: ["security", "dependencies"] },
+        })
+        .catch(() => undefined);
+      await gh.upsertBotComment(
+        prNumber,
+        PR_GUARD_MARKER,
+        [
+          `🛡️ **Dependabot Security Update Retargeted (\`${effectiveConfig.mainBranch}\` → \`${effectiveConfig.devBranch}\`)**`,
+          "",
+          `- GitHub Security Updates target \`${effectiveConfig.mainBranch}\` by default, which is reserved for signed SemVer releases.`,
+          `- Eggy automatically retargeted this PR onto \`${effectiveConfig.devBranch}\`${parkedAsDraft ? " and parked it in the **Virtual Draft Pool** so it never blocks `eggy push`" : ""}.`,
+          `- Run \`eggy deps\` (or \`eggy dependabot\`) or mark this PR **Ready for review** when you are ready to promote it.`,
+        ].join("\n")
+      );
+      if (
+        authorLogin.toLowerCase() === "dependabot[bot]" &&
+        !(await hasExistingBotRebaseComment(gh, prNumber))
+      ) {
+        await gh
+          .rest(`/repos/${gh.repository}/issues/${prNumber}/comments`, {
+            method: "POST",
+            body: { body: "@dependabot rebase" },
+          })
+          .catch(() => undefined);
+      }
+      console.log(
+        `PR #${prNumber} security update retargeted from '${effectiveConfig.mainBranch}' to '${effectiveConfig.devBranch}'.`
+      );
+      return;
+    }
+  }
+
   const targetRule = resolveTargetBranchRule(matrix, baseRef);
-  const isLockedQueueTarget = isLockedIntegrationOrHotfixTarget(baseRef, config, matrix);
+  const isTrustedBot = isTrustedBotPullRequest({
+    headRef,
+    authorLogin,
+    authorType,
+    isSameRepo,
+    targetRule,
+  });
+
+  // Auto-park newly opened trusted-bot PRs as Draft ("Virtual Draft Pool") when `dependabotMode !== 'auto-merge'`.
+  let effectiveDraft = Boolean(pr.draft);
+  if (
+    isTrustedBot &&
+    effectiveConfig.dependabotMode !== "auto-merge" &&
+    String(event?.action || "") === "opened" &&
+    !effectiveDraft &&
+    prNodeId
+  ) {
+    const draftRes = await gh.graphql(
+      `mutation($pullRequestId: ID!) {
+        convertPullRequestToDraft(input: { pullRequestId: $pullRequestId }) {
+          pullRequest { id isDraft }
+        }
+      }`,
+      { pullRequestId: prNodeId }
+    );
+    if (draftRes.ok && !draftRes.errors?.length) {
+      effectiveDraft = true;
+      await gh
+        .rest(`/repos/${gh.repository}/issues/${prNumber}/labels`, {
+          method: "POST",
+          body: { labels: ["dependencies"] },
+        })
+        .catch(() => undefined);
+      await gh.upsertBotComment(
+        prNumber,
+        PR_GUARD_MARKER,
+        [
+          `📦 **Parked in Eggy Virtual Draft Pool (\`${baseRef}\`)**`,
+          "",
+          `- Dependabot PRs are parked as Draft so they **never block \`eggy push\`** and **keep CodeRabbit quiet** until promotion.`,
+          `- Dependabot will continue auto-rebasing this Draft PR as \`${baseRef}\` advances.`,
+          `- Run \`eggy deps\` (or \`eggy dependabot\`) — or click **Ready for review** — when you are ready to promote and merge.`,
+        ].join("\n")
+      );
+    }
+  }
+
+  const isLockedQueueTarget = isLockedIntegrationOrHotfixTarget(baseRef, effectiveConfig, matrix);
   const isPrioritySync = isPriorityMainToDevSyncPr({
     headRef,
     baseRef,
     isSameRepo,
-    config,
+    config: effectiveConfig,
     matrix,
   });
 
   if (isLockedQueueTarget && !isPrioritySync) {
     const resolvedLockMode =
-      config.devQueueLock || (config.accountType === "organization" ? "ready-only" : "all");
+      effectiveConfig.devQueueLock ||
+      (effectiveConfig.accountType === "organization" ? "ready-only" : "all");
     const blockingPr = await findBlockingActiveIntegrationPr(gh, {
       baseBranch: baseRef,
-      mainBranch: config.mainBranch,
+      mainBranch: effectiveConfig.mainBranch,
       currentPrNumber: prNumber,
-      currentPrDraft: Boolean(pr.draft),
+      currentPrDraft: effectiveDraft,
+      currentIsTrustedBot: isTrustedBot,
+      targetRule,
       lockMode: resolvedLockMode,
       action: String(event?.action || ""),
     });
@@ -1319,16 +1493,7 @@ export async function runPrValidateMode(gh, event, config) {
       throw new ActionRuntimeError(lockMsg);
     }
   }
-  const isTrustedBot = Boolean(
-    targetRule &&
-      matchTrustedBotRule({
-        headRef,
-        authorLogin,
-        authorType,
-        isSameRepo,
-        botRules: targetRule.allowedBots,
-      })
-  );
+  // `isTrustedBot` was already computed above before `devQueueLock` evaluation.
 
   let linkedIssues = [];
   let conflictingOpenPrs = [];
@@ -1496,20 +1661,28 @@ async function revalidateNextQueuedPrInAction(gh, config, baseBranch, closedPrNu
   }
   if (openItems.length === 0) return;
 
+  const baseRule = resolveTargetBranchRule(config.branchMatrix, baseBranch);
+  const getRevalidatePriority = (item) => {
+    const head = String(item?.head?.ref || "");
+    const isDraft = Boolean(item?.draft);
+    if (!isDraft && (head === config.mainBranch || head.startsWith("chore/sync-"))) return 0;
+    const itemIsBot = isOpenPrItemTrustedBot(item, baseRule, gh.repository);
+    if (!isDraft && !itemIsBot) return 1;
+    if (!isDraft && itemIsBot) return 2;
+    return 3;
+  };
+
   const candidates = openItems
     .filter(
       (item) =>
         typeof item?.number === "number" &&
         item.number !== closedPrNumber &&
-        !(Boolean(item.draft) && String(item.head?.ref || "") === config.mainBranch)
+        !(Boolean(item.draft) && String(item.head?.ref || "") === config.mainBranch) &&
+        !(Boolean(item.draft) && isOpenPrItemTrustedBot(item, baseRule, gh.repository))
     )
     .sort((a, b) => {
-      const aHead = String(a.head?.ref || "");
-      const bHead = String(b.head?.ref || "");
-      const aPrio =
-        !a.draft && (aHead === config.mainBranch || aHead.startsWith("chore/sync-")) ? 0 : 1;
-      const bPrio =
-        !b.draft && (bHead === config.mainBranch || bHead.startsWith("chore/sync-")) ? 0 : 1;
+      const aPrio = getRevalidatePriority(a);
+      const bPrio = getRevalidatePriority(b);
       if (aPrio !== bPrio) return aPrio - bPrio;
       return Number(a.number) - Number(b.number);
     });

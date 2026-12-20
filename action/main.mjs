@@ -254,6 +254,7 @@ async function run() {
     releaseBranch: branchMatrix.releaseBranch,
     hotfixBranch: branchMatrix.hotfixBranch,
     branchMatrix,
+    dependabotMode: repoConfig?.dependabotMode || "draft-pool",
     ...(repoConfig?.accountType ? { accountType: repoConfig.accountType } : {}),
     ...(repoConfig?.devQueueLock ? { devQueueLock: repoConfig.devQueueLock } : {}),
     allowedTypes,
