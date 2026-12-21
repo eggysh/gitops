@@ -2433,6 +2433,24 @@ test("validatePullRequest enforces 1:1 Issue/PR title <-> branch slug and runIss
   });
   assert.equal(exact.ok, true, exact.errors.join("; "));
 
+  const forkSyncBypass = validatePullRequest({
+    prTitle: "chore: update docs",
+    prBody: "issues:\n- chore: update docs (#99)",
+    baseRef: "dev",
+    headRef: "chore/sync-unrelated",
+    isSameRepo: false,
+    linkedIssues: [
+      {
+        number: 99,
+        title: "chore: update docs",
+        state: "open",
+        isPullRequest: false,
+      },
+    ],
+  });
+  assert.equal(forkSyncBypass.ok, false, "Fork PR with chore/sync-* head must not bypass 1:1 slug check");
+
+  // 1) Exact or issue-suffix matching existing branch marker reuses the branch without creating an orphan.
   let createdBranchCount = 0;
   const issueComments = [];
   const cfg = resolveRepoEggyConfig(JSON.stringify({ mainBranch: "main", devBranch: "dev" }));
@@ -2442,7 +2460,7 @@ test("validatePullRequest enforces 1:1 Issue/PR title <-> branch slug and runIss
     repo: "demo",
     rest: async (path, opts) => {
       const method = (opts?.method || "GET").toUpperCase();
-      if (method === "GET" && path.endsWith("/git/ref/heads/perf/fast-github-dashboard-load")) {
+      if (method === "GET" && path.endsWith("/git/ref/heads/perf/fast-github-dashboard-load-26")) {
         return { ok: true, status: 200, data: { object: { sha: "a".repeat(40) } } };
       }
       if (method === "GET" && path.endsWith("/git/ref/heads/dev")) {
@@ -2471,6 +2489,53 @@ test("validatePullRequest enforces 1:1 Issue/PR title <-> branch slug and runIss
       issue: {
         number: 26,
         node_id: "I_26",
+        title: "perf: fast github dashboard load",
+        body: "Summary\n\n<!-- eggy-existing-branch: perf/fast-github-dashboard-load-26 -->",
+        author_association: "OWNER",
+        user: { login: "mnrendra", type: "User" },
+      },
+    },
+    cfg
+  );
+
+  assert.equal(createdBranchCount, 0, "Must reuse 1:1 issue-suffix remote branch from marker without creating orphan");
+  assert.ok(
+    issueComments.some((c) => c.includes("perf/fast-github-dashboard-load-26")),
+    "Issue comment must reference reused 1:1 existing branch"
+  );
+
+  // 2) Incompatible existing branch marker (mismatched slug) must NOT be reused as ready; must provision 1:1 branch + rename guidance.
+  const mismatchCreatedRefs = [];
+  const mismatchComments = [];
+  const mismatchGh = {
+    ...markerGh,
+    rest: async (path, opts) => {
+      const method = (opts?.method || "GET").toUpperCase();
+      if (method === "GET" && path.endsWith("/git/ref/heads/dev")) {
+        return { ok: true, status: 200, data: { object: { sha: "a".repeat(40) } } };
+      }
+      if (method === "GET" && path.includes("/git/ref/heads/perf/")) {
+        return { ok: false, status: 404, data: {} };
+      }
+      if (method === "POST" && path.endsWith("/git/refs")) {
+        mismatchCreatedRefs.push(opts?.body?.ref);
+        return { ok: true, status: 201, data: {} };
+      }
+      return { ok: true, status: 200, data: [] };
+    },
+    upsertBotComment: async (_n, _m, body) => {
+      mismatchComments.push(body);
+      return { ok: true, status: 200 };
+    },
+  };
+  await runIssueMode(
+    mismatchGh,
+    {
+      action: "opened",
+      repository: { node_id: "R_1" },
+      issue: {
+        number: 27,
+        node_id: "I_27",
         title: "perf: eliminate blocking GitHub fetch waterfall on dashboard load",
         body: "Summary\n\n<!-- eggy-existing-branch: perf/fast-github-dashboard-load -->",
         author_association: "OWNER",
@@ -2479,10 +2544,9 @@ test("validatePullRequest enforces 1:1 Issue/PR title <-> branch slug and runIss
     },
     cfg
   );
-
-  assert.equal(createdBranchCount, 0, "Must reuse existing remote branch from marker without creating orphan");
+  assert.equal(mismatchCreatedRefs.length, 1, "Must provision 1:1 branch when marker branch is incompatible");
   assert.ok(
-    issueComments.some((c) => c.includes("perf/fast-github-dashboard-load")),
-    "Issue comment must reference reused existing branch"
+    mismatchComments.some((c) => c.includes("git branch -m perf/fast-github-dashboard-load")),
+    "Issue comment must include rename instructions for incompatible branch"
   );
 });

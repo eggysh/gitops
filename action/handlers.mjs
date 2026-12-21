@@ -4,6 +4,7 @@ import {
   compareSemver,
   DEFAULT_DEPENDABOT_POOL_BRANCH,
   DEFAULT_DEPENDABOT_POOL_ISSUE_TITLE,
+  doesWorkBranchMatchParsedTitle,
   extractBreakingNotes,
   extractLinkedIssueNumbers,
   extractReleaseSummary,
@@ -1030,35 +1031,45 @@ export async function runIssueMode(gh, event, config) {
     return;
   }
 
+  const effectivePoolBranch =
+    config.dependabotPoolBranch?.trim() || DEFAULT_DEPENDABOT_POOL_BRANCH;
+  const isDependabotPoolIssue =
+    parsed.title === DEFAULT_DEPENDABOT_POOL_ISSUE_TITLE ||
+    parsed.branchName === effectivePoolBranch;
+
   const existingBranchComment = await gh.findCommentWithMarker(issueNumber, ISSUE_BRANCH_MARKER_PREFIX);
   const existingBranch = existingBranchComment
     ? extractValidatedBranchFromComment(existingBranchComment.body)
     : null;
+  let incompatibleExistingBranch = null;
   if (existingBranch) {
-    setOutput("branch", existingBranch);
-    await gh.upsertBotComment(
-      issueNumber,
-      ISSUE_GUARD_MARKER,
-      renderIssueBranchComment({
-        branchName: existingBranch,
-        devBranch: requestedTaskBase || config.devBranch,
-        issueTitle: parsed.title,
-      })
-    );
-    console.log(
-      `Issue #${issueNumber} already has branch '${existingBranch}'; updated instructions for current title.`
-    );
-    return;
+    if (isDependabotPoolIssue || doesWorkBranchMatchParsedTitle(existingBranch, parsed, issueNumber)) {
+      setOutput("branch", existingBranch);
+      await gh.upsertBotComment(
+        issueNumber,
+        ISSUE_GUARD_MARKER,
+        renderIssueBranchComment({
+          branchName: existingBranch,
+          devBranch: requestedTaskBase || config.devBranch,
+          issueTitle: parsed.title,
+        })
+      );
+      console.log(
+        `Issue #${issueNumber} already has branch '${existingBranch}'; updated instructions for current title.`
+      );
+      return;
+    }
+    incompatibleExistingBranch = existingBranch;
   }
 
   const extractValidatedExistingBranchFromIssueBody = async (issueBody) => {
     const m = /<!--\s*eggy-existing-branch:\s*([^\s>]+)\s*-->/.exec(String(issueBody ?? ""));
-    if (!m?.[1]) return null;
+    if (!m?.[1]) return { matched: null, incompatible: null };
     let candidate = "";
     try {
       candidate = validateBranchName(m[1].trim(), "eggy-existing-branch");
     } catch {
-      return null;
+      return { matched: null, incompatible: null };
     }
     const relStem = getReleaseStem(config);
     const hfStem = config.hotfixBranch ? String(config.hotfixBranch).trim() : null;
@@ -1069,34 +1080,30 @@ export async function runIssueMode(gh, event, config) {
       candidate.startsWith(`${relStem}/`) ||
       (hfStem && (candidate === hfStem || candidate.startsWith(`${hfStem}/`)))
     ) {
-      return null;
+      return { matched: null, incompatible: null };
     }
-    const expectedTypePrefix = parsed.breaking
-      ? `${parsed.type}-breaking/`
-      : `${parsed.type}/`;
-    if (!candidate.startsWith(expectedTypePrefix) || candidate.length <= expectedTypePrefix.length) {
-      return null;
+    if (!isDependabotPoolIssue && !doesWorkBranchMatchParsedTitle(candidate, parsed, issueNumber)) {
+      return { matched: null, incompatible: candidate };
     }
     if (candidate === parsed.branchName) {
-      return candidate;
+      return { matched: candidate, incompatible: null };
     }
     const existingRef = await gh.rest(
       `/repos/${gh.repository}/git/ref/heads/${encodeRef(candidate)}`
     );
     if (existingRef.ok) {
-      return candidate;
+      return { matched: candidate, incompatible: null };
     }
-    return null;
+    return { matched: null, incompatible: null };
   };
 
-  const validatedExistingBranch = await extractValidatedExistingBranchFromIssueBody(issue.body);
+  const bodyBranchCheck = await extractValidatedExistingBranchFromIssueBody(issue.body);
+  const validatedExistingBranch = bodyBranchCheck.matched;
+  if (!incompatibleExistingBranch && bodyBranchCheck.incompatible) {
+    incompatibleExistingBranch = bodyBranchCheck.incompatible;
+  }
   const hasMatchingExistingBranchMarker = Boolean(validatedExistingBranch);
   const issueAuthor = String(issue.user?.login || "").trim();
-  const effectivePoolBranch =
-    config.dependabotPoolBranch?.trim() || DEFAULT_DEPENDABOT_POOL_BRANCH;
-  const isDependabotPoolIssue =
-    parsed.title === DEFAULT_DEPENDABOT_POOL_ISSUE_TITLE ||
-    parsed.branchName === effectivePoolBranch;
 
   const { branchName, resolvedDev } = await createBranchFromDev(gh, {
     config,
@@ -1115,15 +1122,15 @@ export async function runIssueMode(gh, event, config) {
   });
 
   setOutput("branch", branchName);
-  await gh.upsertBotComment(
-    issueNumber,
-    ISSUE_GUARD_MARKER,
-    renderIssueBranchComment({
-      branchName,
-      devBranch: resolvedDev,
-      issueTitle: parsed.title,
-    })
-  );
+  const baseBranchComment = renderIssueBranchComment({
+    branchName,
+    devBranch: resolvedDev,
+    issueTitle: parsed.title,
+  });
+  const renameNotice = incompatibleExistingBranch
+    ? `\n\n> ⚠️ Existing branch ${formatInlineCode(incompatibleExistingBranch)} does not match Issue #${issueNumber}'s 1:1 slug (${formatInlineCode(branchName)}). If you have local commits on it, rename and push them to the 1:1 branch:\n> \`git branch -m ${incompatibleExistingBranch} ${branchName} && git push -u origin ${branchName}\``
+    : "";
+  await gh.upsertBotComment(issueNumber, ISSUE_GUARD_MARKER, `${baseBranchComment}${renameNotice}`);
   console.log(`Created branch '${branchName}' from '${resolvedDev}' for Issue #${issueNumber}.`);
 }
 
@@ -1661,17 +1668,21 @@ export async function runPrValidateMode(gh, event, config) {
         body: { labels: ["dependencies"] },
       })
       .catch(() => undefined);
-    await gh.upsertBotComment(
-      prNumber,
-      PR_GUARD_MARKER,
-      [
-        `📦 **Parked in Eggy Virtual Draft Pool (\`${effectiveBaseRef}\`)**`,
-        "",
-        `- Dependabot PRs are parked as Draft so they **never block \`eggy push\`** and **keep CodeRabbit quiet** until promotion.`,
-        `- Dependabot will continue auto-rebasing this Draft PR as \`${effectiveBaseRef}\` advances.`,
-        `- Run \`eggy deps\` (or \`eggy dependabot\`) — or click **Ready for review** — when you are ready to promote and merge.`,
-      ].join("\n")
-    );
+    await gh
+      .upsertBotComment(
+        prNumber,
+        PR_GUARD_MARKER,
+        [
+          `📦 **Parked in Eggy Virtual Draft Pool (\`${effectiveBaseRef}\`)**`,
+          "",
+          `- Dependabot PRs are parked as Draft so they **never block \`eggy push\`** and **keep CodeRabbit quiet** until promotion.`,
+          `- Dependabot will continue auto-rebasing this Draft PR as \`${effectiveBaseRef}\` advances.`,
+          `- Run \`eggy deps\` (or \`eggy dependabot\`) — or click **Ready for review** — when you are ready to promote and merge.`,
+        ].join("\n")
+      )
+      .catch((err) => {
+        logWarning(`Failed to post Draft pool comment on PR #${prNumber}: ${err?.message || err}`);
+      });
   }
 
   const isLockedQueueTarget = isLockedIntegrationOrHotfixTarget(effectiveBaseRef, effectiveConfig, matrix);
@@ -1914,6 +1925,7 @@ async function revalidateNextQueuedPrInAction(gh, config, baseBranch, closedPrNu
 
     const fullRes = await gh.rest(`/repos/${gh.repository}/pulls/${nextItem.number}`);
     const prPayload = fullRes.ok && fullRes.data ? fullRes.data : nextItem;
+    if (String(prPayload.state || "").toLowerCase() !== "open") continue;
     try {
       const validateOutcome = await runPrValidateMode(
         gh,
@@ -1922,19 +1934,24 @@ async function revalidateNextQueuedPrInAction(gh, config, baseBranch, closedPrNu
       );
       const nextHeadSha = String(prPayload.head?.sha || "");
       if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(nextHeadSha)) {
-        const checkRes = await gh.rest(`/repos/${gh.repository}/check-runs`, {
-          method: "POST",
-          body: {
-            name: "validate",
-            head_sha: nextHeadSha,
-            status: "completed",
-            conclusion: "success",
-            output: {
-              title: "All Pull Request governance checks passed",
-              summary: `Unlocked and validated PR #${nextItem.number} after PR #${closedPrNumber} closed.`,
+        const checkRes = await gh
+          .rest(`/repos/${gh.repository}/check-runs`, {
+            method: "POST",
+            body: {
+              name: "validate",
+              head_sha: nextHeadSha,
+              status: "completed",
+              conclusion: "success",
+              output: {
+                title: "All Pull Request governance checks passed",
+                summary: `Unlocked and validated PR #${nextItem.number} after PR #${closedPrNumber} closed.`,
+              },
             },
-          },
-        });
+          })
+          .catch((err) => {
+            logWarning(`Failed to post unlocked validate check-run on PR #${nextItem.number}: ${err?.message || err}`);
+            return { ok: false, status: 0 };
+          });
         if (!checkRes.ok) {
           logWarning(`Failed to post unlocked validate check-run on PR #${nextItem.number} (HTTP ${checkRes.status}).`);
         }
