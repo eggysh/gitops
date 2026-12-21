@@ -1296,12 +1296,15 @@ async function findBlockingActiveIntegrationPr(
   // stale notice whose blocker already closed does not prove anything: that PR is the pending FIFO
   // head, so it keeps blocking later PRs.
   const liveOwnerNumbers = new Set([currentPrNumber, ...blockingPool.map((p) => p.number)]);
+  const blockerCache = new Map();
   const candidates =
     action === "reopened" || action === "ready_for_review"
       ? blockingPool
       : blockingPool.filter((p) => p.number < currentPrNumber);
   for (const candidate of candidates) {
-    if (await isPrQueuedBehindLiveOwner(gh, candidate.number, liveOwnerNumbers)) continue;
+    if (await isPrQueuedBehindLiveOwner(gh, candidate.number, liveOwnerNumbers, blockerCache)) {
+      continue;
+    }
     return candidate;
   }
   return null;
@@ -1355,18 +1358,61 @@ async function parkPullRequestAsDraftOrThrow(gh, { prNumber, prNodeId, baseRef, 
   return true;
 }
 
-async function isPrQueuedBehindLiveOwner(gh, prNumber, liveOwnerNumbers) {
-  if (typeof gh?.findCommentWithMarker !== "function") return false;
+async function readQueuedBlockerNumber(gh, prNumber, blockerCache) {
+  if (blockerCache.has(prNumber)) {
+    return blockerCache.get(prNumber);
+  }
+  if (typeof gh?.findCommentWithMarker !== "function") {
+    blockerCache.set(prNumber, null);
+    return null;
+  }
   try {
     const comment = await gh.findCommentWithMarker(prNumber, PR_GUARD_MARKER);
-    if (typeof comment?.body !== "string" || !comment.body.includes(PR_QUEUED_NOTICE)) return false;
+    if (typeof comment?.body !== "string" || !comment.body.includes(PR_QUEUED_NOTICE)) {
+      blockerCache.set(prNumber, null);
+      return null;
+    }
     const blocker = PR_QUEUED_BLOCKER_RE.exec(comment.body);
-    if (!blocker) return false;
-    const blockerNumber = Number(blocker[1]);
-    return blockerNumber !== prNumber && liveOwnerNumbers.has(blockerNumber);
+    const blockerNumber = blocker ? Number(blocker[1]) : NaN;
+    const valid =
+      Number.isInteger(blockerNumber) && blockerNumber > 0 && blockerNumber !== prNumber
+        ? blockerNumber
+        : null;
+    blockerCache.set(prNumber, valid);
+    return valid;
   } catch {
+    blockerCache.set(prNumber, null);
+    return null;
+  }
+}
+
+async function isPrQueuedBehindLiveOwner(gh, prNumber, liveOwnerNumbers, blockerCache = new Map()) {
+  const firstBlocker = await readQueuedBlockerNumber(gh, prNumber, blockerCache);
+  if (!firstBlocker || !liveOwnerNumbers.has(firstBlocker)) {
     return false;
   }
+  const visited = [prNumber];
+  const visitedSet = new Set(visited);
+  let curr = firstBlocker;
+  while (curr !== null && liveOwnerNumbers.has(curr)) {
+    if (visitedSet.has(curr)) {
+      // Mutual queue notice cycle: break tie deterministically by strict FIFO PR number so the
+      // lowest-numbered PR in the cycle is never skipped and cannot admit a second Ready PR.
+      if (curr === prNumber) {
+        return visited.some((num) => num < prNumber);
+      }
+      return true;
+    }
+    visited.push(curr);
+    visitedSet.add(curr);
+    const next = await readQueuedBlockerNumber(gh, curr, blockerCache);
+    if (next === null || !liveOwnerNumbers.has(next)) {
+      // Reached a live owner with no active live queue notice (e.g. reopened-owner case).
+      return true;
+    }
+    curr = next;
+  }
+  return false;
 }
 
 function resolveQueueLockMode(config) {
@@ -1544,20 +1590,32 @@ export async function runPrValidateMode(gh, event, config) {
     effectiveBaseRef === effectiveConfig.dependabotPoolBranch &&
     isSafeMinorOrPatch;
   const isRetryEvent = eventAction === "synchronize" || eventAction === "reopened";
+  const isQueueUnlockEvent = Boolean(event?._queueUnlock);
+  let shouldRetryDraftPark = false;
+  if (
+    isTrustedBot &&
+    !retargetedSecurityPr &&
+    effectiveConfig.dependabotMode !== "auto-merge" &&
+    !isMinorPatchIntoBranchPool &&
+    !effectiveDraft &&
+    isRetryEvent &&
+    !isQueueUnlockEvent
+  ) {
+    const priorGuardBody =
+      typeof gh?.findCommentWithMarker === "function"
+        ? (await gh.findCommentWithMarker(prNumber, PR_GUARD_MARKER))?.body || ""
+        : "";
+    shouldRetryDraftPark =
+      priorGuardBody.includes(PR_DRAFT_PARK_FAILED_NOTICE) ||
+      (!isSafeMinorOrPatch && !priorGuardBody);
+  }
   const needsAutoPark =
     isTrustedBot &&
     !retargetedSecurityPr &&
     effectiveConfig.dependabotMode !== "auto-merge" &&
     !isMinorPatchIntoBranchPool &&
     !effectiveDraft &&
-    (eventAction === "opened" ||
-      (isRetryEvent &&
-        (!isSafeMinorOrPatch ||
-          Boolean(
-            (await gh.findCommentWithMarker(prNumber, PR_GUARD_MARKER))?.body?.includes(
-              PR_DRAFT_PARK_FAILED_NOTICE
-            )
-          ))));
+    (eventAction === "opened" || shouldRetryDraftPark);
   if (needsAutoPark) {
     await parkPullRequestAsDraftOrThrow(gh, {
       prNumber,
@@ -1826,7 +1884,11 @@ async function revalidateNextQueuedPrInAction(gh, config, baseBranch, closedPrNu
   const fullRes = await gh.rest(`/repos/${gh.repository}/pulls/${nextItem.number}`);
   const prPayload = fullRes.ok && fullRes.data ? fullRes.data : nextItem;
   try {
-    await runPrValidateMode(gh, { action: "synchronize", pull_request: prPayload }, config);
+    await runPrValidateMode(
+      gh,
+      { action: "synchronize", pull_request: prPayload, _queueUnlock: true },
+      config
+    );
     const nextHeadSha = String(prPayload.head?.sha || "");
     if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(nextHeadSha)) {
       const checkRes = await gh.rest(`/repos/${gh.repository}/check-runs`, {

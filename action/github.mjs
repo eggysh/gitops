@@ -218,10 +218,13 @@ export function normalizeTrustedHost(raw) {
       "Input 'trusted-api-host' must be a single exact hostname (without scheme, path, port, or wildcard)."
     );
   }
-  if (value.includes(":") && !parseIpv6Groups(value)) {
-    throw new ActionRuntimeError(
-      "Input 'trusted-api-host' must be a single exact hostname (without scheme, path, port, or wildcard)."
-    );
+  if (value.includes(":")) {
+    if (!parseIpv6Groups(value)) {
+      throw new ActionRuntimeError(
+        "Input 'trusted-api-host' must be a single exact hostname (without scheme, path, port, or wildcard)."
+      );
+    }
+    return new URL(`http://[${value}]`).hostname.toLowerCase().replace(/^\[|\]$/g, "");
   }
   return value;
 }
