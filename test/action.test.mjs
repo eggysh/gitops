@@ -2033,3 +2033,194 @@ test("retargeted security PR continues pool queue & target validation and draft 
     true
   );
 });
+
+test("Hardening: canonical IPv6 trusted-api-host, mutual queue cycle tie-break, & promoted bot PR preservation", async () => {
+  const { normalizeTrustedHost, validateEndpointUrl } = await import("../action/github.mjs");
+  const { resolveRepoEggyConfig } = await import("../action/gitops.mjs");
+  const { runPrValidateMode, runPrCloseMode } = await import("../action/handlers.mjs");
+
+  // 1. Expanded IPv6 trusted-api-host canonicalizes to match URL.hostname
+  assert.equal(normalizeTrustedHost("fd00:0:0:0:0:0:0:1"), "fd00::1");
+  assert.equal(
+    validateEndpointUrl("GITHUB_API_URL", "https://[fd00:0:0:0:0:0:0:1]/api/v3", {
+      trustedApiHost: "fd00:0:0:0:0:0:0:1",
+    }),
+    "https://[fd00::1]/api/v3"
+  );
+
+  const cfg = resolveRepoEggyConfig(
+    JSON.stringify({ mainBranch: "main", devBranch: "dev", devQueueLock: "ready-only" })
+  );
+
+  // 2a. Mutual queue notice cycle (#10 <-> #11) must NOT admit higher PR #11
+  const openMutualPrs = [
+    {
+      number: 10,
+      title: "feat: first pr",
+      body: "Closes #100",
+      draft: false,
+      base: { ref: "dev", repo: { full_name: "mnrendra/demo" } },
+      head: { ref: "feat/first-pr", sha: "a".repeat(40), repo: { full_name: "mnrendra/demo" } },
+      user: { login: "mnrendra", type: "User" },
+    },
+    {
+      number: 11,
+      title: "feat: second pr",
+      body: "Closes #101",
+      draft: false,
+      base: { ref: "dev", repo: { full_name: "mnrendra/demo" } },
+      head: { ref: "feat/second-pr", sha: "b".repeat(40), repo: { full_name: "mnrendra/demo" } },
+      user: { login: "mnrendra", type: "User" },
+    },
+  ];
+  const makeQueueCycleGh = (guardBodiesByPr) => ({
+    repository: "mnrendra/demo",
+    rest: async (path) => {
+      if (path.includes("/pulls?state=open&base=dev")) {
+        return { ok: true, status: 200, data: openMutualPrs };
+      }
+      if (path.endsWith("/pulls/10")) return { ok: true, status: 200, data: openMutualPrs[0] };
+      if (path.endsWith("/pulls/11")) return { ok: true, status: 200, data: openMutualPrs[1] };
+      if (path.endsWith("/issues/100")) {
+        return {
+          ok: true,
+          status: 200,
+          data: { number: 100, title: "feat: first pr", state: "open", author_association: "OWNER" },
+        };
+      }
+      if (path.endsWith("/issues/101")) {
+        return {
+          ok: true,
+          status: 200,
+          data: { number: 101, title: "feat: second pr", state: "open", author_association: "OWNER" },
+        };
+      }
+      return { ok: true, status: 200, data: [] };
+    },
+    findCommentWithMarker: async (prNum) =>
+      guardBodiesByPr[prNum] ? { id: prNum, body: guardBodiesByPr[prNum] } : null,
+    upsertBotComment: async (prNum, _marker, body) => {
+      guardBodiesByPr[prNum] = body;
+      return { ok: true, status: 200 };
+    },
+    listAllTags: async () => [],
+  });
+
+  const mutualNotices = {
+    10: "🔒 **Pull Request Queued (`dev`)** — `dev` is currently locked while Pull Request #11 is open.",
+    11: "🔒 **Pull Request Queued (`dev`)** — `dev` is currently locked while Pull Request #10 is open.",
+  };
+  await assert.rejects(
+    runPrValidateMode(
+      makeQueueCycleGh(mutualNotices),
+      { action: "synchronize", pull_request: openMutualPrs[1] },
+      cfg
+    ),
+    /Pull Request #10/
+  );
+  // Lower PR #10 breaks the cycle and passes admission cleanly
+  await runPrValidateMode(
+    makeQueueCycleGh(mutualNotices),
+    { action: "synchronize", pull_request: openMutualPrs[0] },
+    cfg
+  );
+
+  // 2b. Reopened-owner case preserved: #10 queued behind #11 while #11 has NO queue notice -> #11 passes
+  const reopenedOwnerNotices = {
+    10: "🔒 **Pull Request Queued (`dev`)** — `dev` is currently locked while Pull Request #11 is open.",
+  };
+  await runPrValidateMode(
+    makeQueueCycleGh(reopenedOwnerNotices),
+    { action: "synchronize", pull_request: openMutualPrs[1] },
+    cfg
+  );
+
+  // 3. Promoted major Dependabot PR is NOT re-parked back to Draft on synchronize or queue unlock
+  const poolCfg = resolveRepoEggyConfig(
+    JSON.stringify({
+      mainBranch: "main",
+      devBranch: "dev",
+      dependabotMode: "branch-pool",
+      devQueueLock: "ready-only",
+    })
+  );
+  let draftMutationCalls = 0;
+  const promotedMajorPr = {
+    number: 35,
+    node_id: "PR_35",
+    title: "chore(deps): bump next from 15.0.0 to 16.0.0",
+    body: "",
+    state: "open",
+    draft: false,
+    base: { ref: "chore/dependabot", repo: { full_name: "mnrendra/demo" } },
+    head: {
+      ref: "dependabot/npm_and_yarn/next-16.0.0",
+      sha: "e".repeat(40),
+      repo: { full_name: "mnrendra/demo" },
+    },
+    user: { login: "dependabot[bot]", type: "Bot" },
+  };
+  const postedChecks = [];
+  const unlockGh = {
+    repository: "mnrendra/demo",
+    rest: async (path, init = {}) => {
+      if (path.includes("/pulls?state=open&base=chore%2Fdependabot")) {
+        return { ok: true, status: 200, data: [promotedMajorPr] };
+      }
+      if (path.endsWith("/pulls/35")) {
+        return { ok: true, status: 200, data: promotedMajorPr };
+      }
+      if (path.endsWith("/check-runs") && init.method === "POST") {
+        postedChecks.push(init.body);
+        return { ok: true, status: 201, data: { id: 1 } };
+      }
+      return { ok: true, status: 200, data: [] };
+    },
+    graphql: async (query) => {
+      if (query.includes("convertPullRequestToDraft")) {
+        draftMutationCalls += 1;
+      }
+      return { ok: true, status: 200, data: {} };
+    },
+    findCommentWithMarker: async (prNum) =>
+      prNum === 35
+        ? {
+            id: 350,
+            body: "🔒 **Pull Request Queued (`chore/dependabot`)** — `chore/dependabot` is currently locked while Pull Request #34 is open.",
+          }
+        : null,
+    upsertBotComment: async () => ({ ok: true, status: 200 }),
+    listAllTags: async () => [],
+  };
+
+  // Direct synchronize after intentional promotion (prior comment is queued notice, not failed-park)
+  await runPrValidateMode(
+    unlockGh,
+    { action: "synchronize", pull_request: promotedMajorPr },
+    poolCfg
+  );
+  assert.equal(draftMutationCalls, 0, "Promoted major bot PR must not be re-parked on synchronize");
+
+  // Queue unlock via closing blocking PR #34 must also validate without re-parking #35
+  await runPrCloseMode(
+    unlockGh,
+    {
+      action: "closed",
+      pull_request: {
+        number: 34,
+        merged: true,
+        body: "",
+        base: { ref: "chore/dependabot", repo: { full_name: "mnrendra/demo" } },
+        head: { ref: "dependabot/npm_and_yarn/zod-3.24.0", repo: { full_name: "mnrendra/demo" } },
+        user: { login: "dependabot[bot]", type: "Bot" },
+      },
+    },
+    poolCfg
+  );
+  assert.equal(draftMutationCalls, 0, "Promoted major bot PR must not be re-parked on queue unlock");
+  assert.equal(
+    postedChecks.some((c) => c.name === "validate" && c.conclusion === "success"),
+    true,
+    "Queue unlock must post passing validate check for promoted major bot PR"
+  );
+});
