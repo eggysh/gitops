@@ -1,4 +1,7 @@
 {
+  "projectType": "github-action",
+  "publishPackage": false,
+  "domains": null,
   "dependabotMode": "branch-pool",
   "dependabotPoolBranch": "chore/dependabot",
   "dependabotPromote": {
