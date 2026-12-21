@@ -1,4 +1,4 @@
-# Eggy GitOps (`@eggysh/gitops`)
+# Eggysh GitOps (`@eggysh/gitops`)
 
 Unified, zero-runtime-dependency **Node 24** GitHub Marketplace Action implementing automated GitFlow branch governance, **3-Tier Zero-Sync-Commit** monotonic SemVer releases, and **Zero-PAT OIDC Verified GitHub App token minting & post-job revocation** (`uses: eggysh/gitops@<40-char-sha>`).
 

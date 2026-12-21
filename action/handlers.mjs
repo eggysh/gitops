@@ -2748,7 +2748,7 @@ export async function runReleaseMode(gh, config, { headSha, gitRef = "", event =
   setOutput("tag", target.tag);
   setOutput("release-url", releaseUrl);
   console.log(
-    `Published ${tagVerified ? "verified " : ""}annotated Git tag and GitHub Release ${target.tag} -> ${headSha}`
+    `Published ${tagVerified ? "GitHub-verified " : ""}Git tag and GitHub Release ${target.tag} -> ${headSha}`
   );
 
   if (!isPrerelease && config.syncFloatingTags) {

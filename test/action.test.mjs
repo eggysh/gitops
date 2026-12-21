@@ -81,7 +81,7 @@ test("action.yml complies with GitHub Marketplace constraints and wires main + p
   const actionYml = readFileSync(join(ROOT_DIR, "action.yml"), "utf8");
   const nameMatch = actionYml.match(/^name:\s*"([^"]+)"/m);
   const descMatch = actionYml.match(/^description:\s*"([^"]+)"/m);
-  assert.equal(nameMatch?.[1], "Eggy GitOps");
+  assert.equal(nameMatch?.[1], "Eggysh GitOps");
   assert.ok(descMatch?.[1] && descMatch[1].length > 10 && descMatch[1].length < 125);
   assert.match(actionYml, /using:\s*"node24"/);
   assert.match(actionYml, /main:\s*"action\/main\.mjs"/);
@@ -130,6 +130,7 @@ test("Unified Action supports 'token' mode + post-job revocation and single-step
               commit: {
                 message: "release: v0.1.0 (#4)\n\nInitial unified release.",
                 committer: { date: "2026-12-07T08:00:00Z" },
+                verification: { verified: true, reason: "valid" },
               },
             })
           );
@@ -150,15 +151,20 @@ test("Unified Action supports 'token' mode + post-job revocation and single-step
           return;
         }
         if (url === "/repos/mnrendra/demo/git/tags" && req.method === "POST") {
-          assert.equal("tagger" in body, false, "tagger must be omitted so GitHub signs the tag");
-          createdGitTags.push(body.tag);
-          res.writeHead(201);
-          res.end(JSON.stringify({ sha: TAG_SHA, verification: { verified: true } }));
+          assert.fail("POST /git/tags must not be called because GitHub leaves bot annotated tags unsigned");
+        }
+        if (url.startsWith("/repos/mnrendra/demo/git/ref/tags/") && req.method === "GET") {
+          res.writeHead(404);
+          res.end(JSON.stringify({ message: "Not Found" }));
           return;
         }
         if (url === "/repos/mnrendra/demo/git/refs" && req.method === "POST") {
+          if (typeof body.ref === "string" && body.ref.startsWith("refs/tags/")) {
+            assert.equal(body.sha, HEAD_SHA, "tag ref must point directly to the GitHub-signed commit SHA");
+            createdGitTags.push(body.ref.slice("refs/tags/".length));
+          }
           res.writeHead(201);
-          res.end(JSON.stringify({ ref: body.ref, object: { sha: body.sha } }));
+          res.end(JSON.stringify({ ref: body.ref, object: { sha: body.sha, type: "commit" } }));
           return;
         }
         if (url === "/repos/mnrendra/demo/releases" && req.method === "POST") {

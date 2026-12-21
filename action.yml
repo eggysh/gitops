@@ -1,6 +1,6 @@
-name: "Eggy GitOps"
+name: "Eggysh GitOps"
 description: "Zero-dependency Node 24 GitFlow governance, Verified SemVer releases, Zero-Sync-Commit branch sync & Zero-PAT OIDC tokens."
-author: "Eggy"
+author: "Eggysh"
 branding:
   icon: "shield"
   color: "green"
