@@ -28,6 +28,7 @@ jobs:
         with:
           mode: pr-validate
           use-oidc: "false"
+          github-token: ${{ github.token }}
 
   merge-release:
     if: >-
@@ -61,6 +62,7 @@ jobs:
       group: pr-close-${{ github.event.pull_request.number }}
       cancel-in-progress: false
     permissions:
+      checks: write
       issues: write
       pull-requests: read
     steps:
@@ -68,3 +70,4 @@ jobs:
         with:
           mode: pr-close
           use-oidc: "false"
+          github-token: ${{ github.token }}

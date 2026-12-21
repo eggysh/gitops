@@ -22,3 +22,4 @@ jobs:
         with:
           mode: issue
           use-oidc: ${{ contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association) && 'true' || 'false' }}
+          github-token: ${{ github.token }}
