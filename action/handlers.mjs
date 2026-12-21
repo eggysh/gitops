@@ -1051,16 +1051,46 @@ export async function runIssueMode(gh, event, config) {
     return;
   }
 
-  const extractValidatedExistingBranchFromIssueBody = (issueBody, expectedBranch) => {
+  const extractValidatedExistingBranchFromIssueBody = async (issueBody) => {
     const m = /<!--\s*eggy-existing-branch:\s*([^\s>]+)\s*-->/.exec(String(issueBody ?? ""));
-    if (!m?.[1]) return false;
-    return m[1].trim() === expectedBranch;
+    if (!m?.[1]) return null;
+    let candidate = "";
+    try {
+      candidate = validateBranchName(m[1].trim(), "eggy-existing-branch");
+    } catch {
+      return null;
+    }
+    const relStem = getReleaseStem(config);
+    const hfStem = config.hotfixBranch ? String(config.hotfixBranch).trim() : null;
+    if (
+      candidate === config.mainBranch ||
+      candidate === config.devBranch ||
+      candidate === relStem ||
+      candidate.startsWith(`${relStem}/`) ||
+      (hfStem && (candidate === hfStem || candidate.startsWith(`${hfStem}/`)))
+    ) {
+      return null;
+    }
+    const expectedTypePrefix = parsed.breaking
+      ? `${parsed.type}-breaking/`
+      : `${parsed.type}/`;
+    if (!candidate.startsWith(expectedTypePrefix) || candidate.length <= expectedTypePrefix.length) {
+      return null;
+    }
+    if (candidate === parsed.branchName) {
+      return candidate;
+    }
+    const existingRef = await gh.rest(
+      `/repos/${gh.repository}/git/ref/heads/${encodeRef(candidate)}`
+    );
+    if (existingRef.ok) {
+      return candidate;
+    }
+    return null;
   };
 
-  const hasMatchingExistingBranchMarker = extractValidatedExistingBranchFromIssueBody(
-    issue.body,
-    parsed.branchName
-  );
+  const validatedExistingBranch = await extractValidatedExistingBranchFromIssueBody(issue.body);
+  const hasMatchingExistingBranchMarker = Boolean(validatedExistingBranch);
   const issueAuthor = String(issue.user?.login || "").trim();
   const effectivePoolBranch =
     config.dependabotPoolBranch?.trim() || DEFAULT_DEPENDABOT_POOL_BRANCH;
@@ -1073,7 +1103,9 @@ export async function runIssueMode(gh, event, config) {
     issueNodeId,
     repositoryNodeId,
     issueNumber,
-    desiredBranch: isDependabotPoolIssue ? effectivePoolBranch : parsed.branchName,
+    desiredBranch: isDependabotPoolIssue
+      ? effectivePoolBranch
+      : validatedExistingBranch || parsed.branchName,
     allowNumericSuffix: !isDependabotPoolIssue,
     reuseExistingBranch: hasMatchingExistingBranchMarker || isDependabotPoolIssue,
     alwaysReuseExisting: isDependabotPoolIssue,
