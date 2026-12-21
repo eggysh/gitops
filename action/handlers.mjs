@@ -1073,7 +1073,7 @@ export async function runIssueMode(gh, event, config) {
     issueNodeId,
     repositoryNodeId,
     issueNumber,
-    desiredBranch: parsed.branchName,
+    desiredBranch: isDependabotPoolIssue ? effectivePoolBranch : parsed.branchName,
     allowNumericSuffix: !isDependabotPoolIssue,
     reuseExistingBranch: hasMatchingExistingBranchMarker || isDependabotPoolIssue,
     alwaysReuseExisting: isDependabotPoolIssue,
@@ -1288,15 +1288,18 @@ async function findBlockingActiveIntegrationPr(
 
   blockingPool.sort((a, b) => a.number - b.number);
 
-  // Enforce strict FIFO by PR number so simultaneous PRs never mutually deadlock. A reopened PR
-  // must never steal ownership from a higher-numbered PR that already holds the queue, so it
-  // queues behind any other open PR. A queued PR (guard comment shows the lock notice) is skipped
-  // only while the PR named in its notice is still open and enforcing the lock (e.g. a reopened
-  // PR queued behind the current owner). A stale notice whose blocker already closed does not
-  // prove anything: that PR is the pending FIFO head, so it keeps blocking later PRs.
+  // Enforce strict FIFO by PR number so simultaneous PRs never mutually deadlock. A reopened or
+  // newly promoted (`ready_for_review`) PR must never steal ownership from a higher-numbered PR
+  // that already holds the queue, so it queues behind any other open PR. A queued PR (guard
+  // comment shows the lock notice) is skipped only while the PR named in its notice is still open
+  // and enforcing the lock (e.g. a reopened or promoted PR queued behind the current owner). A
+  // stale notice whose blocker already closed does not prove anything: that PR is the pending FIFO
+  // head, so it keeps blocking later PRs.
   const liveOwnerNumbers = new Set([currentPrNumber, ...blockingPool.map((p) => p.number)]);
   const candidates =
-    action === "reopened" ? blockingPool : blockingPool.filter((p) => p.number < currentPrNumber);
+    action === "reopened" || action === "ready_for_review"
+      ? blockingPool
+      : blockingPool.filter((p) => p.number < currentPrNumber);
   for (const candidate of candidates) {
     if (await isPrQueuedBehindLiveOwner(gh, candidate.number, liveOwnerNumbers)) continue;
     return candidate;
@@ -1306,6 +1309,51 @@ async function findBlockingActiveIntegrationPr(
 
 const PR_QUEUED_NOTICE = "🔒 **Pull Request Queued";
 const PR_QUEUED_BLOCKER_RE = /is currently locked while Pull Request #(\d+)\b/;
+const PR_DRAFT_PARK_FAILED_NOTICE = "⛔ **Failed to Park Dependabot PR as Draft";
+
+async function parkPullRequestAsDraftOrThrow(gh, { prNumber, prNodeId, baseRef, reason }) {
+  if (!prNodeId) {
+    const msg = `Failed to park PR #${prNumber} as Draft (${reason}): missing pull_request.node_id.`;
+    await gh.upsertBotComment(
+      prNumber,
+      PR_GUARD_MARKER,
+      [
+        `${PR_DRAFT_PARK_FAILED_NOTICE} (\`${baseRef}\`)**`,
+        "",
+        `- ${sanitizeCommentText(msg)}`,
+        `- Convert PR #${prNumber} to Draft manually or re-trigger validation (e.g. synchronize or reopen) to retry parking.`,
+      ].join("\n")
+    );
+    throw new ActionRuntimeError(msg);
+  }
+  const draftRes = await gh.graphql(
+    `mutation($pullRequestId: ID!) {
+      convertPullRequestToDraft(input: { pullRequestId: $pullRequestId }) {
+        pullRequest { id isDraft }
+      }
+    }`,
+    { pullRequestId: prNodeId }
+  );
+  const isDraftNow = Boolean(draftRes?.data?.convertPullRequestToDraft?.pullRequest?.isDraft);
+  if (!draftRes?.ok || draftRes.errors?.length || !isDraftNow) {
+    const detail =
+      draftRes?.errors?.map((e) => e?.message).filter(Boolean).join("; ") ||
+      `HTTP ${draftRes?.status || 0}`;
+    const msg = `Failed to park PR #${prNumber} as Draft (${reason}): ${detail}.`;
+    await gh.upsertBotComment(
+      prNumber,
+      PR_GUARD_MARKER,
+      [
+        `${PR_DRAFT_PARK_FAILED_NOTICE} (\`${baseRef}\`)**`,
+        "",
+        `- ${sanitizeCommentText(msg)}`,
+        `- Convert PR #${prNumber} to Draft manually or re-trigger validation (e.g. \`@dependabot rebase\`, synchronize, or reopen) to retry parking.`,
+      ].join("\n")
+    );
+    throw new ActionRuntimeError(msg);
+  }
+  return true;
+}
 
 async function isPrQueuedBehindLiveOwner(gh, prNumber, liveOwnerNumbers) {
   if (typeof gh?.findCommentWithMarker !== "function") return false;
@@ -1379,7 +1427,9 @@ export async function runPrValidateMode(gh, event, config) {
   const prNodeId = typeof pr.node_id === "string" ? pr.node_id : "";
   const prTitle = pr.title || "";
   let effectivePrBody = pr.body || "";
-  const baseRef = pr.base?.ref || "";
+  let effectiveBaseRef = pr.base?.ref || "";
+  let effectiveDraft = Boolean(pr.draft);
+  const eventAction = String(event?.action || "");
   const headRef = pr.head?.ref || "";
   const isSameRepo = pr.head?.repo?.full_name === pr.base?.repo?.full_name;
   const authorLogin = pr.user?.login || "";
@@ -1393,13 +1443,15 @@ export async function runPrValidateMode(gh, event, config) {
       allowedTypes: config.allowedTypes,
     });
   const effectiveConfig = { ...config, branchMatrix: matrix };
+  let retargetedSecurityPr = false;
+  let parkedThisRun = false;
 
-  // Auto-retarget Dependabot Security Updates that GitHub forces onto `main` -> `dev`
+  // Auto-retarget Dependabot Security Updates that GitHub forces onto `main` -> `dev` or pool branch.
   if (
     String(pr.state || "open").toLowerCase() === "open" &&
     isDependabotSecurityPrTargetingMain({
       headRef,
-      baseRef,
+      baseRef: effectiveBaseRef,
       authorLogin,
       authorType,
       isSameRepo,
@@ -1420,23 +1472,21 @@ export async function runPrValidateMode(gh, event, config) {
       body: { base: retargetBase },
     });
     if (retargetRes.ok) {
+      effectiveBaseRef = retargetBase;
+      retargetedSecurityPr = true;
       const safeMinorPatchInPool =
         effectiveConfig.dependabotMode === "branch-pool" &&
-        retargetBase === effectiveConfig.dependabotPoolBranch &&
+        effectiveBaseRef === effectiveConfig.dependabotPoolBranch &&
         isDependabotPrSafeMinorOrPatch({ title: prTitle, headRef, body: effectivePrBody });
-      let parkedAsDraft = Boolean(pr.draft);
-      if (effectiveConfig.dependabotMode !== "auto-merge" && !safeMinorPatchInPool && !parkedAsDraft && prNodeId) {
-        const draftRes = await gh.graphql(
-          `mutation($pullRequestId: ID!) {
-            convertPullRequestToDraft(input: { pullRequestId: $pullRequestId }) {
-              pullRequest { id isDraft }
-            }
-          }`,
-          { pullRequestId: prNodeId }
-        );
-        if (draftRes.ok && !draftRes.errors?.length) {
-          parkedAsDraft = true;
-        }
+      if (effectiveConfig.dependabotMode !== "auto-merge" && !safeMinorPatchInPool && !effectiveDraft) {
+        await parkPullRequestAsDraftOrThrow(gh, {
+          prNumber,
+          prNodeId,
+          baseRef: effectiveBaseRef,
+          reason: `security update retargeted to '${effectiveBaseRef}'`,
+        });
+        effectiveDraft = true;
+        parkedThisRun = true;
       }
       await gh
         .rest(`/repos/${gh.repository}/issues/${prNumber}/labels`, {
@@ -1448,10 +1498,10 @@ export async function runPrValidateMode(gh, event, config) {
         prNumber,
         PR_GUARD_MARKER,
         [
-          `🛡️ **Dependabot Security Update Retargeted (\`${effectiveConfig.mainBranch}\` → \`${retargetBase}\`)**`,
+          `🛡️ **Dependabot Security Update Retargeted (\`${effectiveConfig.mainBranch}\` → \`${effectiveBaseRef}\`)**`,
           "",
           `- GitHub Security Updates target \`${effectiveConfig.mainBranch}\` by default, which is reserved for signed SemVer releases.`,
-          `- Eggy automatically retargeted this PR onto \`${retargetBase}\`${parkedAsDraft ? " and parked it as Draft" : ""}.`,
+          `- Eggy automatically retargeted this PR onto \`${effectiveBaseRef}\`${effectiveDraft ? " and parked it as Draft" : ""}.`,
           `- Run \`eggy deps\` (or \`eggy dependabot\`) or mark this PR **Ready for review** when you are ready to promote it.`,
         ].join("\n")
       );
@@ -1467,13 +1517,12 @@ export async function runPrValidateMode(gh, event, config) {
           .catch(() => undefined);
       }
       console.log(
-        `PR #${prNumber} security update retargeted from '${effectiveConfig.mainBranch}' to '${retargetBase}'.`
+        `PR #${prNumber} security update retargeted from '${effectiveConfig.mainBranch}' to '${effectiveBaseRef}'.`
       );
-      return;
     }
   }
 
-  const targetRule = resolveTargetBranchRule(matrix, baseRef);
+  const targetRule = resolveTargetBranchRule(matrix, effectiveBaseRef);
   const isTrustedBot = isTrustedBotPullRequest({
     headRef,
     authorLogin,
@@ -1482,54 +1531,65 @@ export async function runPrValidateMode(gh, event, config) {
     targetRule,
   });
 
-  // Auto-park newly opened trusted-bot PRs as Draft ("Virtual Draft Pool") when `dependabotMode !== 'auto-merge'`.
+  // Auto-park trusted-bot PRs as Draft ("Virtual Draft Pool") when `dependabotMode !== 'auto-merge'`.
+  // Non-draft major/unclassified updates also retry parking on `synchronize`/`reopened` so a
+  // transient GraphQL failure on `opened` cannot leave a major update unparked.
+  const isSafeMinorOrPatch = isDependabotPrSafeMinorOrPatch({
+    title: prTitle,
+    headRef,
+    body: effectivePrBody,
+  });
   const isMinorPatchIntoBranchPool =
     effectiveConfig.dependabotMode === "branch-pool" &&
-    baseRef === effectiveConfig.dependabotPoolBranch &&
-    isDependabotPrSafeMinorOrPatch({ title: prTitle, headRef, body: effectivePrBody });
-  let effectiveDraft = Boolean(pr.draft);
-  if (
+    effectiveBaseRef === effectiveConfig.dependabotPoolBranch &&
+    isSafeMinorOrPatch;
+  const isRetryEvent = eventAction === "synchronize" || eventAction === "reopened";
+  const needsAutoPark =
     isTrustedBot &&
+    !retargetedSecurityPr &&
     effectiveConfig.dependabotMode !== "auto-merge" &&
     !isMinorPatchIntoBranchPool &&
-    String(event?.action || "") === "opened" &&
     !effectiveDraft &&
-    prNodeId
-  ) {
-    const draftRes = await gh.graphql(
-      `mutation($pullRequestId: ID!) {
-        convertPullRequestToDraft(input: { pullRequestId: $pullRequestId }) {
-          pullRequest { id isDraft }
-        }
-      }`,
-      { pullRequestId: prNodeId }
+    (eventAction === "opened" ||
+      (isRetryEvent &&
+        (!isSafeMinorOrPatch ||
+          Boolean(
+            (await gh.findCommentWithMarker(prNumber, PR_GUARD_MARKER))?.body?.includes(
+              PR_DRAFT_PARK_FAILED_NOTICE
+            )
+          ))));
+  if (needsAutoPark) {
+    await parkPullRequestAsDraftOrThrow(gh, {
+      prNumber,
+      prNodeId,
+      baseRef: effectiveBaseRef,
+      reason: `trusted bot PR targeting '${effectiveBaseRef}'`,
+    });
+    effectiveDraft = true;
+    parkedThisRun = true;
+    await gh
+      .rest(`/repos/${gh.repository}/issues/${prNumber}/labels`, {
+        method: "POST",
+        body: { labels: ["dependencies"] },
+      })
+      .catch(() => undefined);
+    await gh.upsertBotComment(
+      prNumber,
+      PR_GUARD_MARKER,
+      [
+        `📦 **Parked in Eggy Virtual Draft Pool (\`${effectiveBaseRef}\`)**`,
+        "",
+        `- Dependabot PRs are parked as Draft so they **never block \`eggy push\`** and **keep CodeRabbit quiet** until promotion.`,
+        `- Dependabot will continue auto-rebasing this Draft PR as \`${effectiveBaseRef}\` advances.`,
+        `- Run \`eggy deps\` (or \`eggy dependabot\`) — or click **Ready for review** — when you are ready to promote and merge.`,
+      ].join("\n")
     );
-    if (draftRes.ok && !draftRes.errors?.length) {
-      effectiveDraft = true;
-      await gh
-        .rest(`/repos/${gh.repository}/issues/${prNumber}/labels`, {
-          method: "POST",
-          body: { labels: ["dependencies"] },
-        })
-        .catch(() => undefined);
-      await gh.upsertBotComment(
-        prNumber,
-        PR_GUARD_MARKER,
-        [
-          `📦 **Parked in Eggy Virtual Draft Pool (\`${baseRef}\`)**`,
-          "",
-          `- Dependabot PRs are parked as Draft so they **never block \`eggy push\`** and **keep CodeRabbit quiet** until promotion.`,
-          `- Dependabot will continue auto-rebasing this Draft PR as \`${baseRef}\` advances.`,
-          `- Run \`eggy deps\` (or \`eggy dependabot\`) — or click **Ready for review** — when you are ready to promote and merge.`,
-        ].join("\n")
-      );
-    }
   }
 
-  const isLockedQueueTarget = isLockedIntegrationOrHotfixTarget(baseRef, effectiveConfig, matrix);
+  const isLockedQueueTarget = isLockedIntegrationOrHotfixTarget(effectiveBaseRef, effectiveConfig, matrix);
   const isPrioritySync = isPriorityMainToDevSyncPr({
     headRef,
-    baseRef,
+    baseRef: effectiveBaseRef,
     isSameRepo,
     config: effectiveConfig,
     matrix,
@@ -1538,26 +1598,26 @@ export async function runPrValidateMode(gh, event, config) {
   if (isLockedQueueTarget && !isPrioritySync) {
     const resolvedLockMode = resolveQueueLockMode(effectiveConfig);
     const blockingPr = await findBlockingActiveIntegrationPr(gh, {
-      baseBranch: baseRef,
+      baseBranch: effectiveBaseRef,
       mainBranch: effectiveConfig.mainBranch,
       currentPrNumber: prNumber,
       currentPrDraft: effectiveDraft,
       currentIsTrustedBot: isTrustedBot,
       targetRule,
       lockMode: resolvedLockMode,
-      action: String(event?.action || ""),
+      action: eventAction,
     });
     if (blockingPr) {
-      const lockMsg = `Target branch '${baseRef}' is currently locked while Pull Request #${blockingPr.number}${blockingPr.title ? ` ("${sanitizeCommentText(blockingPr.title)}")` : ""} is still being processed. Only 1 active Pull Request may be processed and squash-merged into '${baseRef}' at a time.`;
+      const lockMsg = `Target branch '${effectiveBaseRef}' is currently locked while Pull Request #${blockingPr.number}${blockingPr.title ? ` ("${sanitizeCommentText(blockingPr.title)}")` : ""} is still being processed. Only 1 active Pull Request may be processed and squash-merged into '${effectiveBaseRef}' at a time.`;
       await gh.upsertBotComment(
         prNumber,
         PR_GUARD_MARKER,
         [
-          `🔒 **Pull Request Queued — Target Branch \`${baseRef}\` Is Currently Locked**`,
+          `🔒 **Pull Request Queued — Target Branch \`${effectiveBaseRef}\` Is Currently Locked**`,
           "",
           `- ${lockMsg}`,
           `- This Pull Request remains open (preserving Dependabot updates & preview deployments) and its \`validate\` check will automatically unlock once Pull Request #${blockingPr.number} merges or closes.`,
-          `- Before merging, ensure your branch is synced with latest \`origin/${baseRef}\` (e.g. via \`eggy push\`).`,
+          `- Before merging, ensure your branch is synced with latest \`origin/${effectiveBaseRef}\` (e.g. via \`eggy push\`).`,
         ].join("\n")
       );
       throw new ActionRuntimeError(lockMsg);
@@ -1673,7 +1733,7 @@ export async function runPrValidateMode(gh, event, config) {
   const result = validatePullRequest({
     prTitle,
     prBody: effectivePrBody,
-    baseRef,
+    baseRef: effectiveBaseRef,
     headRef,
     mainBranch: config.mainBranch,
     devBranch: config.devBranch,
@@ -1711,9 +1771,11 @@ export async function runPrValidateMode(gh, event, config) {
     throw new ActionRuntimeError(result.errors.join(" | "));
   }
 
-  const priorComment = await gh.findCommentWithMarker(prNumber, PR_GUARD_MARKER);
-  if (priorComment && (priorComment.body.includes("⛔") || priorComment.body.includes("🔒"))) {
-    await gh.upsertBotComment(prNumber, PR_GUARD_MARKER, "✅ **All Pull Request governance checks passed.**");
+  if (!retargetedSecurityPr && !parkedThisRun) {
+    const priorComment = await gh.findCommentWithMarker(prNumber, PR_GUARD_MARKER);
+    if (priorComment && (priorComment.body.includes("⛔") || priorComment.body.includes("🔒"))) {
+      await gh.upsertBotComment(prNumber, PR_GUARD_MARKER, "✅ **All Pull Request governance checks passed.**");
+    }
   }
   console.log(`PR #${prNumber} passed all GitOps governance checks.`);
 }
