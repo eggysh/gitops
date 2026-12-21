@@ -2550,3 +2550,33 @@ test("validatePullRequest enforces 1:1 Issue/PR title <-> branch slug and runIss
     "Issue comment must include rename instructions for incompatible branch"
   );
 });
+
+test("clampPreReleaseDevGitopsConfig rejects unclaimed eggysh-rc[bot] while trusting the 5 active Eggy stage bots", async () => {
+  const { resolveRepoEggyConfig, clampPreReleaseDevGitopsConfig } = await import("../action/gitops.mjs");
+  const rawCfg = resolveRepoEggyConfig(
+    JSON.stringify({
+      devAllowedBots: [
+        "eggysh[bot]:chore/sync-",
+        "eggysh-hot[bot]:chore/sync-",
+        "eggysh-stg[bot]:chore/sync-",
+        "eggysh-dev[bot]:chore/sync-",
+        "eggysh-local[bot]:chore/sync-",
+        "eggysh-rc[bot]:chore/sync-",
+      ],
+    })
+  );
+  const clamped = clampPreReleaseDevGitopsConfig(rawCfg);
+  const devActors = new Set(
+    (clamped.branchMatrix.targets.get("dev")?.allowedBots || []).map((b) => String(b.actor).toLowerCase())
+  );
+  assert.equal(devActors.has("eggysh-rc[bot]"), false);
+  for (const bot of [
+    "eggysh[bot]",
+    "eggysh-hot[bot]",
+    "eggysh-stg[bot]",
+    "eggysh-dev[bot]",
+    "eggysh-local[bot]",
+  ]) {
+    assert.equal(devActors.has(bot), true, `expected ${bot} to remain trusted`);
+  }
+});

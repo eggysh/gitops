@@ -643,7 +643,6 @@ const TRUSTED_PRE_RELEASE_BOTS = new Set([
   "eggysh-stg[bot]",
   "eggysh-dev[bot]",
   "eggysh-local[bot]",
-  "eggysh-rc[bot]",
   "dependabot[bot]",
   "renovate[bot]",
   "step-security-bot[bot]",
