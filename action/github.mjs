@@ -201,7 +201,32 @@ async function readBoundedResponseText(res, maxBytes = MAX_RESPONSE_BYTES) {
   return new TextDecoder("utf-8").decode(Buffer.concat(chunks, total));
 }
 
-export function validateEndpointUrl(name, rawUrl) {
+export function normalizeTrustedHost(raw) {
+  const value = String(raw ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
+  if (!value) return "";
+  if (
+    value.length > 255 ||
+    /[\s/?#@\x00-\x1f\x7f]/.test(value) ||
+    value.includes("://") ||
+    value.includes("*")
+  ) {
+    throw new ActionRuntimeError(
+      "Input 'trusted-api-host' must be a single exact hostname (without scheme, path, port, or wildcard)."
+    );
+  }
+  if (value.includes(":") && !parseIpv6Groups(value)) {
+    throw new ActionRuntimeError(
+      "Input 'trusted-api-host' must be a single exact hostname (without scheme, path, port, or wildcard)."
+    );
+  }
+  return value;
+}
+
+export function validateEndpointUrl(name, rawUrl, { trustedApiHost = "" } = {}) {
   let url;
   try {
     url = new URL(rawUrl);
@@ -218,7 +243,15 @@ export function validateEndpointUrl(name, rawUrl) {
   if (url.protocol !== "https:" && !(url.protocol === "http:" && isLoopback)) {
     throw new ActionRuntimeError(`${name} must use HTTPS.`);
   }
-  if (!isLoopback && isDisallowedNonLoopbackHost(url.hostname)) {
+  const normalizedTrustedHost = normalizeTrustedHost(trustedApiHost);
+  const normalizedUrlHost = url.hostname
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
+  const isTrustedHost = Boolean(
+    normalizedTrustedHost && normalizedUrlHost === normalizedTrustedHost
+  );
+  if (!isLoopback && !isTrustedHost && isDisallowedNonLoopbackHost(url.hostname)) {
     throw new ActionRuntimeError(`${name} points to a disallowed private or rebinding host.`);
   }
   return url.toString().replace(/\/+$/, "");
@@ -267,7 +300,15 @@ function isTrustedBotComment(comment, marker) {
   return markers.some((m) => (marker.endsWith("-->") ? m === marker : m.startsWith(marker)));
 }
 
-export function createGitHubClient({ token, repository, apiUrl, graphqlUrl, serverUrl, timeoutMs }) {
+export function createGitHubClient({
+  token,
+  repository,
+  apiUrl,
+  graphqlUrl,
+  serverUrl,
+  trustedApiHost = "",
+  timeoutMs,
+}) {
   if (!token) {
     throw new ActionRuntimeError("Missing github-token (or GITHUB_TOKEN).");
   }
@@ -275,12 +316,19 @@ export function createGitHubClient({ token, repository, apiUrl, graphqlUrl, serv
     throw new ActionRuntimeError(`Invalid GITHUB_REPOSITORY: '${repository}'.`);
   }
 
-  const baseApi = validateEndpointUrl("GITHUB_API_URL", apiUrl || "https://api.github.com");
-  const baseGraphql = validateEndpointUrl("GITHUB_GRAPHQL_URL", graphqlUrl || `${baseApi}/graphql`);
+  const resolvedTrustedHost = normalizeTrustedHost(trustedApiHost);
+  const baseApi = validateEndpointUrl("GITHUB_API_URL", apiUrl || "https://api.github.com", {
+    trustedApiHost: resolvedTrustedHost,
+  });
+  const baseGraphql = validateEndpointUrl("GITHUB_GRAPHQL_URL", graphqlUrl || `${baseApi}/graphql`, {
+    trustedApiHost: resolvedTrustedHost,
+  });
   if (new URL(baseGraphql).hostname.toLowerCase() !== new URL(baseApi).hostname.toLowerCase()) {
     throw new ActionRuntimeError("GITHUB_GRAPHQL_URL host must match GITHUB_API_URL host.");
   }
-  const baseServer = validateEndpointUrl("GITHUB_SERVER_URL", serverUrl || "https://github.com");
+  const baseServer = validateEndpointUrl("GITHUB_SERVER_URL", serverUrl || "https://github.com", {
+    trustedApiHost: resolvedTrustedHost,
+  });
   const [owner, repo] = repository.split("/");
 
   async function rest(path, { method = "GET", body } = {}) {

@@ -309,8 +309,8 @@ export function validateDependabotPoolBranch(raw, reserved) {
   }
   const releaseStem = reserved.releaseStem || "release";
   if (
-    valid === reserved.mainBranch ||
-    valid === reserved.devBranch ||
+    (reserved.mainBranch && isConflictingRefNamespace(valid, reserved.mainBranch)) ||
+    (reserved.devBranch && isConflictingRefNamespace(valid, reserved.devBranch)) ||
     (reserved.hotfixBranch && isConflictingRefNamespace(valid, reserved.hotfixBranch)) ||
     isConflictingRefNamespace(valid, releaseStem)
   ) {
@@ -366,7 +366,7 @@ export function isDependabotPrSafeMinorOrPatch({ title = "", headRef = "", body 
   }
 
   if (
-    /\bbump\s+the\s+(?:npm-minor-and-patch|github-actions|codeql-action)\b/i.test(cleanTitle) ||
+    /\bbump\s+the\s+(?:npm-minor-and-patch|github-actions)\b/i.test(cleanTitle) ||
     cleanHead.includes("minor-and-patch")
   ) {
     return true;
@@ -687,6 +687,54 @@ export function clampPreReleaseDevGitopsConfig(resolved) {
   };
 }
 
+const VALID_DEPENDABOT_PROMOTE_MODES = new Set(["rolling-pr", "manual"]);
+const VALID_DEPENDABOT_PROMOTE_SCHEDULES = new Set(["daily", "weekly", "monthly", "manual"]);
+const VALID_DEPENDABOT_PROMOTE_DAYS = new Set([
+  "monday",
+  "tuesday",
+  "wednesday",
+  "thursday",
+  "friday",
+  "saturday",
+  "sunday",
+]);
+
+function parseDependabotPromote(raw) {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new GitOpsError("Invalid 'dependabotPromote' in .github/eggy.json: must be an object.");
+  }
+  const result = {};
+  if (raw.mode !== undefined && raw.mode !== null && String(raw.mode).trim() !== "") {
+    const mode = String(raw.mode).trim().toLowerCase();
+    if (!VALID_DEPENDABOT_PROMOTE_MODES.has(mode)) {
+      throw new GitOpsError(
+        `Invalid 'dependabotPromote.mode' '${mode}' in .github/eggy.json (expected 'rolling-pr' or 'manual').`
+      );
+    }
+    result.mode = mode;
+  }
+  if (raw.schedule !== undefined && raw.schedule !== null && String(raw.schedule).trim() !== "") {
+    const schedule = String(raw.schedule).trim().toLowerCase();
+    if (!VALID_DEPENDABOT_PROMOTE_SCHEDULES.has(schedule)) {
+      throw new GitOpsError(
+        `Invalid 'dependabotPromote.schedule' '${schedule}' in .github/eggy.json (expected 'daily', 'weekly', 'monthly', or 'manual').`
+      );
+    }
+    result.schedule = schedule;
+  }
+  if (raw.day !== undefined && raw.day !== null && String(raw.day).trim() !== "") {
+    const day = String(raw.day).trim().toLowerCase();
+    if (!VALID_DEPENDABOT_PROMOTE_DAYS.has(day)) {
+      throw new GitOpsError(
+        `Invalid 'dependabotPromote.day' '${day}' in .github/eggy.json (expected a weekday name, e.g. 'wednesday').`
+      );
+    }
+    result.day = day;
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
 export function resolveRepoEggyConfig(rawJson) {
   if (!rawJson || !String(rawJson).trim()) {
     return null;
@@ -772,6 +820,7 @@ export function resolveRepoEggyConfig(rawJson) {
       : accountType === "organization"
         ? "ready-only"
         : undefined;
+  const dependabotPromote = parseDependabotPromote(parsed.dependabotPromote);
   return {
     mainBranch: branchMatrix.mainBranch,
     devBranch: branchMatrix.devBranch,
@@ -784,6 +833,7 @@ export function resolveRepoEggyConfig(rawJson) {
     branchAuthorAssociations: parseAuthorAssociations(parsed.branchAuthorAssociations),
     requiredChecks,
     dependabotMode,
+    ...(dependabotPromote ? { dependabotPromote } : {}),
     ...(accountType ? { accountType } : {}),
     ...(gitopsMode ? { gitopsMode } : {}),
     ...(devQueueLock ? { devQueueLock } : {}),
