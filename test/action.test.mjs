@@ -2396,3 +2396,93 @@ test("Hardening: canonical IPv6 trusted-api-host, mutual queue cycle tie-break, 
     "Queue unlock must continue past newly-parked PR #36 and revalidate Ready minor PR #37"
   );
 });
+
+test("validatePullRequest enforces 1:1 Issue/PR title <-> branch slug and runIssueMode reuses existing valid remote marker branch", async () => {
+  const { resolveRepoEggyConfig, validatePullRequest } = await import("../action/gitops.mjs");
+  const { runIssueMode } = await import("../action/handlers.mjs");
+  const mismatch = validatePullRequest({
+    prTitle: "perf: eliminate blocking GitHub fetch waterfall on dashboard load",
+    prBody: "issues:\n- perf: eliminate blocking GitHub fetch waterfall on dashboard load (#26)",
+    baseRef: "dev",
+    headRef: "perf/fast-github-dashboard-load",
+    linkedIssues: [
+      {
+        number: 26,
+        title: "perf: eliminate blocking GitHub fetch waterfall on dashboard load",
+        state: "open",
+        isPullRequest: false,
+      },
+    ],
+  });
+  assert.equal(mismatch.ok, false);
+  assert.match(mismatch.errors.join("\n"), /must match Issue\/Pull Request title .* 1:1/);
+
+  const exact = validatePullRequest({
+    prTitle: "perf: fast github dashboard load",
+    prBody: "issues:\n- perf: fast github dashboard load (#26)",
+    baseRef: "dev",
+    headRef: "perf/fast-github-dashboard-load",
+    linkedIssues: [
+      {
+        number: 26,
+        title: "perf: fast github dashboard load",
+        state: "open",
+        isPullRequest: false,
+      },
+    ],
+  });
+  assert.equal(exact.ok, true, exact.errors.join("; "));
+
+  let createdBranchCount = 0;
+  const issueComments = [];
+  const cfg = resolveRepoEggyConfig(JSON.stringify({ mainBranch: "main", devBranch: "dev" }));
+  const markerGh = {
+    repository: "mnrendra/demo",
+    owner: "mnrendra",
+    repo: "demo",
+    rest: async (path, opts) => {
+      const method = (opts?.method || "GET").toUpperCase();
+      if (method === "GET" && path.endsWith("/git/ref/heads/perf/fast-github-dashboard-load")) {
+        return { ok: true, status: 200, data: { object: { sha: "a".repeat(40) } } };
+      }
+      if (method === "GET" && path.endsWith("/git/ref/heads/dev")) {
+        return { ok: true, status: 200, data: { object: { sha: "a".repeat(40) } } };
+      }
+      if (method === "POST" && path.endsWith("/git/refs")) {
+        createdBranchCount += 1;
+        return { ok: true, status: 201, data: {} };
+      }
+      return { ok: true, status: 200, data: [] };
+    },
+    graphql: async () => ({ ok: true, status: 200, data: {} }),
+    findCommentWithMarker: async () => null,
+    upsertBotComment: async (_n, _m, body) => {
+      issueComments.push(body);
+      return { ok: true, status: 200 };
+    },
+    listAllTags: async () => [],
+  };
+
+  await runIssueMode(
+    markerGh,
+    {
+      action: "opened",
+      repository: { node_id: "R_1" },
+      issue: {
+        number: 26,
+        node_id: "I_26",
+        title: "perf: eliminate blocking GitHub fetch waterfall on dashboard load",
+        body: "Summary\n\n<!-- eggy-existing-branch: perf/fast-github-dashboard-load -->",
+        author_association: "OWNER",
+        user: { login: "mnrendra", type: "User" },
+      },
+    },
+    cfg
+  );
+
+  assert.equal(createdBranchCount, 0, "Must reuse existing remote branch from marker without creating orphan");
+  assert.ok(
+    issueComments.some((c) => c.includes("perf/fast-github-dashboard-load")),
+    "Issue comment must reference reused existing branch"
+  );
+});
