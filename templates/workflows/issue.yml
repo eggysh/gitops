@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: eggysh/gitops@2727f2d5e953117f4d840d04d33d27fb5a27f8bc # v0.1.0
+      - uses: eggysh/gitops@09e8978b004b2e7f18a9413d4155c725eae477ba # v0.1.1
         with:
           mode: issue
           use-oidc: ${{ contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association) && 'true' || 'false' }}
