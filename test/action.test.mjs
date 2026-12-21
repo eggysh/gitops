@@ -2223,4 +2223,104 @@ test("Hardening: canonical IPv6 trusted-api-host, mutual queue cycle tie-break, 
     true,
     "Queue unlock must post passing validate check for promoted major bot PR"
   );
+
+  // 4. Queue unlock MUST still retry draft parking when prior guard comment has PR_DRAFT_PARK_FAILED_NOTICE
+  let retryDraftMutations = 0;
+  const retryChecks = [];
+  const retryComments = [];
+  const failedParkMajorPr = {
+    ...promotedMajorPr,
+    number: 36,
+    node_id: "PR_36",
+  };
+  let retryGqlOk = false;
+  const failedParkUnlockGh = {
+    repository: "mnrendra/demo",
+    rest: async (path, init = {}) => {
+      if (path.includes("/pulls?state=open&base=chore%2Fdependabot")) {
+        return { ok: true, status: 200, data: [failedParkMajorPr] };
+      }
+      if (path.endsWith("/pulls/36")) {
+        return { ok: true, status: 200, data: failedParkMajorPr };
+      }
+      if (path.endsWith("/check-runs") && init.method === "POST") {
+        retryChecks.push(init.body);
+        return { ok: true, status: 201, data: { id: 2 } };
+      }
+      return { ok: true, status: 200, data: [] };
+    },
+    graphql: async (query) => {
+      if (query.includes("convertPullRequestToDraft")) {
+        retryDraftMutations += 1;
+        return retryGqlOk
+          ? { ok: true, status: 200, data: { convertPullRequestToDraft: { pullRequest: { id: "PR_36", isDraft: true } } } }
+          : { ok: false, status: 403, errors: [{ message: "Still blocked" }] };
+      }
+      return { ok: true, status: 200, data: {} };
+    },
+    findCommentWithMarker: async (prNum) =>
+      prNum === 36
+        ? {
+            id: 360,
+            body: "⛔ **Failed to Park Dependabot PR as Draft (`chore/dependabot`)**\n\n- Initial parking failed.",
+          }
+        : null,
+    upsertBotComment: async (_prNum, _marker, body) => {
+      retryComments.push(body);
+      return { ok: true, status: 200 };
+    },
+    listAllTags: async () => [],
+  };
+
+  // When GraphQL still fails during queue unlock, parking is retried and fails closed (failure check posted)
+  await runPrCloseMode(
+    failedParkUnlockGh,
+    {
+      action: "closed",
+      pull_request: {
+        number: 34,
+        merged: true,
+        body: "",
+        base: { ref: "chore/dependabot", repo: { full_name: "mnrendra/demo" } },
+        head: { ref: "dependabot/npm_and_yarn/zod-3.24.0", repo: { full_name: "mnrendra/demo" } },
+        user: { login: "dependabot[bot]", type: "Bot" },
+      },
+    },
+    poolCfg
+  );
+  assert.equal(retryDraftMutations, 1, "Queue unlock must retry failed draft parking");
+  assert.equal(
+    retryChecks.some((c) => c.name === "validate" && c.conclusion === "failure"),
+    true,
+    "Failed draft parking retry on queue unlock must post failure check, not success"
+  );
+  assert.equal(
+    retryComments.some((b) => b.includes("Failed to Park Dependabot PR as Draft")),
+    true,
+    "Failed draft parking retry must preserve failure marker"
+  );
+
+  // When GraphQL recovers during queue unlock, PR #36 is parked cleanly as Draft
+  retryGqlOk = true;
+  await runPrCloseMode(
+    failedParkUnlockGh,
+    {
+      action: "closed",
+      pull_request: {
+        number: 34,
+        merged: true,
+        body: "",
+        base: { ref: "chore/dependabot", repo: { full_name: "mnrendra/demo" } },
+        head: { ref: "dependabot/npm_and_yarn/zod-3.24.0", repo: { full_name: "mnrendra/demo" } },
+        user: { login: "dependabot[bot]", type: "Bot" },
+      },
+    },
+    poolCfg
+  );
+  assert.equal(retryDraftMutations, 2);
+  assert.equal(
+    retryComments.some((b) => b.includes("Parked in Eggy Virtual Draft Pool")),
+    true,
+    "Recovered draft parking on queue unlock must park PR #36 as Draft"
+  );
 });
