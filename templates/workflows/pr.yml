@@ -24,7 +24,11 @@ jobs:
       issues: write
       pull-requests: write
     steps:
-      - uses: mnrendra/eggy-gitops@2ab9954e11e7c3f341d5043d3dcd012f1b813652 # v0.1.1
+      - uses: eggysh/gitops@2727f2d5e953117f4d840d04d33d27fb5a27f8bc # v0.1.0
+        with:
+          mode: pr-validate
+          use-oidc: "false"
+          github-token: ${{ github.token }}
 
   merge-release:
     if: >-
@@ -42,12 +46,10 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - id: token
-        uses: mnrendra/eggy-token-setup@6398dd3fea1f931eb2cfbdfa073aa44992135f49 # v0.1.0
-      - uses: mnrendra/eggy-gitops@2ab9954e11e7c3f341d5043d3dcd012f1b813652 # v0.1.1
+      - uses: eggysh/gitops@2727f2d5e953117f4d840d04d33d27fb5a27f8bc # v0.1.0
         with:
           mode: pr-merge
-          github-token: ${{ steps.token.outputs.token }}
+          use-oidc: "true"
 
   close-linked-issue:
     # The pinned v0.1.1 close handler only acts on merged PRs (linked-issue auto-close).
@@ -60,7 +62,12 @@ jobs:
       group: pr-close-${{ github.event.pull_request.number }}
       cancel-in-progress: false
     permissions:
+      checks: write
       issues: write
       pull-requests: read
     steps:
-      - uses: mnrendra/eggy-gitops@2ab9954e11e7c3f341d5043d3dcd012f1b813652 # v0.1.1
+      - uses: eggysh/gitops@2727f2d5e953117f4d840d04d33d27fb5a27f8bc # v0.1.0
+        with:
+          mode: pr-close
+          use-oidc: "false"
+          github-token: ${{ github.token }}

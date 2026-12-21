@@ -32,9 +32,8 @@ jobs:
       version: ${{ steps.gitops.outputs.version }}
       tag: ${{ steps.gitops.outputs.tag }}
     steps:
-      - id: token
-        uses: mnrendra/eggy-token-setup@6398dd3fea1f931eb2cfbdfa073aa44992135f49 # v0.1.0
       - id: gitops
-        uses: mnrendra/eggy-gitops@2ab9954e11e7c3f341d5043d3dcd012f1b813652 # v0.1.1
+        uses: eggysh/gitops@2727f2d5e953117f4d840d04d33d27fb5a27f8bc # v0.1.0
         with:
-          github-token: ${{ steps.token.outputs.token }}
+          mode: release
+          use-oidc: "true"

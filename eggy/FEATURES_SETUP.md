@@ -5,4 +5,4 @@
 2. **Eggy OIDC Token Broker (`https://api.eggy.sh`), CodeRabbit (`Free`), & Codecov (`Free`):**
    - Downstream workflows mint short-lived, single-repository GitHub App tokens via `https://api.eggy.sh` (OIDC `id-token: write`) and revoke them automatically in `runs.post` (`action/post.mjs`).
 3. **GitHub Marketplace Action Distribution (`github-action` — No Web Deployment Domain):**
-   - `@eggysh/gitops` ships exclusively as a zero-dependency Node 24 GitHub Action (`action.yml` + `action/*.mjs`) via annotated SemVer release tags (`vX.Y.Z`) and floating tags (`vX.Y`, `vX`) in `.github/workflows/release.yml`.
+   - `@eggysh/gitops` ships exclusively as a zero-dependency Node 24 GitHub Action (`action.yml` + `action/*.mjs`) via GitHub-verified cloud SemVer release tags (`vX.Y.Z`) and floating tags (`vX.Y`, `vX`) in `.github/workflows/release.yml`.
