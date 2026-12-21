@@ -67,7 +67,169 @@ export function setOutput(key, value, env = process.env) {
   setFileKeyValue(filePath, key, value);
 }
 
-export function validateEndpointUrl(name, rawUrl) {
+const MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
+const REBIND_WILDCARD_DOMAIN_RE = /\.(?:nip|sslip|xip|localtest|lvh)\.me$|\.(?:nip|sslip|xip)\.io$/i;
+
+function isDisallowedIpv4(a, b) {
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    a >= 224
+  );
+}
+
+function parseIpv4Octets(value) {
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(value);
+  if (!match) return null;
+  const octets = match.slice(1).map(Number);
+  return octets.every((n) => n <= 255) ? octets : null;
+}
+
+// Parses an IPv6 literal (without brackets or zone id) into 8 16-bit groups, or returns null.
+export function parseIpv6Groups(value) {
+  let text = String(value || "");
+  if (!text.includes(":")) return null;
+  const lastColon = text.lastIndexOf(":");
+  const lastPart = text.slice(lastColon + 1);
+  if (lastPart.includes(".")) {
+    // Rewrite a trailing dotted IPv4 suffix (e.g. ::ffff:10.0.0.1) as two hex groups.
+    const octets = parseIpv4Octets(lastPart);
+    if (!octets) return null;
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    text = `${text.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const halves = text.split("::");
+  if (halves.length > 2) return null;
+  const parseHalf = (half) => {
+    if (half === "") return [];
+    const parts = half.split(":");
+    const groups = [];
+    for (const part of parts) {
+      if (!/^[0-9a-f]{1,4}$/i.test(part)) return null;
+      groups.push(Number.parseInt(part, 16));
+    }
+    return groups;
+  };
+  const head = parseHalf(halves[0]);
+  const rest = halves.length === 2 ? parseHalf(halves[1]) : [];
+  if (!head || !rest) return null;
+  const explicit = head.length + rest.length;
+  if (halves.length === 1) {
+    return explicit === 8 ? head : null;
+  }
+  if (explicit > 7) return null;
+  return [...head, ...new Array(8 - explicit).fill(0), ...rest];
+}
+
+function isDisallowedIpv6(groups) {
+  const [g0, g1, g2, g3, g4, g5, g6] = groups;
+  const embeddedV4 = (hi) => isDisallowedIpv4(hi >> 8, hi & 0xff);
+  const firstFiveZero = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0;
+  // Unspecified (::), loopback (::1), IPv4-compatible (::/96), and IPv4-mapped (::ffff:0:0/96).
+  if (firstFiveZero && (g5 === 0 || g5 === 0xffff)) {
+    return g5 === 0 && g6 === 0 ? true : embeddedV4(g6);
+  }
+  // NAT64 well-known prefix (64:ff9b::/96) embeds an IPv4 address in the last 32 bits.
+  if (g0 === 0x64 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
+    return embeddedV4(g6);
+  }
+  // 6to4 (2002::/16) embeds an IPv4 address in bits 16-47.
+  if (g0 === 0x2002) {
+    return embeddedV4(g1);
+  }
+  return (
+    (g0 & 0xfe00) === 0xfc00 || // Unique local (fc00::/7)
+    (g0 & 0xffc0) === 0xfe80 || // Link-local (fe80::/10)
+    (g0 & 0xffc0) === 0xfec0 || // Deprecated site-local (fec0::/10)
+    (g0 & 0xff00) === 0xff00 // Multicast (ff00::/8)
+  );
+}
+
+export function isDisallowedNonLoopbackHost(rawHost) {
+  const host = String(rawHost || "")
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
+  if (!host || host.endsWith(".internal") || host.endsWith(".local") || REBIND_WILDCARD_DOMAIN_RE.test(host)) {
+    return true;
+  }
+  const ipv4 = parseIpv4Octets(host);
+  if (ipv4) {
+    return isDisallowedIpv4(ipv4[0], ipv4[1]);
+  }
+  if (host.includes(":")) {
+    const groups = parseIpv6Groups(host.split("%")[0]);
+    // Fail closed on IPv6-looking hosts that cannot be parsed.
+    return groups ? isDisallowedIpv6(groups) : true;
+  }
+  return false;
+}
+
+async function readBoundedResponseText(res, maxBytes = MAX_RESPONSE_BYTES) {
+  if (!res.body) {
+    const text = await res.text();
+    if (Buffer.byteLength(text, "utf8") > maxBytes) {
+      throw new ActionRuntimeError(`GitHub API response exceeded ${maxBytes} bytes limit.`);
+    }
+    return text;
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new ActionRuntimeError(`GitHub API response exceeded ${maxBytes} bytes limit.`);
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return new TextDecoder("utf-8").decode(Buffer.concat(chunks, total));
+}
+
+export function normalizeTrustedHost(raw) {
+  const value = String(raw ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
+  if (!value) return "";
+  if (
+    value.length > 255 ||
+    /[\s/?#@\x00-\x1f\x7f]/.test(value) ||
+    value.includes("://") ||
+    value.includes("*")
+  ) {
+    throw new ActionRuntimeError(
+      "Input 'trusted-api-host' must be a single exact hostname (without scheme, path, port, or wildcard)."
+    );
+  }
+  if (value.includes(":")) {
+    if (!parseIpv6Groups(value)) {
+      throw new ActionRuntimeError(
+        "Input 'trusted-api-host' must be a single exact hostname (without scheme, path, port, or wildcard)."
+      );
+    }
+    return new URL(`http://[${value}]`).hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  }
+  return value;
+}
+
+export function validateEndpointUrl(name, rawUrl, { trustedApiHost = "" } = {}) {
   let url;
   try {
     url = new URL(rawUrl);
@@ -83,6 +245,17 @@ export function validateEndpointUrl(name, rawUrl) {
   const isLoopback = LOOPBACK_HOSTS.has(url.hostname);
   if (url.protocol !== "https:" && !(url.protocol === "http:" && isLoopback)) {
     throw new ActionRuntimeError(`${name} must use HTTPS.`);
+  }
+  const normalizedTrustedHost = normalizeTrustedHost(trustedApiHost);
+  const normalizedUrlHost = url.hostname
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
+  const isTrustedHost = Boolean(
+    normalizedTrustedHost && normalizedUrlHost === normalizedTrustedHost
+  );
+  if (!isLoopback && !isTrustedHost && isDisallowedNonLoopbackHost(url.hostname)) {
+    throw new ActionRuntimeError(`${name} points to a disallowed private or rebinding host.`);
   }
   return url.toString().replace(/\/+$/, "");
 }
@@ -130,7 +303,15 @@ function isTrustedBotComment(comment, marker) {
   return markers.some((m) => (marker.endsWith("-->") ? m === marker : m.startsWith(marker)));
 }
 
-export function createGitHubClient({ token, repository, apiUrl, graphqlUrl, serverUrl, timeoutMs }) {
+export function createGitHubClient({
+  token,
+  repository,
+  apiUrl,
+  graphqlUrl,
+  serverUrl,
+  trustedApiHost = "",
+  timeoutMs,
+}) {
   if (!token) {
     throw new ActionRuntimeError("Missing github-token (or GITHUB_TOKEN).");
   }
@@ -138,9 +319,19 @@ export function createGitHubClient({ token, repository, apiUrl, graphqlUrl, serv
     throw new ActionRuntimeError(`Invalid GITHUB_REPOSITORY: '${repository}'.`);
   }
 
-  const baseApi = validateEndpointUrl("GITHUB_API_URL", apiUrl || "https://api.github.com");
-  const baseGraphql = validateEndpointUrl("GITHUB_GRAPHQL_URL", graphqlUrl || `${baseApi}/graphql`);
-  const baseServer = validateEndpointUrl("GITHUB_SERVER_URL", serverUrl || "https://github.com");
+  const resolvedTrustedHost = normalizeTrustedHost(trustedApiHost);
+  const baseApi = validateEndpointUrl("GITHUB_API_URL", apiUrl || "https://api.github.com", {
+    trustedApiHost: resolvedTrustedHost,
+  });
+  const baseGraphql = validateEndpointUrl("GITHUB_GRAPHQL_URL", graphqlUrl || `${baseApi}/graphql`, {
+    trustedApiHost: resolvedTrustedHost,
+  });
+  if (new URL(baseGraphql).hostname.toLowerCase() !== new URL(baseApi).hostname.toLowerCase()) {
+    throw new ActionRuntimeError("GITHUB_GRAPHQL_URL host must match GITHUB_API_URL host.");
+  }
+  const baseServer = validateEndpointUrl("GITHUB_SERVER_URL", serverUrl || "https://github.com", {
+    trustedApiHost: resolvedTrustedHost,
+  });
   const [owner, repo] = repository.split("/");
 
   async function rest(path, { method = "GET", body } = {}) {
@@ -166,7 +357,7 @@ export function createGitHubClient({ token, repository, apiUrl, graphqlUrl, serv
       throw new ActionRuntimeError(`GitHub API request failed (${method} ${path}): ${err?.message || err}`);
     }
 
-    const text = await res.text();
+    const text = await readBoundedResponseText(res);
     let data = null;
     try {
       data = text ? JSON.parse(text) : null;
@@ -194,7 +385,18 @@ export function createGitHubClient({ token, repository, apiUrl, graphqlUrl, serv
     } catch (err) {
       return { status: 0, ok: false, data: null, errors: [{ message: String(err?.message || err) }] };
     }
-    const json = await res.json().catch(() => ({}));
+    let text;
+    try {
+      text = await readBoundedResponseText(res);
+    } catch (err) {
+      return { status: res.status, ok: false, data: null, errors: [{ message: String(err?.message || err) }] };
+    }
+    let json = {};
+    try {
+      json = text ? JSON.parse(text) : {};
+    } catch {
+      json = {};
+    }
     return { status: res.status, ok: res.ok && !json.errors?.length, data: json.data, errors: json.errors };
   }
 

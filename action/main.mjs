@@ -15,6 +15,7 @@ import {
   getInput,
   logError,
   logWarning,
+  normalizeTrustedHost,
   parseBoolean,
   parseTimeout,
   sanitizeMessage,
@@ -27,7 +28,7 @@ import {
   runPrValidateMode,
   runReleaseMode,
 } from "./handlers.mjs";
-import { DEFAULT_BROKER_URL, mintInstallationTokenViaOidc } from "./oidc.mjs";
+import { DEFAULT_BROKER_URL, mintInstallationTokenViaOidc, normalizeApiUrl } from "./oidc.mjs";
 
 const VALID_MODES = new Set([
   "auto",
@@ -91,6 +92,7 @@ async function run() {
 
   const timeoutMs = parseTimeout(getInput("timeout-ms", "15000"));
   const shouldRevoke = parseBoolean("revoke", getInput("revoke", "true"));
+  const trustedApiHost = normalizeTrustedHost(getInput("trusted-api-host", ""));
   const explicitToken = getInput("github-token", "");
   const event = rawMode === "token" ? {} : loadEventPayload();
   const mode = resolveMode(rawMode, process.env.GITHUB_EVENT_NAME || "", event);
@@ -100,12 +102,17 @@ async function run() {
 
   let token = explicitToken || process.env.GITHUB_TOKEN || "";
   if (shouldUseOidc) {
+    // Validate GITHUB_API_URL before minting so an un-revocable token is never issued for a disallowed host.
+    normalizeApiUrl(process.env.GITHUB_API_URL || "https://api.github.com", "GITHUB_API_URL", {
+      trustedApiHost,
+    });
     const brokerUrl = getInput("broker-url", DEFAULT_BROKER_URL);
     const audience = getInput("audience", "");
     const minted = await mintInstallationTokenViaOidc({
       brokerUrl,
       audience,
       shouldRevoke,
+      trustedApiHost,
       timeoutMs,
       env: process.env,
       logWarning,
@@ -126,6 +133,7 @@ async function run() {
     apiUrl: process.env.GITHUB_API_URL,
     graphqlUrl: process.env.GITHUB_GRAPHQL_URL,
     serverUrl: process.env.GITHUB_SERVER_URL,
+    trustedApiHost,
     timeoutMs,
   });
 
@@ -234,6 +242,8 @@ async function run() {
           devBranch: resolvedDev,
           releaseBranch: resolvedRelease,
           hotfixBranch: resolvedHotfix,
+          dependabotPoolBranch:
+            repoConfig?.dependabotMode === "branch-pool" ? repoConfig.dependabotPoolBranch ?? null : null,
           mainAllowedSources: getInput("main-allowed-sources", ""),
           mainAllowedPrefixes: getInput("main-allowed-prefixes", ""),
           devAllowedSources: getInput("dev-allowed-sources", ""),
@@ -254,6 +264,9 @@ async function run() {
     releaseBranch: branchMatrix.releaseBranch,
     hotfixBranch: branchMatrix.hotfixBranch,
     branchMatrix,
+    dependabotMode: repoConfig?.dependabotMode || "draft-pool",
+    dependabotPoolBranch: branchMatrix.dependabotPoolBranch ?? null,
+    ...(repoConfig?.dependabotPromote ? { dependabotPromote: repoConfig.dependabotPromote } : {}),
     ...(repoConfig?.accountType ? { accountType: repoConfig.accountType } : {}),
     ...(repoConfig?.devQueueLock ? { devQueueLock: repoConfig.devQueueLock } : {}),
     allowedTypes,

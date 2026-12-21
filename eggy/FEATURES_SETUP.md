@@ -1,6 +1,8 @@
-# Zero-Cost CLI & Repository QA Setup — `eggy-cli`
+# Zero-Cost GitHub Action QA & OIDC Setup — `@eggysh/gitops`
 
 1. **GitHub CLI Authentication (`$0`):**
    - Run `gh auth login` (or export `GH_TOKEN` / `GITHUB_TOKEN` in CI — never pass tokens via CLI arguments).
-2. **Eggy GitHub App (`https://github.com/apps/eggysh`), CodeRabbit (`Free`), & Codecov (`Free`):**
-   - `eggy create` automatically checks installation status via GitHub REST API, enables tokenless OIDC coverage upload in `.github/workflows/ci.yml`, and opens one-click installation links when `--auto-install-apps` is active.
+2. **Eggy OIDC Token Broker (`https://api.eggy.sh`), CodeRabbit (`Free`), & Codecov (`Free`):**
+   - Downstream workflows mint short-lived, single-repository GitHub App tokens via `https://api.eggy.sh` (OIDC `id-token: write`) and revoke them automatically in `runs.post` (`action/post.mjs`).
+3. **GitHub Marketplace Action Distribution (`github-action` — No Web Deployment Domain):**
+   - `@eggysh/gitops` ships exclusively as a zero-dependency Node 24 GitHub Action (`action.yml` + `action/*.mjs`) via annotated SemVer release tags (`vX.Y.Z`) and floating tags (`vX.Y`, `vX`) in `.github/workflows/release.yml`.

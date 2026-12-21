@@ -2,6 +2,9 @@ import {
   buildBranchMatrix,
   buildPrDescription,
   compareSemver,
+  DEFAULT_DEPENDABOT_POOL_BRANCH,
+  DEFAULT_DEPENDABOT_POOL_ISSUE_TITLE,
+  doesWorkBranchMatchParsedTitle,
   extractBreakingNotes,
   extractLinkedIssueNumbers,
   extractReleaseSummary,
@@ -10,13 +13,17 @@ import {
   generateChangelogMarkdown,
   hasBreakingChangeMarker,
   hasBreakingCommit,
+  isDependabotPrSafeMinorOrPatch,
+  isDependabotSecurityPrTargetingMain,
   isHotfixStagingBranch,
   isReleaseStagingBranch,
+  isTrustedBotPullRequest,
   matchTrustedBotRule,
   parseIssueOrPrTitle,
   parseReleaseBranchVersion,
   parseReleaseCommitSubject,
   parseSemver,
+  resolveDependabotTargetBranch,
   resolveTargetBranchRule,
   suggestNextPatchVersion,
   validateBranchName,
@@ -444,10 +451,10 @@ async function cascadeReplayOpenWorkBranchesOntoBase({
   const seenHeads = new Set();
   const cascaded = [];
   for (const pr of items) {
-    if (pr?.head?.repo?.fork === true) continue;
+    if (!pr?.head?.repo || pr.head.repo.fork === true) continue;
     const headRepoName =
       typeof pr?.head?.repo?.full_name === "string" ? pr.head.repo.full_name.trim() : "";
-    if (headRepoName && headRepoName.toLowerCase() !== String(repository).toLowerCase()) continue;
+    if (headRepoName.toLowerCase() !== String(repository).toLowerCase()) continue;
     const headRef = typeof pr?.head?.ref === "string" ? pr.head.ref.trim() : "";
     if (
       !headRef ||
@@ -524,10 +531,10 @@ async function cascadeSyncActiveReleaseBranchesOntoMain({
     const prNum = typeof pr?.number === "number" ? pr.number : null;
     if (excludePrNumber !== null && prNum === excludePrNumber) continue;
     if (typeof pr?.base?.ref === "string" && pr.base.ref !== mainBranch) continue;
-    if (pr?.head?.repo?.fork === true) continue;
+    if (!pr?.head?.repo || pr.head.repo.fork === true) continue;
     const headRepoName =
       typeof pr?.head?.repo?.full_name === "string" ? pr.head.repo.full_name.trim() : "";
-    if (headRepoName && headRepoName.toLowerCase() !== String(repository).toLowerCase()) continue;
+    if (headRepoName.toLowerCase() !== String(repository).toLowerCase()) continue;
 
     const headRef = typeof pr?.head?.ref === "string" ? pr.head.ref.trim() : "";
     const headSha = typeof pr?.head?.sha === "string" ? pr.head.sha.trim() : "";
@@ -697,6 +704,38 @@ async function resolveDevBranchRef(gh, config) {
   );
 }
 
+async function hasOpenPullRequestForHead(gh, branchName, ownIssueCtx = null) {
+  const owner = gh.owner || gh.repository.split("/")[0] || "";
+  const openPrsRes = await gh.rest(
+    `/repos/${gh.repository}/pulls?state=open&head=${encodeURIComponent(`${owner}:${branchName}`)}&per_page=5`
+  );
+  if (!openPrsRes.ok || !Array.isArray(openPrsRes.data)) return true;
+  if (openPrsRes.data.length === 0) return false;
+  if (ownIssueCtx && ownIssueCtx.issueNumber) {
+    const issueNum = ownIssueCtx.issueNumber;
+    const issueRefRe = new RegExp(`(?:^|[^\\w#])#${issueNum}(?:$|\\D)`, "i");
+    const otherPrs = openPrsRes.data.filter((item) => {
+      const prHeadRepo = String(item?.head?.repo?.full_name || "").trim();
+      if (!prHeadRepo || prHeadRepo.toLowerCase() !== gh.repository.toLowerCase()) return true;
+      const prBody = String(item?.body || "");
+      if (issueRefRe.test(prBody)) return false;
+      const prTitle = String(item?.title || "").trim();
+      const prAuthor = String(item?.user?.login || "").trim().toLowerCase();
+      if (
+        ownIssueCtx.expectedTitle &&
+        ownIssueCtx.issueAuthor &&
+        prTitle === ownIssueCtx.expectedTitle &&
+        prAuthor === ownIssueCtx.issueAuthor.toLowerCase()
+      ) {
+        return false;
+      }
+      return true;
+    });
+    return otherPrs.length > 0;
+  }
+  return true;
+}
+
 async function createBranchFromDev(
   gh,
   {
@@ -706,6 +745,10 @@ async function createBranchFromDev(
     issueNumber,
     desiredBranch,
     allowNumericSuffix = true,
+    reuseExistingBranch = false,
+    alwaysReuseExisting = false,
+    expectedTitle = "",
+    issueAuthor = "",
     explicitBaseBranch = null,
   }
 ) {
@@ -749,10 +792,35 @@ async function createBranchFromDev(
         return { branchName, resolvedDev };
       }
     }
+    if (alwaysReuseExisting) {
+      return { branchName, resolvedDev };
+    }
     if (!allowNumericSuffix) {
+      if (await hasOpenPullRequestForHead(gh, branchName, { issueNumber, expectedTitle, issueAuthor })) {
+        throw new ActionRuntimeError(
+          `Branch '${branchName}' already exists and is in use by an open Pull Request.`
+        );
+      }
+      return { branchName, resolvedDev };
+    }
+    if (
+      reuseExistingBranch &&
+      !(await hasOpenPullRequestForHead(gh, branchName, { issueNumber, expectedTitle, issueAuthor }))
+    ) {
       return { branchName, resolvedDev };
     }
     branchName = `${desiredBranch}-${issueNumber}`;
+    const checkSuffixed = await gh.rest(
+      `/repos/${gh.repository}/git/ref/heads/${encodeRef(branchName)}`
+    );
+    if (
+      checkSuffixed.ok &&
+      (await hasOpenPullRequestForHead(gh, branchName, { issueNumber, expectedTitle, issueAuthor }))
+    ) {
+      throw new ActionRuntimeError(
+        `Branch '${branchName}' already exists and is in use by an open Pull Request.`
+      );
+    }
   }
 
   if (issueNodeId) {
@@ -807,6 +875,14 @@ async function createBranchFromDev(
         `/repos/${gh.repository}/git/ref/heads/${encodeRef(branchName)}`
       );
       if (verifyExisting.ok && typeof verifyExisting.data?.object?.sha === "string") {
+        if (alwaysReuseExisting) {
+          return { branchName, resolvedDev };
+        }
+        if (await hasOpenPullRequestForHead(gh, branchName, { issueNumber, expectedTitle, issueAuthor })) {
+          throw new ActionRuntimeError(
+            `Branch '${branchName}' already exists and is in use by an open Pull Request.`
+          );
+        }
         return { branchName, resolvedDev };
       }
     }
@@ -955,46 +1031,106 @@ export async function runIssueMode(gh, event, config) {
     return;
   }
 
+  const effectivePoolBranch =
+    config.dependabotPoolBranch?.trim() || DEFAULT_DEPENDABOT_POOL_BRANCH;
+  const isDependabotPoolIssue =
+    parsed.title === DEFAULT_DEPENDABOT_POOL_ISSUE_TITLE ||
+    parsed.branchName === effectivePoolBranch;
+
   const existingBranchComment = await gh.findCommentWithMarker(issueNumber, ISSUE_BRANCH_MARKER_PREFIX);
   const existingBranch = existingBranchComment
     ? extractValidatedBranchFromComment(existingBranchComment.body)
     : null;
+  let incompatibleExistingBranch = null;
   if (existingBranch) {
-    setOutput("branch", existingBranch);
-    await gh.upsertBotComment(
-      issueNumber,
-      ISSUE_GUARD_MARKER,
-      renderIssueBranchComment({
-        branchName: existingBranch,
-        devBranch: requestedTaskBase || config.devBranch,
-        issueTitle: parsed.title,
-      })
-    );
-    console.log(
-      `Issue #${issueNumber} already has branch '${existingBranch}'; updated instructions for current title.`
-    );
-    return;
+    if (isDependabotPoolIssue || doesWorkBranchMatchParsedTitle(existingBranch, parsed, issueNumber)) {
+      setOutput("branch", existingBranch);
+      await gh.upsertBotComment(
+        issueNumber,
+        ISSUE_GUARD_MARKER,
+        renderIssueBranchComment({
+          branchName: existingBranch,
+          devBranch: requestedTaskBase || config.devBranch,
+          issueTitle: parsed.title,
+        })
+      );
+      console.log(
+        `Issue #${issueNumber} already has branch '${existingBranch}'; updated instructions for current title.`
+      );
+      return;
+    }
+    incompatibleExistingBranch = existingBranch;
   }
+
+  const extractValidatedExistingBranchFromIssueBody = async (issueBody) => {
+    const m = /<!--\s*eggy-existing-branch:\s*([^\s>]+)\s*-->/.exec(String(issueBody ?? ""));
+    if (!m?.[1]) return { matched: null, incompatible: null };
+    let candidate = "";
+    try {
+      candidate = validateBranchName(m[1].trim(), "eggy-existing-branch");
+    } catch {
+      return { matched: null, incompatible: null };
+    }
+    const relStem = getReleaseStem(config);
+    const hfStem = config.hotfixBranch ? String(config.hotfixBranch).trim() : null;
+    if (
+      candidate === config.mainBranch ||
+      candidate === config.devBranch ||
+      candidate === relStem ||
+      candidate.startsWith(`${relStem}/`) ||
+      (hfStem && (candidate === hfStem || candidate.startsWith(`${hfStem}/`)))
+    ) {
+      return { matched: null, incompatible: null };
+    }
+    if (!isDependabotPoolIssue && !doesWorkBranchMatchParsedTitle(candidate, parsed, issueNumber)) {
+      return { matched: null, incompatible: candidate };
+    }
+    if (candidate === parsed.branchName) {
+      return { matched: candidate, incompatible: null };
+    }
+    const existingRef = await gh.rest(
+      `/repos/${gh.repository}/git/ref/heads/${encodeRef(candidate)}`
+    );
+    if (existingRef.ok) {
+      return { matched: candidate, incompatible: null };
+    }
+    return { matched: null, incompatible: null };
+  };
+
+  const bodyBranchCheck = await extractValidatedExistingBranchFromIssueBody(issue.body);
+  const validatedExistingBranch = bodyBranchCheck.matched;
+  if (!incompatibleExistingBranch && bodyBranchCheck.incompatible) {
+    incompatibleExistingBranch = bodyBranchCheck.incompatible;
+  }
+  const hasMatchingExistingBranchMarker = Boolean(validatedExistingBranch);
+  const issueAuthor = String(issue.user?.login || "").trim();
 
   const { branchName, resolvedDev } = await createBranchFromDev(gh, {
     config,
     issueNodeId,
     repositoryNodeId,
     issueNumber,
-    desiredBranch: parsed.branchName,
+    desiredBranch: isDependabotPoolIssue
+      ? effectivePoolBranch
+      : validatedExistingBranch || parsed.branchName,
+    allowNumericSuffix: !isDependabotPoolIssue,
+    reuseExistingBranch: hasMatchingExistingBranchMarker || isDependabotPoolIssue,
+    alwaysReuseExisting: isDependabotPoolIssue,
+    expectedTitle: parsed.title,
+    issueAuthor,
     explicitBaseBranch: requestedTaskBase,
   });
 
   setOutput("branch", branchName);
-  await gh.upsertBotComment(
-    issueNumber,
-    ISSUE_GUARD_MARKER,
-    renderIssueBranchComment({
-      branchName,
-      devBranch: resolvedDev,
-      issueTitle: parsed.title,
-    })
-  );
+  const baseBranchComment = renderIssueBranchComment({
+    branchName,
+    devBranch: resolvedDev,
+    issueTitle: parsed.title,
+  });
+  const renameNotice = incompatibleExistingBranch
+    ? `\n\n> ⚠️ Existing branch ${formatInlineCode(incompatibleExistingBranch)} does not match Issue #${issueNumber}'s 1:1 slug (${formatInlineCode(branchName)}). If you have local commits on it, rename it, rebase onto ${formatInlineCode(`origin/${branchName}`)} (resolving any conflicts with \`git rebase --continue\` before pushing), and push to the 1:1 branch:\n> \`git fetch origin && git branch -m ${incompatibleExistingBranch} ${branchName} && git rebase origin/${branchName} && git push -u origin ${branchName}\``
+    : "";
+  await gh.upsertBotComment(issueNumber, ISSUE_GUARD_MARKER, `${baseBranchComment}${renameNotice}`);
   console.log(`Created branch '${branchName}' from '${resolvedDev}' for Issue #${issueNumber}.`);
 }
 
@@ -1089,10 +1225,59 @@ async function findConflictingOpenPrs(gh, { currentPrNumber, issueNumber, issueT
   return conflicts;
 }
 
+function isOpenPrItemTrustedBot(item, targetRule, repoFullName) {
+  if (!targetRule) return false;
+  const headRef = typeof item?.head?.ref === "string" ? item.head.ref : "";
+  const headRepoFullName =
+    typeof item?.head?.repo?.full_name === "string" ? item.head.repo.full_name : "";
+  const isSameRepo =
+    Boolean(headRepoFullName) &&
+    headRepoFullName.toLowerCase() === String(repoFullName || "").toLowerCase();
+  const authorLogin = typeof item?.user?.login === "string" ? item.user.login : "";
+  const authorType = item?.user?.type === "Bot" ? "Bot" : "User";
+  return isTrustedBotPullRequest({
+    headRef,
+    authorLogin,
+    authorType,
+    isSameRepo,
+    targetRule,
+  });
+}
+
+async function hasExistingBotRebaseComment(gh, prNumber) {
+  try {
+    const commentsRes = await gh.rest(
+      `/repos/${gh.repository}/issues/${prNumber}/comments?per_page=50`
+    );
+    if (!commentsRes.ok || !Array.isArray(commentsRes.data)) return false;
+    return commentsRes.data.some(
+      (c) =>
+        c?.user?.type === "Bot" &&
+        typeof c.body === "string" &&
+        /@dependabot\s+rebase\b/i.test(c.body)
+    );
+  } catch {
+    return false;
+  }
+}
+
 async function findBlockingActiveIntegrationPr(
   gh,
-  { baseBranch, mainBranch, currentPrNumber, currentPrDraft = false, lockMode = "all", action }
+  {
+    baseBranch,
+    mainBranch,
+    currentPrNumber,
+    currentPrDraft = false,
+    currentIsTrustedBot = false,
+    targetRule = null,
+    lockMode = "all",
+    action,
+  }
 ) {
+  if (currentIsTrustedBot && currentPrDraft) {
+    return null;
+  }
+
   const others = [];
 
   for (let page = 1; page <= 10; page += 1) {
@@ -1113,6 +1298,7 @@ async function findBlockingActiveIntegrationPr(
         title: typeof item.title === "string" ? item.title.trim() : "",
         headRef: typeof item?.head?.ref === "string" ? item.head.ref : "",
         draft: Boolean(item.draft),
+        isTrustedBot: isOpenPrItemTrustedBot(item, targetRule, gh.repository),
       });
     }
     if (res.data.length < 100) break;
@@ -1120,8 +1306,11 @@ async function findBlockingActiveIntegrationPr(
 
   if (others.length === 0) return null;
 
-  // Draft Tier-3 conflict-alert PRs (`draft && headRef === mainBranch`) must NEVER block `fix/* -> dev` conflict-resolution PRs!
-  const eligibleBlockers = others.filter((p) => !(p.draft && p.headRef === mainBranch));
+  // Draft Tier-3 conflict-alert PRs (`draft && headRef === mainBranch`) and parked Draft trusted-bot PRs
+  // must NEVER block human feature/fix PRs from shipping to `dev`!
+  const eligibleBlockers = others.filter(
+    (p) => !(p.draft && (p.headRef === mainBranch || p.isTrustedBot))
+  );
   if (eligibleBlockers.length === 0) return null;
 
   const prioritySyncPr = eligibleBlockers.find(
@@ -1138,18 +1327,146 @@ async function findBlockingActiveIntegrationPr(
 
   blockingPool.sort((a, b) => a.number - b.number);
 
-  if (action === "opened" || action === "reopened" || action === "ready_for_review") {
-    return blockingPool[0];
+  // Enforce strict FIFO by PR number so simultaneous PRs never mutually deadlock. A reopened or
+  // newly promoted (`ready_for_review`) PR must never steal ownership from a higher-numbered PR
+  // that already holds the queue, so it queues behind any other open PR. A queued PR (guard
+  // comment shows the lock notice) is skipped only while the PR named in its notice is still open
+  // and enforcing the lock (e.g. a reopened or promoted PR queued behind the current owner). A
+  // stale notice whose blocker already closed does not prove anything: that PR is the pending FIFO
+  // head, so it keeps blocking later PRs.
+  const liveOwnerNumbers = new Set([currentPrNumber, ...blockingPool.map((p) => p.number)]);
+  const blockerCache = new Map();
+  const candidates =
+    action === "reopened" || action === "ready_for_review"
+      ? blockingPool
+      : blockingPool.filter((p) => p.number < currentPrNumber);
+  for (const candidate of candidates) {
+    if (await isPrQueuedBehindLiveOwner(gh, candidate.number, liveOwnerNumbers, blockerCache)) {
+      continue;
+    }
+    return candidate;
   }
-  return blockingPool.find((p) => p.number < currentPrNumber) || null;
+  return null;
+}
+
+const PR_QUEUED_NOTICE = "🔒 **Pull Request Queued";
+const PR_QUEUED_BLOCKER_RE = /is currently locked while Pull Request #(\d+)\b/;
+const PR_DRAFT_PARK_FAILED_NOTICE = "⛔ **Failed to Park Dependabot PR as Draft";
+
+async function parkPullRequestAsDraftOrThrow(gh, { prNumber, prNodeId, baseRef, reason }) {
+  if (!prNodeId) {
+    const msg = `Failed to park PR #${prNumber} as Draft (${reason}): missing pull_request.node_id.`;
+    await gh.upsertBotComment(
+      prNumber,
+      PR_GUARD_MARKER,
+      [
+        `${PR_DRAFT_PARK_FAILED_NOTICE} (\`${baseRef}\`)**`,
+        "",
+        `- ${sanitizeCommentText(msg)}`,
+        `- Convert PR #${prNumber} to Draft manually or re-trigger validation (e.g. synchronize or reopen) to retry parking.`,
+      ].join("\n")
+    );
+    throw new ActionRuntimeError(msg);
+  }
+  const draftRes = await gh.graphql(
+    `mutation($pullRequestId: ID!) {
+      convertPullRequestToDraft(input: { pullRequestId: $pullRequestId }) {
+        pullRequest { id isDraft }
+      }
+    }`,
+    { pullRequestId: prNodeId }
+  );
+  const isDraftNow = Boolean(draftRes?.data?.convertPullRequestToDraft?.pullRequest?.isDraft);
+  if (!draftRes?.ok || draftRes.errors?.length || !isDraftNow) {
+    const detail =
+      draftRes?.errors?.map((e) => e?.message).filter(Boolean).join("; ") ||
+      `HTTP ${draftRes?.status || 0}`;
+    const msg = `Failed to park PR #${prNumber} as Draft (${reason}): ${detail}.`;
+    await gh.upsertBotComment(
+      prNumber,
+      PR_GUARD_MARKER,
+      [
+        `${PR_DRAFT_PARK_FAILED_NOTICE} (\`${baseRef}\`)**`,
+        "",
+        `- ${sanitizeCommentText(msg)}`,
+        `- Convert PR #${prNumber} to Draft manually or re-trigger validation (e.g. \`@dependabot rebase\`, synchronize, or reopen) to retry parking.`,
+      ].join("\n")
+    );
+    throw new ActionRuntimeError(msg);
+  }
+  return true;
+}
+
+async function readQueuedBlockerNumber(gh, prNumber, blockerCache) {
+  if (blockerCache.has(prNumber)) {
+    return blockerCache.get(prNumber);
+  }
+  if (typeof gh?.findCommentWithMarker !== "function") {
+    blockerCache.set(prNumber, null);
+    return null;
+  }
+  try {
+    const comment = await gh.findCommentWithMarker(prNumber, PR_GUARD_MARKER);
+    if (typeof comment?.body !== "string" || !comment.body.includes(PR_QUEUED_NOTICE)) {
+      blockerCache.set(prNumber, null);
+      return null;
+    }
+    const blocker = PR_QUEUED_BLOCKER_RE.exec(comment.body);
+    const blockerNumber = blocker ? Number(blocker[1]) : NaN;
+    const valid =
+      Number.isInteger(blockerNumber) && blockerNumber > 0 && blockerNumber !== prNumber
+        ? blockerNumber
+        : null;
+    blockerCache.set(prNumber, valid);
+    return valid;
+  } catch {
+    blockerCache.set(prNumber, null);
+    return null;
+  }
+}
+
+async function isPrQueuedBehindLiveOwner(gh, prNumber, liveOwnerNumbers, blockerCache = new Map()) {
+  const firstBlocker = await readQueuedBlockerNumber(gh, prNumber, blockerCache);
+  if (!firstBlocker || !liveOwnerNumbers.has(firstBlocker)) {
+    return false;
+  }
+  const visited = [prNumber];
+  const visitedSet = new Set(visited);
+  let curr = firstBlocker;
+  while (curr !== null && liveOwnerNumbers.has(curr)) {
+    if (visitedSet.has(curr)) {
+      // Mutual queue notice cycle: break tie deterministically by strict FIFO PR number so the
+      // lowest-numbered PR in the cycle is never skipped and cannot admit a second Ready PR.
+      if (curr === prNumber) {
+        return visited.some((num) => num < prNumber);
+      }
+      return true;
+    }
+    visited.push(curr);
+    visitedSet.add(curr);
+    const next = await readQueuedBlockerNumber(gh, curr, blockerCache);
+    if (next === null || !liveOwnerNumbers.has(next)) {
+      // Reached a live owner with no active live queue notice (e.g. reopened-owner case).
+      return true;
+    }
+    curr = next;
+  }
+  return false;
+}
+
+function resolveQueueLockMode(config) {
+  return config?.devQueueLock || (config?.accountType === "organization" ? "ready-only" : "all");
 }
 
 function isLockedIntegrationOrHotfixTarget(baseRef, config, matrix) {
   const releaseStem = getReleaseStem(config);
   const hotfixStem = config.hotfixBranch || matrix?.hotfixBranch || null;
+  const poolBranch =
+    config.dependabotMode === "branch-pool" ? config.dependabotPoolBranch || null : null;
   return (
     baseRef === config.devBranch ||
     (Array.isArray(matrix?.devCandidates) && matrix.devCandidates.includes(baseRef)) ||
+    Boolean(poolBranch && baseRef === poolBranch) ||
     Boolean(hotfixStem && (baseRef === hotfixStem || isHotfixStagingBranch(baseRef, hotfixStem))) ||
     isReleaseStagingBranch(baseRef, releaseStem)
   );
@@ -1192,9 +1509,12 @@ export async function runPrValidateMode(gh, event, config) {
   }
 
   const prNumber = pr.number;
+  const prNodeId = typeof pr.node_id === "string" ? pr.node_id : "";
   const prTitle = pr.title || "";
   let effectivePrBody = pr.body || "";
-  const baseRef = pr.base?.ref || "";
+  let effectiveBaseRef = pr.base?.ref || "";
+  let effectiveDraft = Boolean(pr.draft);
+  const eventAction = String(event?.action || "");
   const headRef = pr.head?.ref || "";
   const isSameRepo = pr.head?.repo?.full_name === pr.base?.repo?.full_name;
   const authorLogin = pr.user?.login || "";
@@ -1207,53 +1527,202 @@ export async function runPrValidateMode(gh, event, config) {
       hotfixBranch: config.hotfixBranch,
       allowedTypes: config.allowedTypes,
     });
-  const targetRule = resolveTargetBranchRule(matrix, baseRef);
-  const isLockedQueueTarget = isLockedIntegrationOrHotfixTarget(baseRef, config, matrix);
-  const isPrioritySync = isPriorityMainToDevSyncPr({
-    headRef,
-    baseRef,
-    isSameRepo,
-    config,
-    matrix,
-  });
+  const effectiveConfig = { ...config, branchMatrix: matrix };
+  let retargetedSecurityPr = false;
+  let parkedThisRun = false;
 
-  if (isLockedQueueTarget && !isPrioritySync) {
-    const resolvedLockMode =
-      config.devQueueLock || (config.accountType === "organization" ? "ready-only" : "all");
-    const blockingPr = await findBlockingActiveIntegrationPr(gh, {
-      baseBranch: baseRef,
-      mainBranch: config.mainBranch,
-      currentPrNumber: prNumber,
-      currentPrDraft: Boolean(pr.draft),
-      lockMode: resolvedLockMode,
-      action: String(event?.action || ""),
+  // Auto-retarget Dependabot Security Updates that GitHub forces onto `main` -> `dev` or pool branch.
+  if (
+    String(pr.state || "open").toLowerCase() === "open" &&
+    isDependabotSecurityPrTargetingMain({
+      headRef,
+      baseRef: effectiveBaseRef,
+      authorLogin,
+      authorType,
+      isSameRepo,
+      config: effectiveConfig,
+    })
+  ) {
+    let retargetBase = resolveDependabotTargetBranch(effectiveConfig);
+    if (retargetBase !== effectiveConfig.devBranch) {
+      const poolExistsRes = await gh.rest(
+        `/repos/${gh.repository}/git/ref/heads/${encodeRef(retargetBase)}`
+      );
+      if (!poolExistsRes.ok) {
+        retargetBase = effectiveConfig.devBranch;
+      }
+    }
+    const retargetRes = await gh.rest(`/repos/${gh.repository}/pulls/${prNumber}`, {
+      method: "PATCH",
+      body: { base: retargetBase },
     });
-    if (blockingPr) {
-      const lockMsg = `Target branch '${baseRef}' is currently locked while Pull Request #${blockingPr.number}${blockingPr.title ? ` ("${sanitizeCommentText(blockingPr.title)}")` : ""} is still being processed. Only 1 active Pull Request may be processed and squash-merged into '${baseRef}' at a time.`;
+    if (retargetRes.ok) {
+      effectiveBaseRef = retargetBase;
+      retargetedSecurityPr = true;
+      const safeMinorPatchInPool =
+        effectiveConfig.dependabotMode === "branch-pool" &&
+        effectiveBaseRef === effectiveConfig.dependabotPoolBranch &&
+        isDependabotPrSafeMinorOrPatch({ title: prTitle, headRef, body: effectivePrBody });
+      if (effectiveConfig.dependabotMode !== "auto-merge" && !safeMinorPatchInPool && !effectiveDraft) {
+        await parkPullRequestAsDraftOrThrow(gh, {
+          prNumber,
+          prNodeId,
+          baseRef: effectiveBaseRef,
+          reason: `security update retargeted to '${effectiveBaseRef}'`,
+        });
+        effectiveDraft = true;
+        parkedThisRun = true;
+      }
+      await gh
+        .rest(`/repos/${gh.repository}/issues/${prNumber}/labels`, {
+          method: "POST",
+          body: { labels: ["security", "dependencies"] },
+        })
+        .catch(() => undefined);
       await gh.upsertBotComment(
         prNumber,
         PR_GUARD_MARKER,
         [
-          `🔒 **Pull Request Queued — Target Branch \`${baseRef}\` Is Currently Locked**`,
+          `🛡️ **Dependabot Security Update Retargeted (\`${effectiveConfig.mainBranch}\` → \`${effectiveBaseRef}\`)**`,
+          "",
+          `- GitHub Security Updates target \`${effectiveConfig.mainBranch}\` by default, which is reserved for signed SemVer releases.`,
+          `- Eggy automatically retargeted this PR onto \`${effectiveBaseRef}\`${effectiveDraft ? " and parked it as Draft" : ""}.`,
+          `- Run \`eggy deps\` (or \`eggy dependabot\`) or mark this PR **Ready for review** when you are ready to promote it.`,
+        ].join("\n")
+      );
+      if (
+        authorLogin.toLowerCase() === "dependabot[bot]" &&
+        !(await hasExistingBotRebaseComment(gh, prNumber))
+      ) {
+        await gh
+          .rest(`/repos/${gh.repository}/issues/${prNumber}/comments`, {
+            method: "POST",
+            body: { body: "@dependabot rebase" },
+          })
+          .catch(() => undefined);
+      }
+      console.log(
+        `PR #${prNumber} security update retargeted from '${effectiveConfig.mainBranch}' to '${effectiveBaseRef}'.`
+      );
+    }
+  }
+
+  const targetRule = resolveTargetBranchRule(matrix, effectiveBaseRef);
+  const isTrustedBot = isTrustedBotPullRequest({
+    headRef,
+    authorLogin,
+    authorType,
+    isSameRepo,
+    targetRule,
+  });
+
+  // Auto-park trusted-bot PRs as Draft ("Virtual Draft Pool") when `dependabotMode !== 'auto-merge'`.
+  // Non-draft major/unclassified updates also retry parking on `synchronize`/`reopened` so a
+  // transient GraphQL failure on `opened` cannot leave a major update unparked.
+  const isSafeMinorOrPatch = isDependabotPrSafeMinorOrPatch({
+    title: prTitle,
+    headRef,
+    body: effectivePrBody,
+  });
+  const isMinorPatchIntoBranchPool =
+    effectiveConfig.dependabotMode === "branch-pool" &&
+    effectiveBaseRef === effectiveConfig.dependabotPoolBranch &&
+    isSafeMinorOrPatch;
+  const isRetryEvent = eventAction === "synchronize" || eventAction === "reopened";
+  let shouldRetryDraftPark = false;
+  if (
+    isTrustedBot &&
+    !retargetedSecurityPr &&
+    effectiveConfig.dependabotMode !== "auto-merge" &&
+    !isMinorPatchIntoBranchPool &&
+    !effectiveDraft &&
+    isRetryEvent
+  ) {
+    const priorGuardBody =
+      typeof gh?.findCommentWithMarker === "function"
+        ? (await gh.findCommentWithMarker(prNumber, PR_GUARD_MARKER))?.body || ""
+        : "";
+    shouldRetryDraftPark =
+      priorGuardBody.includes(PR_DRAFT_PARK_FAILED_NOTICE) ||
+      (!isSafeMinorOrPatch && !priorGuardBody);
+  }
+  const needsAutoPark =
+    isTrustedBot &&
+    !retargetedSecurityPr &&
+    effectiveConfig.dependabotMode !== "auto-merge" &&
+    !isMinorPatchIntoBranchPool &&
+    !effectiveDraft &&
+    (eventAction === "opened" || shouldRetryDraftPark);
+  if (needsAutoPark) {
+    await parkPullRequestAsDraftOrThrow(gh, {
+      prNumber,
+      prNodeId,
+      baseRef: effectiveBaseRef,
+      reason: `trusted bot PR targeting '${effectiveBaseRef}'`,
+    });
+    effectiveDraft = true;
+    parkedThisRun = true;
+    await gh
+      .rest(`/repos/${gh.repository}/issues/${prNumber}/labels`, {
+        method: "POST",
+        body: { labels: ["dependencies"] },
+      })
+      .catch(() => undefined);
+    await gh
+      .upsertBotComment(
+        prNumber,
+        PR_GUARD_MARKER,
+        [
+          `📦 **Parked in Eggy Virtual Draft Pool (\`${effectiveBaseRef}\`)**`,
+          "",
+          `- Dependabot PRs are parked as Draft so they **never block \`eggy push\`** and **keep CodeRabbit quiet** until promotion.`,
+          `- Dependabot will continue auto-rebasing this Draft PR as \`${effectiveBaseRef}\` advances.`,
+          `- Run \`eggy deps\` (or \`eggy dependabot\`) — or click **Ready for review** — when you are ready to promote and merge.`,
+        ].join("\n")
+      )
+      .catch((err) => {
+        logWarning(`Failed to post Draft pool comment on PR #${prNumber}: ${err?.message || err}`);
+      });
+  }
+
+  const isLockedQueueTarget = isLockedIntegrationOrHotfixTarget(effectiveBaseRef, effectiveConfig, matrix);
+  const isPrioritySync = isPriorityMainToDevSyncPr({
+    headRef,
+    baseRef: effectiveBaseRef,
+    isSameRepo,
+    config: effectiveConfig,
+    matrix,
+  });
+
+  if (isLockedQueueTarget && !isPrioritySync) {
+    const resolvedLockMode = resolveQueueLockMode(effectiveConfig);
+    const blockingPr = await findBlockingActiveIntegrationPr(gh, {
+      baseBranch: effectiveBaseRef,
+      mainBranch: effectiveConfig.mainBranch,
+      currentPrNumber: prNumber,
+      currentPrDraft: effectiveDraft,
+      currentIsTrustedBot: isTrustedBot,
+      targetRule,
+      lockMode: resolvedLockMode,
+      action: eventAction,
+    });
+    if (blockingPr) {
+      const lockMsg = `Target branch '${effectiveBaseRef}' is currently locked while Pull Request #${blockingPr.number}${blockingPr.title ? ` ("${sanitizeCommentText(blockingPr.title)}")` : ""} is still being processed. Only 1 active Pull Request may be processed and squash-merged into '${effectiveBaseRef}' at a time.`;
+      await gh.upsertBotComment(
+        prNumber,
+        PR_GUARD_MARKER,
+        [
+          `🔒 **Pull Request Queued — Target Branch \`${effectiveBaseRef}\` Is Currently Locked**`,
           "",
           `- ${lockMsg}`,
           `- This Pull Request remains open (preserving Dependabot updates & preview deployments) and its \`validate\` check will automatically unlock once Pull Request #${blockingPr.number} merges or closes.`,
-          `- Before merging, ensure your branch is synced with latest \`origin/${baseRef}\` (e.g. via \`eggy push\`).`,
+          `- Before merging, ensure your branch is synced with latest \`origin/${effectiveBaseRef}\` (e.g. via \`eggy push\`).`,
         ].join("\n")
       );
       throw new ActionRuntimeError(lockMsg);
     }
   }
-  const isTrustedBot = Boolean(
-    targetRule &&
-      matchTrustedBotRule({
-        headRef,
-        authorLogin,
-        authorType,
-        isSameRepo,
-        botRules: targetRule.allowedBots,
-      })
-  );
+  // `isTrustedBot` was already computed above before `devQueueLock` evaluation.
 
   let linkedIssues = [];
   let conflictingOpenPrs = [];
@@ -1363,7 +1832,7 @@ export async function runPrValidateMode(gh, event, config) {
   const result = validatePullRequest({
     prTitle,
     prBody: effectivePrBody,
-    baseRef,
+    baseRef: effectiveBaseRef,
     headRef,
     mainBranch: config.mainBranch,
     devBranch: config.devBranch,
@@ -1401,11 +1870,14 @@ export async function runPrValidateMode(gh, event, config) {
     throw new ActionRuntimeError(result.errors.join(" | "));
   }
 
-  const priorComment = await gh.findCommentWithMarker(prNumber, PR_GUARD_MARKER);
-  if (priorComment && (priorComment.body.includes("⛔") || priorComment.body.includes("🔒"))) {
-    await gh.upsertBotComment(prNumber, PR_GUARD_MARKER, "✅ **All Pull Request governance checks passed.**");
+  if (!retargetedSecurityPr && !parkedThisRun) {
+    const priorComment = await gh.findCommentWithMarker(prNumber, PR_GUARD_MARKER);
+    if (priorComment && (priorComment.body.includes("⛔") || priorComment.body.includes("🔒"))) {
+      await gh.upsertBotComment(prNumber, PR_GUARD_MARKER, "✅ **All Pull Request governance checks passed.**");
+    }
   }
   console.log(`PR #${prNumber} passed all GitOps governance checks.`);
+  return { parkedThisRun };
 }
 
 async function revalidateNextQueuedPrInAction(gh, config, baseBranch, closedPrNumber) {
@@ -1421,50 +1893,154 @@ async function revalidateNextQueuedPrInAction(gh, config, baseBranch, closedPrNu
   }
   if (openItems.length === 0) return;
 
+  const baseRule = resolveTargetBranchRule(config.branchMatrix, baseBranch);
+  const lockMode = resolveQueueLockMode(config);
+  // Mirror `findBlockingActiveIntegrationPr`: priority sync PRs first, then strict FIFO by PR
+  // number (in `ready-only` mode Draft PRs never block, so Ready PRs are unlocked first).
+  const getRevalidatePriority = (item) => {
+    const head = String(item?.head?.ref || "");
+    const isDraft = Boolean(item?.draft);
+    if (!isDraft && (head === config.mainBranch || head.startsWith("chore/sync-"))) return 0;
+    if (isDraft && lockMode === "ready-only") return 2;
+    return 1;
+  };
+
   const candidates = openItems
     .filter(
       (item) =>
         typeof item?.number === "number" &&
         item.number !== closedPrNumber &&
-        !(Boolean(item.draft) && String(item.head?.ref || "") === config.mainBranch)
+        !(Boolean(item.draft) && String(item.head?.ref || "") === config.mainBranch) &&
+        !(Boolean(item.draft) && isOpenPrItemTrustedBot(item, baseRule, gh.repository))
     )
     .sort((a, b) => {
-      const aHead = String(a.head?.ref || "");
-      const bHead = String(b.head?.ref || "");
-      const aPrio =
-        !a.draft && (aHead === config.mainBranch || aHead.startsWith("chore/sync-")) ? 0 : 1;
-      const bPrio =
-        !b.draft && (bHead === config.mainBranch || bHead.startsWith("chore/sync-")) ? 0 : 1;
+      const aPrio = getRevalidatePriority(a);
+      const bPrio = getRevalidatePriority(b);
       if (aPrio !== bPrio) return aPrio - bPrio;
       return Number(a.number) - Number(b.number);
     });
 
-  const nextItem = candidates[0];
-  if (!nextItem || typeof nextItem.number !== "number") return;
+  for (const nextItem of candidates) {
+    if (!nextItem || typeof nextItem.number !== "number") continue;
 
-  const fullRes = await gh.rest(`/repos/${gh.repository}/pulls/${nextItem.number}`);
-  const prPayload = fullRes.ok && fullRes.data ? fullRes.data : nextItem;
-  try {
-    await runPrValidateMode(gh, { action: "synchronize", pull_request: prPayload }, config);
-    const nextHeadSha = String(prPayload.head?.sha || "");
-    if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(nextHeadSha)) {
-      await gh.rest(`/repos/${gh.repository}/check-runs`, {
-        method: "POST",
-        body: {
-          name: "validate",
-          head_sha: nextHeadSha,
-          status: "completed",
-          conclusion: "success",
-          output: {
-            title: "All Pull Request governance checks passed",
-            summary: `Unlocked and validated PR #${nextItem.number} after PR #${closedPrNumber} closed.`,
+    const fullRes = await gh.rest(`/repos/${gh.repository}/pulls/${nextItem.number}`);
+    const prPayload = fullRes.ok && fullRes.data ? fullRes.data : nextItem;
+    if (String(prPayload.state || "").toLowerCase() !== "open") continue;
+    try {
+      const validateOutcome = await runPrValidateMode(
+        gh,
+        { action: "synchronize", pull_request: prPayload },
+        config
+      );
+      const nextHeadSha = String(prPayload.head?.sha || "");
+      if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(nextHeadSha)) {
+        const checkRes = await gh
+          .rest(`/repos/${gh.repository}/check-runs`, {
+            method: "POST",
+            body: {
+              name: "validate",
+              head_sha: nextHeadSha,
+              status: "completed",
+              conclusion: "success",
+              output: {
+                title: "All Pull Request governance checks passed",
+                summary: `Unlocked and validated PR #${nextItem.number} after PR #${closedPrNumber} closed.`,
+              },
+            },
+          })
+          .catch((err) => {
+            logWarning(`Failed to post unlocked validate check-run on PR #${nextItem.number}: ${err?.message || err}`);
+            return { ok: false, status: 0 };
+          });
+        if (!checkRes.ok) {
+          logWarning(`Failed to post unlocked validate check-run on PR #${nextItem.number} (HTTP ${checkRes.status}).`);
+        }
+      }
+      console.log(`Unlocked and re-validated queued PR #${nextItem.number} on '${baseBranch}'.`);
+      // If a retry parked this trusted-bot PR as Draft, it does not own the queue — continue to
+      // the next eligible Ready candidate so it is unlocked immediately.
+      if (validateOutcome?.parkedThisRun) {
+        continue;
+      }
+      break;
+    } catch (err) {
+      const nextHeadSha = String(prPayload.head?.sha || "");
+      if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(nextHeadSha)) {
+        await gh.rest(`/repos/${gh.repository}/check-runs`, {
+          method: "POST",
+          body: {
+            name: "validate",
+            head_sha: nextHeadSha,
+            status: "completed",
+            conclusion: "failure",
+            output: {
+              title: "Pull Request governance checks failed after queue unlock",
+              summary: String(err?.message || err).slice(0, 1000),
+            },
           },
-        },
-      });
+        }).catch(() => {});
+      }
+      logWarning(`Queued PR #${nextItem.number} re-validation failed: ${err?.message || err}`);
+      break;
     }
-    console.log(`Unlocked and re-validated queued PR #${nextItem.number} on '${baseBranch}'.`);
-  } catch (err) {
-    logWarning(`Queued PR #${nextItem.number} re-validation failed: ${err?.message || err}`);
+  }
+}
+
+async function cleanupClosedEphemeralBotBranch(gh, pr, config) {
+  if (pr.merged) return;
+  if (pr.user?.type !== "Bot") return;
+  const headRef = String(pr.head?.ref || "").trim();
+  if (!headRef) return;
+  const headRepoFullName = String(pr.head?.repo?.full_name || "").trim();
+  if (headRepoFullName.toLowerCase() !== gh.repository.toLowerCase()) {
+    return;
+  }
+  const isEphemeralBotBranch =
+    headRef.startsWith("dependabot/") ||
+    headRef.startsWith("renovate/") ||
+    headRef.startsWith("stepsecurity/");
+  if (!isEphemeralBotBranch) return;
+  const protectedSet = new Set([config?.mainBranch || "main", config?.devBranch || "dev"]);
+  const releaseStem = config?.releaseBranch
+    ? extractVersionedBranchStem(config.releaseBranch, "release-branch") || "release"
+    : "release";
+  const hotfixBranchRaw = config?.hotfixBranch ?? config?.branchMatrix?.hotfixBranch ?? null;
+  const hotfixStem = (hotfixBranchRaw || "hotfix").replace(/\/\*+$/, "");
+  if (
+    protectedSet.has(headRef) ||
+    headRef.startsWith("release/") ||
+    headRef.startsWith("hotfix") ||
+    isReleaseStagingBranch(headRef, releaseStem) ||
+    (releaseStem && (headRef === releaseStem || headRef.startsWith(`${releaseStem}/`))) ||
+    Boolean(hotfixBranchRaw && (headRef === hotfixBranchRaw || isHotfixStagingBranch(headRef, hotfixBranchRaw))) ||
+    (hotfixStem && (headRef === hotfixStem || headRef.startsWith(`${hotfixStem}/`)))
+  ) {
+    return;
+  }
+  try {
+    const owner = gh.repository.split("/")[0] || "";
+    const [openHeadRes, openBaseRes] = await Promise.all([
+      gh.rest(`/repos/${gh.repository}/pulls?state=open&head=${encodeURIComponent(`${owner}:${headRef}`)}&per_page=5`),
+      gh.rest(`/repos/${gh.repository}/pulls?state=open&base=${encodeURIComponent(headRef)}&per_page=5`),
+    ]);
+    if (
+      !openHeadRes.ok ||
+      !Array.isArray(openHeadRes.data) ||
+      openHeadRes.data.length > 0 ||
+      !openBaseRes.ok ||
+      !Array.isArray(openBaseRes.data) ||
+      openBaseRes.data.length > 0
+    ) {
+      return;
+    }
+    const delRes = await gh.rest(`/repos/${gh.repository}/git/refs/heads/${encodeRef(headRef)}`, {
+      method: "DELETE",
+    });
+    if (delRes.ok) {
+      console.log(`Deleted closed bot branch '${headRef}' in ${gh.repository}.`);
+    }
+  } catch {
+    // Best-effort non-fatal cleanup
   }
 }
 
@@ -1485,6 +2061,7 @@ export async function runPrCloseMode(gh, event, config = null) {
 
   if (!pr.merged) {
     console.log("Pull Request was not merged; checking queued PRs to unlock.");
+    await cleanupClosedEphemeralBotBranch(gh, pr, config);
     await unlockNextIfNeeded();
     return;
   }

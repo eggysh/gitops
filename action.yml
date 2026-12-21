@@ -30,6 +30,10 @@ inputs:
     description: "Explicit GitHub token when not using OIDC (defaults to GITHUB_TOKEN when OIDC is disabled or unavailable)."
     required: false
     default: ""
+  trusted-api-host:
+    description: "Optional exact hostname allowlist (e.g. 'github.internal') for self-hosted GitHub Enterprise Server API/GraphQL/Server endpoints on private or internal hosts."
+    required: false
+    default: ""
   main-branch:
     description: "Production branch into which release PRs merge via 'release: v<version>' (defaults to .github/eggy.json or 'main')."
     required: false

@@ -14,7 +14,9 @@ async function run() {
 
   let baseUrl;
   try {
-    baseUrl = normalizeApiUrl(process.env.GITHUB_API_URL || "https://api.github.com");
+    baseUrl = normalizeApiUrl(process.env.GITHUB_API_URL || "https://api.github.com", "GITHUB_API_URL", {
+      trustedApiHost: process.env.STATE_trusted_api_host || "",
+    });
   } catch (err) {
     logWarning(`Skipping token revocation: ${sanitizeMessage(err?.message || String(err))}`);
     return;

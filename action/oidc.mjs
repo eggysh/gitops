@@ -1,5 +1,7 @@
 import {
   ActionRuntimeError,
+  isDisallowedNonLoopbackHost,
+  normalizeTrustedHost,
   setFileKeyValue,
   validateEndpointUrl,
 } from "./github.mjs";
@@ -34,11 +36,14 @@ export function normalizeBrokerUrl(raw) {
   if (url.protocol !== "https:" && !(url.protocol === "http:" && isLoopback)) {
     throw new ActionRuntimeError("broker-url must use HTTPS.");
   }
+  if (!isLoopback && isDisallowedNonLoopbackHost(url.hostname)) {
+    throw new ActionRuntimeError("broker-url points to a disallowed private or rebinding host.");
+  }
 
   return url.origin;
 }
 
-export function normalizeApiUrl(raw, label = "GITHUB_API_URL") {
+export function normalizeApiUrl(raw, label = "GITHUB_API_URL", { trustedApiHost = "" } = {}) {
   let url;
   try {
     url = new URL(String(raw ?? "").trim());
@@ -51,7 +56,7 @@ export function normalizeApiUrl(raw, label = "GITHUB_API_URL") {
   if (url.search || url.hash) {
     throw new ActionRuntimeError(`${label} must not contain query or fragment parameters.`);
   }
-  return validateEndpointUrl(label, url.toString());
+  return validateEndpointUrl(label, url.toString(), { trustedApiHost });
 }
 
 export function validateAudience(raw) {
@@ -120,6 +125,7 @@ export async function mintInstallationTokenViaOidc({
   brokerUrl,
   audience,
   shouldRevoke,
+  trustedApiHost = "",
   timeoutMs,
   env = process.env,
   logWarning,
@@ -127,6 +133,7 @@ export async function mintInstallationTokenViaOidc({
 }) {
   const brokerOrigin = normalizeBrokerUrl(brokerUrl || DEFAULT_BROKER_URL);
   const resolvedAudience = validateAudience(audience || brokerOrigin);
+  const resolvedTrustedHost = normalizeTrustedHost(trustedApiHost);
 
   const requestUrl = env.ACTIONS_ID_TOKEN_REQUEST_URL;
   const requestToken = env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
@@ -206,6 +213,9 @@ export async function mintInstallationTokenViaOidc({
     if (env.GITHUB_STATE) {
       setFileKeyValue(env.GITHUB_STATE, "token", minted.token);
       setFileKeyValue(env.GITHUB_STATE, "timeout_ms", String(timeoutMs));
+      if (resolvedTrustedHost) {
+        setFileKeyValue(env.GITHUB_STATE, "trusted_api_host", resolvedTrustedHost);
+      }
     } else {
       logWarning("GITHUB_STATE is not available; the token will not be revoked automatically.");
     }

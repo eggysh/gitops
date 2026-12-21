@@ -231,12 +231,148 @@ export function matchTrustedBotRule({
   const login = String(authorLogin ?? "").trim().toLowerCase();
 
   for (const rule of botRules || []) {
-    if (rule.actor && rule.actor.toLowerCase() !== login) continue;
+    if (rule.actor && rule.actor.toLowerCase() !== login) continue
     if (branch.startsWith(rule.prefix) && branch.length > rule.prefix.length) {
       return rule;
     }
   }
   return null;
+}
+
+export function isTrustedBotPullRequest({
+  headRef,
+  authorLogin = "",
+  authorType = "",
+  isSameRepo = true,
+  targetRule,
+}) {
+  if (!targetRule) return false;
+  return Boolean(
+    matchTrustedBotRule({
+      headRef,
+      authorLogin,
+      authorType,
+      isSameRepo,
+      botRules: targetRule.allowedBots,
+    })
+  );
+}
+
+export function isDependabotSecurityPrTargetingMain({
+  headRef,
+  baseRef,
+  authorLogin = "",
+  authorType = "",
+  isSameRepo = true,
+  config,
+}) {
+  if (!isSameRepo || String(authorType ?? "").trim() !== "Bot") {
+    return false;
+  }
+  if (!baseRef || baseRef !== config.mainBranch || config.devBranch === config.mainBranch) {
+    return false;
+  }
+  const devRule = config.branchMatrix?.targets?.get(config.devBranch);
+  if (!devRule) return false;
+  return Boolean(
+    matchTrustedBotRule({
+      headRef,
+      authorLogin,
+      authorType,
+      isSameRepo: true,
+      botRules: devRule.allowedBots,
+    })
+  );
+}
+
+export const DEFAULT_DEPENDABOT_POOL_BRANCH = "chore/dependabot";
+export const DEFAULT_DEPENDABOT_POOL_ISSUE_TITLE = "chore: dependabot";
+
+function isConflictingRefNamespace(branch, stem) {
+  return branch === stem || branch.startsWith(`${stem}/`) || stem.startsWith(`${branch}/`);
+}
+
+export function validateDependabotPoolBranch(raw, reserved) {
+  const valid = validateBranchName(raw, "dependabot-pool-branch");
+  const lower = valid.toLowerCase();
+  if (
+    lower === "dependabot" ||
+    lower.startsWith("dependabot/") ||
+    lower === "renovate" ||
+    lower.startsWith("renovate/") ||
+    lower === "stepsecurity" ||
+    lower.startsWith("stepsecurity/")
+  ) {
+    throw new GitOpsError(
+      `Invalid dependabot-pool-branch '${valid}': would collide with bot PR refs (e.g. 'dependabot/*'). Use '${DEFAULT_DEPENDABOT_POOL_BRANCH}'.`
+    );
+  }
+  const releaseStem = reserved.releaseStem || "release";
+  if (
+    (reserved.mainBranch && isConflictingRefNamespace(valid, reserved.mainBranch)) ||
+    (reserved.devBranch && isConflictingRefNamespace(valid, reserved.devBranch)) ||
+    (reserved.hotfixBranch && isConflictingRefNamespace(valid, reserved.hotfixBranch)) ||
+    isConflictingRefNamespace(valid, releaseStem)
+  ) {
+    throw new GitOpsError(
+      `Invalid dependabot-pool-branch '${valid}': cannot conflict with protected branches.`
+    );
+  }
+  const slashIdx = valid.indexOf("/");
+  const typePrefix = slashIdx > 0 ? valid.slice(0, slashIdx) : "";
+  const allowed = reserved.allowedTypes || DEFAULT_COMMIT_TYPES;
+  if (!typePrefix || !allowed.includes(typePrefix)) {
+    throw new GitOpsError(
+      `Invalid dependabot-pool-branch '${valid}': must use '<type>/<slug>' (e.g. '${DEFAULT_DEPENDABOT_POOL_BRANCH}').`
+    );
+  }
+  return valid;
+}
+
+export function resolveDependabotTargetBranch(config) {
+  return config?.dependabotMode === "branch-pool" && config?.dependabotPoolBranch
+    ? config.dependabotPoolBranch
+    : config?.devBranch || "dev";
+}
+
+export function isDependabotPrSafeMinorOrPatch({ title = "", headRef = "", body = "" } = {}) {
+  const cleanTitle = String(title ?? "").trim();
+  const cleanHead = String(headRef ?? "").trim();
+  const cleanBody = String(body ?? "").trim();
+  if (!cleanTitle) return false;
+
+  const combined = `${cleanTitle}\n${cleanBody}`;
+  if (/\bbreaking\b/i.test(cleanTitle) || /\bmajor\s+(?:update|bump|version)\b/i.test(combined)) {
+    return false;
+  }
+
+  const rangeRe =
+    /\bfrom\s+v?(\d+)\.(\d+)(?:\.(\d+))?(?:-[0-9A-Za-z.-]+)?\s+to\s+v?(\d+)\.(\d+)(?:\.(\d+))?(?:-[0-9A-Za-z.-]+)?\b/gi;
+  const matches = [...cleanTitle.matchAll(rangeRe)];
+  if (matches.length > 0) {
+    for (const m of matches) {
+      const oldMajor = Number(m[1]);
+      const oldMinor = Number(m[2]);
+      const newMajor = Number(m[4]);
+      const newMinor = Number(m[5]);
+      if (!Number.isSafeInteger(oldMajor) || !Number.isSafeInteger(newMajor) || newMajor !== oldMajor) {
+        return false;
+      }
+      if (oldMajor === 0 && newMinor !== oldMinor) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  if (
+    /\bbump\s+the\s+(?:npm-minor-and-patch|github-actions)\b/i.test(cleanTitle) ||
+    cleanHead.includes("minor-and-patch")
+  ) {
+    return true;
+  }
+
+  return false;
 }
 
 /**
@@ -248,6 +384,7 @@ export function buildBranchMatrix({
   devBranch = "dev",
   releaseBranch = "release/v*",
   hotfixBranch = "hotfix",
+  dependabotPoolBranch = null,
   mainAllowedSources,
   mainAllowedPrefixes,
   devAllowedSources,
@@ -420,11 +557,35 @@ export function buildBranchMatrix({
     }
   }
 
+  let validPoolBranch = null;
+  if (
+    dependabotPoolBranch !== undefined &&
+    dependabotPoolBranch !== null &&
+    String(dependabotPoolBranch).trim() !== "" &&
+    !isNoneKeyword(dependabotPoolBranch)
+  ) {
+    validPoolBranch = validateDependabotPoolBranch(dependabotPoolBranch, {
+      mainBranch: validMain,
+      devBranch: validDev,
+      hotfixBranch: validHotfix,
+      releaseStem: validReleaseStem,
+      allowedTypes,
+    });
+    targets.set(validPoolBranch, {
+      kind: "integration",
+      allowedSources: [],
+      allowedPrefixes: [],
+      allowedBots: [...resolvedDevBots],
+      sameRepoForSources: true,
+    });
+  }
+
   return {
     mainBranch: validMain,
     devBranch: validDev,
     releaseBranch: validReleaseStem,
     hotfixBranch: validHotfix,
+    dependabotPoolBranch: validPoolBranch,
     devCandidates: devTargetCandidates,
     targets,
   };
@@ -478,7 +639,10 @@ const UTF8_ENCODER = new TextEncoder();
 const TRUSTED_PRE_RELEASE_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 const TRUSTED_PRE_RELEASE_BOTS = new Set([
   "eggysh[bot]",
+  "eggysh-hot[bot]",
+  "eggysh-stg[bot]",
   "eggysh-dev[bot]",
+  "eggysh-local[bot]",
   "dependabot[bot]",
   "renovate[bot]",
   "step-security-bot[bot]",
@@ -522,6 +686,54 @@ export function clampPreReleaseDevGitopsConfig(resolved) {
   };
 }
 
+const VALID_DEPENDABOT_PROMOTE_MODES = new Set(["rolling-pr", "manual"]);
+const VALID_DEPENDABOT_PROMOTE_SCHEDULES = new Set(["daily", "weekly", "monthly", "manual"]);
+const VALID_DEPENDABOT_PROMOTE_DAYS = new Set([
+  "monday",
+  "tuesday",
+  "wednesday",
+  "thursday",
+  "friday",
+  "saturday",
+  "sunday",
+]);
+
+function parseDependabotPromote(raw) {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new GitOpsError("Invalid 'dependabotPromote' in .github/eggy.json: must be an object.");
+  }
+  const result = {};
+  if (raw.mode !== undefined && raw.mode !== null && String(raw.mode).trim() !== "") {
+    const mode = String(raw.mode).trim().toLowerCase();
+    if (!VALID_DEPENDABOT_PROMOTE_MODES.has(mode)) {
+      throw new GitOpsError(
+        `Invalid 'dependabotPromote.mode' '${mode}' in .github/eggy.json (expected 'rolling-pr' or 'manual').`
+      );
+    }
+    result.mode = mode;
+  }
+  if (raw.schedule !== undefined && raw.schedule !== null && String(raw.schedule).trim() !== "") {
+    const schedule = String(raw.schedule).trim().toLowerCase();
+    if (!VALID_DEPENDABOT_PROMOTE_SCHEDULES.has(schedule)) {
+      throw new GitOpsError(
+        `Invalid 'dependabotPromote.schedule' '${schedule}' in .github/eggy.json (expected 'daily', 'weekly', 'monthly', or 'manual').`
+      );
+    }
+    result.schedule = schedule;
+  }
+  if (raw.day !== undefined && raw.day !== null && String(raw.day).trim() !== "") {
+    const day = String(raw.day).trim().toLowerCase();
+    if (!VALID_DEPENDABOT_PROMOTE_DAYS.has(day)) {
+      throw new GitOpsError(
+        `Invalid 'dependabotPromote.day' '${day}' in .github/eggy.json (expected a weekday name, e.g. 'wednesday').`
+      );
+    }
+    result.day = day;
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
 export function resolveRepoEggyConfig(rawJson) {
   if (!rawJson || !String(rawJson).trim()) {
     return null;
@@ -532,7 +744,9 @@ export function resolveRepoEggyConfig(rawJson) {
   }
   let parsed;
   try {
-    parsed = JSON.parse(text);
+    parsed = JSON.parse(text, (key, value) =>
+      key === "__proto__" || key === "constructor" || key === "prototype" ? undefined : value
+    );
   } catch {
     throw new GitOpsError("Invalid JSON in .github/eggy.json.");
   }
@@ -541,6 +755,19 @@ export function resolveRepoEggyConfig(rawJson) {
   }
 
   const allowedTypes = parseAllowedTypes(parsed.allowedTypes);
+  const dependabotMode =
+    parsed.dependabotMode === "auto-merge"
+      ? "auto-merge"
+      : parsed.dependabotMode === "branch-pool"
+        ? "branch-pool"
+        : "draft-pool";
+  const rawPoolBranch =
+    dependabotMode === "branch-pool"
+      ? typeof parsed.dependabotPoolBranch === "string" && parsed.dependabotPoolBranch.trim()
+        ? parsed.dependabotPoolBranch
+        : DEFAULT_DEPENDABOT_POOL_BRANCH
+      : null;
+
   const branchMatrix = buildBranchMatrix({
     mainBranch: typeof parsed.mainBranch === "string" ? parsed.mainBranch : "main",
     devBranch: typeof parsed.devBranch === "string" ? parsed.devBranch : "dev",
@@ -552,6 +779,7 @@ export function resolveRepoEggyConfig(rawJson) {
         : typeof parsed.hotfixBranch === "string"
           ? parsed.hotfixBranch
           : "hotfix",
+    dependabotPoolBranch: rawPoolBranch,
     mainAllowedSources: parsed.mainAllowedSources,
     mainAllowedPrefixes: parsed.mainAllowedPrefixes,
     devAllowedSources: parsed.devAllowedSources,
@@ -591,17 +819,20 @@ export function resolveRepoEggyConfig(rawJson) {
       : accountType === "organization"
         ? "ready-only"
         : undefined;
-
+  const dependabotPromote = parseDependabotPromote(parsed.dependabotPromote);
   return {
     mainBranch: branchMatrix.mainBranch,
     devBranch: branchMatrix.devBranch,
     releaseBranch: branchMatrix.releaseBranch,
     hotfixBranch: branchMatrix.hotfixBranch,
+    dependabotPoolBranch: branchMatrix.dependabotPoolBranch ?? null,
     branchMatrix,
     allowedTypes,
     syncFloatingTags: parsed.syncFloatingTags !== false,
     branchAuthorAssociations: parseAuthorAssociations(parsed.branchAuthorAssociations),
     requiredChecks,
+    dependabotMode,
+    ...(dependabotPromote ? { dependabotPromote } : {}),
     ...(accountType ? { accountType } : {}),
     ...(gitopsMode ? { gitopsMode } : {}),
     ...(devQueueLock ? { devQueueLock } : {}),
@@ -1022,6 +1253,21 @@ function matchesAnyPrefix(branchName, prefixes) {
   );
 }
 
+export function doesWorkBranchMatchParsedTitle(headRef, parsedTitle, linkedIssueNumber = null) {
+  const cleanHead = String(headRef ?? "").trim();
+  if (!cleanHead || !parsedTitle || parsedTitle.kind !== "work") return false;
+  if (cleanHead === parsedTitle.branchName) return true;
+  if (
+    typeof linkedIssueNumber === "number" &&
+    Number.isSafeInteger(linkedIssueNumber) &&
+    linkedIssueNumber >= 1 &&
+    cleanHead === `${parsedTitle.branchName}-${linkedIssueNumber}`
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Validate all PR governance rules against the resolved configurable branch matrix.
  */
@@ -1263,6 +1509,16 @@ export function validatePullRequest({
         errors.push(
           `Branch '${headRef}' must match commit type '${parsedTitle.type}${parsedTitle.breaking ? "!" : ""}:' (expected prefix '${expectedHotfixPrefix}').`
         );
+      } else if (!sourceMatched && prefixMatched) {
+        const linkedIssueNum =
+          linkedIssues.length === 1 && !linkedIssues[0].isPullRequest
+            ? linkedIssues[0].number
+            : null;
+        if (!doesWorkBranchMatchParsedTitle(headRef, parsedTitle, linkedIssueNum)) {
+          errors.push(
+            `Branch '${headRef}' must match Issue/Pull Request title "${title}" 1:1 (expected branch '${parsedTitle.branchName}').`
+          );
+        }
       }
     }
   } else if (targetRule.kind === "integration") {
@@ -1277,6 +1533,12 @@ export function validatePullRequest({
       if (typedPrefixes.length > 0) {
         const expectedPrefix = `${parsedTitle.type}/`;
         const breakingPrefix = `${parsedTitle.type}-breaking/`;
+        const isSystemSyncBranch =
+          Boolean(isSameRepo) &&
+          (baseRef === matrix.devBranch ||
+            (Array.isArray(matrix.devCandidates) && matrix.devCandidates.includes(baseRef))) &&
+          headRef.startsWith("chore/sync-") &&
+          parsedTitle.type === "chore";
         if (!targetRule.allowedPrefixes.includes(expectedPrefix)) {
           errors.push(
             `Pull Requests targeting '${baseRef}' must use ${typedPrefixes.map((p) => `'${p.slice(0, -1)}: ...'`).join(", ")} (got "${title}").`
@@ -1290,6 +1552,16 @@ export function validatePullRequest({
           errors.push(
             `Branch '${headRef}' must match commit type '${parsedTitle.type}${parsedTitle.breaking ? "!" : ""}:' (expected prefix '${parsedTitle.breaking ? breakingPrefix : expectedPrefix}').`
           );
+        } else if (!isSystemSyncBranch) {
+          const linkedIssueNum =
+            linkedIssues.length === 1 && !linkedIssues[0].isPullRequest
+              ? linkedIssues[0].number
+              : null;
+          if (!doesWorkBranchMatchParsedTitle(headRef, parsedTitle, linkedIssueNum)) {
+            errors.push(
+              `Branch '${headRef}' must match Issue/Pull Request title "${title}" 1:1 (expected branch '${parsedTitle.branchName}').`
+            );
+          }
         }
       }
     }
