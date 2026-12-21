@@ -198,7 +198,7 @@ async function readBoundedResponseText(res, maxBytes = MAX_RESPONSE_BYTES) {
   } finally {
     reader.releaseLock();
   }
-  return Buffer.concat(chunks, total).toString("utf8");
+  return new TextDecoder("utf-8").decode(Buffer.concat(chunks, total));
 }
 
 export function validateEndpointUrl(name, rawUrl) {

@@ -1402,3 +1402,34 @@ test("custom matrix inputs preserve the configured dependabot pool target rule",
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("GitHub API client strips UTF-8 BOM from bounded REST and GraphQL responses", async () => {
+  const { createGitHubClient } = await import("../action/github.mjs");
+  await withMockServer(
+    (req, res) => {
+      const url = req.url || "/";
+      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+      if (url === "/graphql") {
+        res.end(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(JSON.stringify({ data: { ok: true } }))]));
+        return;
+      }
+      res.end(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(JSON.stringify({ ok: true, id: 7 }))]));
+    },
+    async (origin) => {
+      const gh = createGitHubClient({
+        token: "ghs_explicitToken0123456789abcdef",
+        repository: "mnrendra/demo",
+        apiUrl: origin,
+        graphqlUrl: `${origin}/graphql`,
+        serverUrl: origin,
+        timeoutMs: 5000,
+      });
+      const restRes = await gh.rest("/repos/mnrendra/demo/tags");
+      assert.equal(restRes.ok, true);
+      assert.deepEqual(restRes.data, { ok: true, id: 7 });
+      const gqlRes = await gh.graphql("query { ok }", {});
+      assert.equal(gqlRes.ok, true);
+      assert.deepEqual(gqlRes.data, { ok: true });
+    }
+  );
+});
