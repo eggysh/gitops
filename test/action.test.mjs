@@ -2546,8 +2546,12 @@ test("validatePullRequest enforces 1:1 Issue/PR title <-> branch slug and runIss
   );
   assert.equal(mismatchCreatedRefs.length, 1, "Must provision 1:1 branch when marker branch is incompatible");
   assert.ok(
-    mismatchComments.some((c) => c.includes("git branch -m perf/fast-github-dashboard-load")),
-    "Issue comment must include rename instructions for incompatible branch"
+    mismatchComments.some(
+      (c) =>
+        c.includes("git fetch origin && git branch -m perf/fast-github-dashboard-load") &&
+        c.includes("git rebase origin/")
+    ),
+    "Issue comment must include fetch, rename, and rebase instructions for incompatible branch"
   );
 });
 

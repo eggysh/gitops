@@ -1128,7 +1128,7 @@ export async function runIssueMode(gh, event, config) {
     issueTitle: parsed.title,
   });
   const renameNotice = incompatibleExistingBranch
-    ? `\n\n> ⚠️ Existing branch ${formatInlineCode(incompatibleExistingBranch)} does not match Issue #${issueNumber}'s 1:1 slug (${formatInlineCode(branchName)}). If you have local commits on it, rename and push them to the 1:1 branch:\n> \`git branch -m ${incompatibleExistingBranch} ${branchName} && git push -u origin ${branchName}\``
+    ? `\n\n> ⚠️ Existing branch ${formatInlineCode(incompatibleExistingBranch)} does not match Issue #${issueNumber}'s 1:1 slug (${formatInlineCode(branchName)}). If you have local commits on it, rename it, rebase onto ${formatInlineCode(`origin/${branchName}`)} (resolving any conflicts with \`git rebase --continue\` before pushing), and push to the 1:1 branch:\n> \`git fetch origin && git branch -m ${incompatibleExistingBranch} ${branchName} && git rebase origin/${branchName} && git push -u origin ${branchName}\``
     : "";
   await gh.upsertBotComment(issueNumber, ISSUE_GUARD_MARKER, `${baseBranchComment}${renameNotice}`);
   console.log(`Created branch '${branchName}' from '${resolvedDev}' for Issue #${issueNumber}.`);
