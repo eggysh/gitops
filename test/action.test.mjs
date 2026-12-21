@@ -2300,10 +2300,74 @@ test("Hardening: canonical IPv6 trusted-api-host, mutual queue cycle tie-break, 
     "Failed draft parking retry must preserve failure marker"
   );
 
-  // When GraphQL recovers during queue unlock, PR #36 is parked cleanly as Draft
-  retryGqlOk = true;
+  // When GraphQL recovers during queue unlock, PR #36 is parked cleanly as Draft AND the loop
+  // continues to unlock and revalidate the next Ready minor bot PR (#37) behind it!
+  const readyMinorPr = {
+    ...promotedMajorPr,
+    number: 37,
+    node_id: "PR_37",
+    title: "chore(deps): bump vitest from 2.1.0 to 2.1.2",
+    head: {
+      ref: "dependabot/npm_and_yarn/vitest-2.1.2",
+      sha: "7".repeat(40),
+      repo: { full_name: "mnrendra/demo" },
+    },
+  };
+  let pr36Parked = false;
+  const multiQueueChecks = [];
+  const multiQueueGh = {
+    repository: "mnrendra/demo",
+    rest: async (path, init = {}) => {
+      if (path.includes("/pulls?state=open&base=chore%2Fdependabot")) {
+        return {
+          ok: true,
+          status: 200,
+          data: [
+            { ...failedParkMajorPr, draft: pr36Parked },
+            readyMinorPr,
+          ],
+        };
+      }
+      if (path.endsWith("/pulls/36")) {
+        return { ok: true, status: 200, data: { ...failedParkMajorPr, draft: pr36Parked } };
+      }
+      if (path.endsWith("/pulls/37")) {
+        return { ok: true, status: 200, data: readyMinorPr };
+      }
+      if (path.endsWith("/check-runs") && init.method === "POST") {
+        multiQueueChecks.push(init.body);
+        return { ok: true, status: 201, data: { id: 3 } };
+      }
+      return { ok: true, status: 200, data: [] };
+    },
+    graphql: async (query) => {
+      if (query.includes("convertPullRequestToDraft")) {
+        retryDraftMutations += 1;
+        pr36Parked = true;
+        return {
+          ok: true,
+          status: 200,
+          data: { convertPullRequestToDraft: { pullRequest: { id: "PR_36", isDraft: true } } },
+        };
+      }
+      return { ok: true, status: 200, data: {} };
+    },
+    findCommentWithMarker: async (prNum) =>
+      prNum === 36 && !pr36Parked
+        ? {
+            id: 360,
+            body: "⛔ **Failed to Park Dependabot PR as Draft (`chore/dependabot`)**\n\n- Initial parking failed.",
+          }
+        : null,
+    upsertBotComment: async (_prNum, _marker, body) => {
+      retryComments.push(body);
+      return { ok: true, status: 200 };
+    },
+    listAllTags: async () => [],
+  };
+
   await runPrCloseMode(
-    failedParkUnlockGh,
+    multiQueueGh,
     {
       action: "closed",
       pull_request: {
@@ -2318,9 +2382,17 @@ test("Hardening: canonical IPv6 trusted-api-host, mutual queue cycle tie-break, 
     poolCfg
   );
   assert.equal(retryDraftMutations, 2);
+  assert.equal(pr36Parked, true, "PR #36 must be parked as Draft on recovered retry");
   assert.equal(
     retryComments.some((b) => b.includes("Parked in Eggy Virtual Draft Pool")),
     true,
     "Recovered draft parking on queue unlock must park PR #36 as Draft"
+  );
+  assert.equal(
+    multiQueueChecks.some(
+      (c) => c.name === "validate" && c.conclusion === "success" && c.head_sha === "7".repeat(40)
+    ),
+    true,
+    "Queue unlock must continue past newly-parked PR #36 and revalidate Ready minor PR #37"
   );
 });

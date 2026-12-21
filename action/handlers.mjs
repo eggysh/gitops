@@ -1834,6 +1834,7 @@ export async function runPrValidateMode(gh, event, config) {
     }
   }
   console.log(`PR #${prNumber} passed all GitOps governance checks.`);
+  return { parkedThisRun };
 }
 
 async function revalidateNextQueuedPrInAction(gh, config, baseBranch, closedPrNumber) {
@@ -1876,51 +1877,63 @@ async function revalidateNextQueuedPrInAction(gh, config, baseBranch, closedPrNu
       return Number(a.number) - Number(b.number);
     });
 
-  const nextItem = candidates[0];
-  if (!nextItem || typeof nextItem.number !== "number") return;
+  for (const nextItem of candidates) {
+    if (!nextItem || typeof nextItem.number !== "number") continue;
 
-  const fullRes = await gh.rest(`/repos/${gh.repository}/pulls/${nextItem.number}`);
-  const prPayload = fullRes.ok && fullRes.data ? fullRes.data : nextItem;
-  try {
-    await runPrValidateMode(gh, { action: "synchronize", pull_request: prPayload }, config);
-    const nextHeadSha = String(prPayload.head?.sha || "");
-    if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(nextHeadSha)) {
-      const checkRes = await gh.rest(`/repos/${gh.repository}/check-runs`, {
-        method: "POST",
-        body: {
-          name: "validate",
-          head_sha: nextHeadSha,
-          status: "completed",
-          conclusion: "success",
-          output: {
-            title: "All Pull Request governance checks passed",
-            summary: `Unlocked and validated PR #${nextItem.number} after PR #${closedPrNumber} closed.`,
+    const fullRes = await gh.rest(`/repos/${gh.repository}/pulls/${nextItem.number}`);
+    const prPayload = fullRes.ok && fullRes.data ? fullRes.data : nextItem;
+    try {
+      const validateOutcome = await runPrValidateMode(
+        gh,
+        { action: "synchronize", pull_request: prPayload },
+        config
+      );
+      const nextHeadSha = String(prPayload.head?.sha || "");
+      if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(nextHeadSha)) {
+        const checkRes = await gh.rest(`/repos/${gh.repository}/check-runs`, {
+          method: "POST",
+          body: {
+            name: "validate",
+            head_sha: nextHeadSha,
+            status: "completed",
+            conclusion: "success",
+            output: {
+              title: "All Pull Request governance checks passed",
+              summary: `Unlocked and validated PR #${nextItem.number} after PR #${closedPrNumber} closed.`,
+            },
           },
-        },
-      });
-      if (!checkRes.ok) {
-        logWarning(`Failed to post unlocked validate check-run on PR #${nextItem.number} (HTTP ${checkRes.status}).`);
+        });
+        if (!checkRes.ok) {
+          logWarning(`Failed to post unlocked validate check-run on PR #${nextItem.number} (HTTP ${checkRes.status}).`);
+        }
       }
-    }
-    console.log(`Unlocked and re-validated queued PR #${nextItem.number} on '${baseBranch}'.`);
-  } catch (err) {
-    const nextHeadSha = String(prPayload.head?.sha || "");
-    if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(nextHeadSha)) {
-      await gh.rest(`/repos/${gh.repository}/check-runs`, {
-        method: "POST",
-        body: {
-          name: "validate",
-          head_sha: nextHeadSha,
-          status: "completed",
-          conclusion: "failure",
-          output: {
-            title: "Pull Request governance checks failed after queue unlock",
-            summary: String(err?.message || err).slice(0, 1000),
+      console.log(`Unlocked and re-validated queued PR #${nextItem.number} on '${baseBranch}'.`);
+      // If a retry parked this trusted-bot PR as Draft, it does not own the queue — continue to
+      // the next eligible Ready candidate so it is unlocked immediately.
+      if (validateOutcome?.parkedThisRun) {
+        continue;
+      }
+      break;
+    } catch (err) {
+      const nextHeadSha = String(prPayload.head?.sha || "");
+      if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(nextHeadSha)) {
+        await gh.rest(`/repos/${gh.repository}/check-runs`, {
+          method: "POST",
+          body: {
+            name: "validate",
+            head_sha: nextHeadSha,
+            status: "completed",
+            conclusion: "failure",
+            output: {
+              title: "Pull Request governance checks failed after queue unlock",
+              summary: String(err?.message || err).slice(0, 1000),
+            },
           },
-        },
-      }).catch(() => {});
+        }).catch(() => {});
+      }
+      logWarning(`Queued PR #${nextItem.number} re-validation failed: ${err?.message || err}`);
+      break;
     }
-    logWarning(`Queued PR #${nextItem.number} re-validation failed: ${err?.message || err}`);
   }
 }
 
