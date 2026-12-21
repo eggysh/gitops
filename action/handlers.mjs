@@ -1590,7 +1590,6 @@ export async function runPrValidateMode(gh, event, config) {
     effectiveBaseRef === effectiveConfig.dependabotPoolBranch &&
     isSafeMinorOrPatch;
   const isRetryEvent = eventAction === "synchronize" || eventAction === "reopened";
-  const isQueueUnlockEvent = Boolean(event?._queueUnlock);
   let shouldRetryDraftPark = false;
   if (
     isTrustedBot &&
@@ -1598,8 +1597,7 @@ export async function runPrValidateMode(gh, event, config) {
     effectiveConfig.dependabotMode !== "auto-merge" &&
     !isMinorPatchIntoBranchPool &&
     !effectiveDraft &&
-    isRetryEvent &&
-    !isQueueUnlockEvent
+    isRetryEvent
   ) {
     const priorGuardBody =
       typeof gh?.findCommentWithMarker === "function"
@@ -1884,11 +1882,7 @@ async function revalidateNextQueuedPrInAction(gh, config, baseBranch, closedPrNu
   const fullRes = await gh.rest(`/repos/${gh.repository}/pulls/${nextItem.number}`);
   const prPayload = fullRes.ok && fullRes.data ? fullRes.data : nextItem;
   try {
-    await runPrValidateMode(
-      gh,
-      { action: "synchronize", pull_request: prPayload, _queueUnlock: true },
-      config
-    );
+    await runPrValidateMode(gh, { action: "synchronize", pull_request: prPayload }, config);
     const nextHeadSha = String(prPayload.head?.sha || "");
     if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(nextHeadSha)) {
       const checkRes = await gh.rest(`/repos/${gh.repository}/check-runs`, {
