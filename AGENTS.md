@@ -5,7 +5,7 @@
 
 # AGENTS.md
 
-Instructions for AI coding agents working in **@eggysh/gitops** (the unified, zero-runtime-dependency Node 24 GitHub Marketplace Action **Eggy GitOps**).
+Instructions for AI coding agents working in **@eggysh/gitops** (the unified, zero-runtime-dependency Node 24 GitHub Marketplace Action **Eggysh GitOps**).
 
 Mandatory specifications referenced by this repository:
 - `eggy/GITFLOW_STRICT.md`
@@ -15,7 +15,7 @@ Mandatory specifications referenced by this repository:
 ## Repository Layout
 
 - `package.json` — Zero-dependency package metadata (`@eggysh/gitops`), Node 24 engine constraint, and scripts (`check`, `check:production`, `test`, `verify`).
-- `action.yml` — GitHub Marketplace Action metadata (`name: "Eggy GitOps"`), `.github/eggy.json`-aware inputs, outputs, and `node24` `main` (`action/main.mjs`) + `post` (`action/post.mjs`) entrypoints.
+- `action.yml` — GitHub Marketplace Action metadata (`name: "Eggysh GitOps"`), `.github/eggy.json`-aware inputs, outputs, and `node24` `main` (`action/main.mjs`) + `post` (`action/post.mjs`) entrypoints.
 - `action/*.mjs` — Hardened GitHub REST & GraphQL client, OIDC token exchange & post-job revocation, SemVer 2.0 & Conventional Commits validators, and 3-Tier Zero-Sync-Commit mode handlers.
 - `templates/` — Copy-pasteable Issue/PR templates and caller workflow examples.
 - `test/action.test.mjs` — End-to-end mock GitHub & OIDC broker tests (`node:test`).

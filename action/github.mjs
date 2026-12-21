@@ -464,58 +464,45 @@ export function createGitHubClient({
     return createRes.data;
   }
 
-  async function createSignedTagObject(tagName, commitSha, message) {
-    const res = await rest(`/repos/${repository}/git/tags`, {
-      method: "POST",
-      body: {
-        tag: tagName,
-        message,
-        object: commitSha,
-        type: "commit",
-      },
-    });
-    if (res.status !== 201 || typeof res.data?.sha !== "string") {
-      throw new ActionRuntimeError(
-        `Failed to create signed annotated tag object '${tagName}' (HTTP ${res.status}).`
-      );
-    }
-    return {
-      tagSha: res.data.sha,
-      verified: Boolean(res.data?.verification?.verified),
-    };
-  }
-
-  async function createSignedReleaseTag(tagName, commitSha, message = `Release ${tagName}`) {
-    const { tagSha, verified } = await createSignedTagObject(tagName, commitSha, message);
+  async function createSignedReleaseTag(tagName, commitSha) {
+    const commitRes = await rest(`/repos/${repository}/commits/${encodeURIComponent(commitSha)}`);
+    const verified = Boolean(commitRes.ok && commitRes.data?.commit?.verification?.verified);
     const refRes = await rest(`/repos/${repository}/git/refs`, {
       method: "POST",
-      body: { ref: `refs/tags/${tagName}`, sha: tagSha },
+      body: { ref: `refs/tags/${tagName}`, sha: commitSha },
     });
     if (refRes.status !== 201) {
       throw new ActionRuntimeError(
         `Failed to create tag reference 'refs/tags/${tagName}' (HTTP ${refRes.status}).`
       );
     }
-    return { tagSha, verified };
+    return { tagSha: commitSha, verified };
   }
 
-  async function syncFloatingTag(floatingTag, commitSha, releaseTag = floatingTag) {
-    const { tagSha } = await createSignedTagObject(
-      floatingTag,
-      commitSha,
-      `Release ${floatingTag} (${releaseTag})`
+  async function syncFloatingTag(floatingTag, commitSha) {
+    const existingRes = await rest(
+      `/repos/${repository}/git/ref/tags/${encodeURIComponent(floatingTag)}`
     );
-    const createRes = await rest(`/repos/${repository}/git/refs`, {
-      method: "POST",
-      body: { ref: `refs/tags/${floatingTag}`, sha: tagSha },
-    });
-    if (createRes.status === 201) return "created";
-    if (createRes.status !== 422) {
-      throw new ActionRuntimeError(`Failed to create floating tag '${floatingTag}': HTTP ${createRes.status}.`);
+    if (
+      existingRes.status === 200 &&
+      existingRes.data?.object?.type === "commit" &&
+      existingRes.data?.object?.sha === commitSha
+    ) {
+      return "updated";
     }
-    const updateRes = await rest(`/repos/${repository}/git/refs/tags/${floatingTag}`, {
+    if (existingRes.status === 404) {
+      const createRes = await rest(`/repos/${repository}/git/refs`, {
+        method: "POST",
+        body: { ref: `refs/tags/${floatingTag}`, sha: commitSha },
+      });
+      if (createRes.status === 201) return "created";
+      if (createRes.status !== 422) {
+        throw new ActionRuntimeError(`Failed to create floating tag '${floatingTag}': HTTP ${createRes.status}.`);
+      }
+    }
+    const updateRes = await rest(`/repos/${repository}/git/refs/tags/${encodeURIComponent(floatingTag)}`, {
       method: "PATCH",
-      body: { sha: tagSha, force: true },
+      body: { sha: commitSha, force: true },
     });
     if (!updateRes.ok) {
       throw new ActionRuntimeError(`Failed to update floating tag '${floatingTag}': HTTP ${updateRes.status}.`);
