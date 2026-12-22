@@ -37,6 +37,7 @@ import {
   sanitizeCommentText,
   setOutput,
 } from "./github.mjs";
+import { requestCloudSignedTagsViaOidc } from "./oidc.mjs";
 
 const ISSUE_GUARD_MARKER = "<!-- eggy-gitops:issue-guard -->";
 const ISSUE_BRANCH_MARKER_PREFIX = "<!-- eggy-gitops:issue-branch:";
@@ -2566,7 +2567,11 @@ async function fetchCommitsForRelease(gh, previousTag, headSha) {
   return commits;
 }
 
-export async function runReleaseMode(gh, config, { headSha, gitRef = "", event = {} }) {
+export async function runReleaseMode(
+  gh,
+  config,
+  { headSha, gitRef = "", event = {}, oidcTagSign = null }
+) {
   if (event?.deleted || /^0+$/.test(String(headSha || ""))) {
     console.log("Ref deletion event detected; skipping release.");
     return;
@@ -2694,14 +2699,40 @@ export async function runReleaseMode(gh, config, { headSha, gitRef = "", event =
     fullNotes = [summary, changelog].filter(Boolean).join("\n\n");
   }
 
+  const desiredFloatingTags =
+    !isPrerelease && config.syncFloatingTags
+      ? [`v${target.semver.major}`, `v${target.semver.major}.${target.semver.minor}`]
+      : [];
+
   let tagVerified = false;
+  let floatingTagsAlreadySyncedViaCloud = false;
   if (!existingSameTag) {
-    const createdTag = await gh.createSignedReleaseTag(
-      target.tag,
-      headSha,
-      `Release ${target.tag}`
-    );
-    tagVerified = createdTag.verified;
+    let cloudSigned = null;
+    if (oidcTagSign) {
+      cloudSigned = await requestCloudSignedTagsViaOidc({
+        brokerUrl: oidcTagSign.brokerUrl,
+        audience: oidcTagSign.audience,
+        tag: target.tag,
+        commitSha: headSha,
+        message: `Release ${target.tag}`,
+        floatingTags: desiredFloatingTags,
+        timeoutMs: config.timeoutMs || 20_000,
+        logWarning,
+      });
+    }
+    if (cloudSigned) {
+      tagVerified = cloudSigned.verified;
+      floatingTagsAlreadySyncedViaCloud =
+        desiredFloatingTags.length > 0 &&
+        cloudSigned.floatingTags.length === desiredFloatingTags.length;
+    } else {
+      const createdTag = await gh.createSignedReleaseTag(
+        target.tag,
+        headSha,
+        `Release ${target.tag}`
+      );
+      tagVerified = createdTag.verified;
+    }
   } else {
     console.log(
       `Tag ${target.tag} already points to ${headSha}; verifying GitHub Release and floating tags.`
@@ -2754,8 +2785,25 @@ export async function runReleaseMode(gh, config, { headSha, gitRef = "", event =
   if (!isPrerelease && config.syncFloatingTags) {
     const majorTag = `v${target.semver.major}`;
     const minorTag = `v${target.semver.major}.${target.semver.minor}`;
-    await gh.syncFloatingTag(majorTag, headSha, target.tag);
-    await gh.syncFloatingTag(minorTag, headSha, target.tag);
+    if (!floatingTagsAlreadySyncedViaCloud) {
+      let syncedCloud = null;
+      if (oidcTagSign && existingSameTag) {
+        syncedCloud = await requestCloudSignedTagsViaOidc({
+          brokerUrl: oidcTagSign.brokerUrl,
+          audience: oidcTagSign.audience,
+          tag: target.tag,
+          commitSha: headSha,
+          message: `Release ${target.tag}`,
+          floatingTags: [majorTag, minorTag],
+          timeoutMs: config.timeoutMs || 20_000,
+          logWarning,
+        });
+      }
+      if (!syncedCloud) {
+        await gh.syncFloatingTag(majorTag, headSha, target.tag);
+        await gh.syncFloatingTag(minorTag, headSha, target.tag);
+      }
+    }
     setOutput("major-tag", majorTag);
     setOutput("minor-tag", minorTag);
     console.log(`Synced signed floating tags ${majorTag} and ${minorTag} -> ${headSha}`);

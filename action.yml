@@ -1,5 +1,5 @@
 name: "Eggysh GitOps"
-description: "Zero-dependency Node 24 GitFlow governance, Verified SemVer releases, Zero-Sync-Commit branch sync & Zero-PAT OIDC tokens."
+description: "Zero-dependency Node 24 GitFlow governance, Verified SemVer releases, Zero-Sync-Commit sync, and Zero-PAT OIDC tokens."
 author: "Eggysh"
 branding:
   icon: "shield"
@@ -98,6 +98,18 @@ inputs:
     description: "HTTP request timeout in milliseconds (1000-120000)."
     required: false
     default: "15000"
+  ssh-signing-key:
+    description: "Optional Ed25519 SSH/PKCS#8 private key (masked in logs) for direct cloud-signed annotated Git tags when not using Eggy OIDC /api/tag-sign."
+    required: false
+    default: ""
+  tagger-name:
+    description: "Optional Git tagger display name when using ssh-signing-key (defaults to 'Eggysh Bot')."
+    required: false
+    default: "Eggysh Bot"
+  tagger-email:
+    description: "Optional verified GitHub email matching the SSH signing key account when using ssh-signing-key."
+    required: false
+    default: ""
 
 outputs:
   mode:

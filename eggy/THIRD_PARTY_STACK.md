@@ -8,4 +8,4 @@
 | **AI Code Review** | **CodeRabbit (`coderabbitai`)** | Free Plan | `.coderabbit.yaml` (auto-reviews Ready PRs) |
 | **Test Coverage Reporting** | **Codecov (`codecov`)** | Free Plan (OIDC tokenless, non-blocking) | `codecov.yml` + `.github/workflows/ci.yml` |
 | **Static Security (SAST)** | **GitHub CodeQL & Dependency Review** | Free for public repos | `.github/workflows/codeql.yml` & `.github/workflows/ci.yml` |
-| **Action Distribution** | **GitHub Marketplace Action (`eggysh/gitops`)** | Free | `action.yml` + `.github/workflows/release.yml` (annotated `vX.Y.Z` + floating tags) |
+| **Action Distribution** | **GitHub Marketplace Action (`eggysh/gitops`)** | Free | `action.yml` + `.github/workflows/release.yml` (cloud-signed annotated `vX.Y.Z` + floating `vX.Y`/`vX` tags + SLSA attestation) |

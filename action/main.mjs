@@ -9,6 +9,7 @@ import {
   parseAuthorAssociations,
   resolveRepoEggyConfig,
 } from "./gitops.mjs";
+import { resolveTagSignerConfig } from "./cloud-tag-signer.mjs";
 import {
   ActionRuntimeError,
   createGitHubClient,
@@ -98,7 +99,21 @@ async function run() {
   const mode = resolveMode(rawMode, process.env.GITHUB_EVENT_NAME || "", event);
   setOutput("mode", mode);
 
-  const shouldUseOidc = resolveUseOidc(getInput("use-oidc", "auto"), explicitToken, mode);
+  const rawSshSigningKey = getInput("ssh-signing-key", "");
+  if (rawSshSigningKey) {
+    console.log(`::add-mask::${rawSshSigningKey}`);
+  }
+  const tagSigner = resolveTagSignerConfig({
+    sshSigningKey: rawSshSigningKey,
+    taggerName: getInput("tagger-name", "Eggysh Bot"),
+    taggerEmail: getInput("tagger-email", ""),
+    env: process.env,
+  });
+
+  const brokerUrlInput = getInput("broker-url", DEFAULT_BROKER_URL);
+  const audienceInput = getInput("audience", "");
+  const rawUseOidcInput = getInput("use-oidc", "auto");
+  const shouldUseOidc = resolveUseOidc(rawUseOidcInput, explicitToken, mode);
 
   let token = explicitToken || process.env.GITHUB_TOKEN || "";
   if (shouldUseOidc) {
@@ -106,19 +121,29 @@ async function run() {
     normalizeApiUrl(process.env.GITHUB_API_URL || "https://api.github.com", "GITHUB_API_URL", {
       trustedApiHost,
     });
-    const brokerUrl = getInput("broker-url", DEFAULT_BROKER_URL);
-    const audience = getInput("audience", "");
-    const minted = await mintInstallationTokenViaOidc({
-      brokerUrl,
-      audience,
-      shouldRevoke,
-      trustedApiHost,
-      timeoutMs,
-      env: process.env,
-      logWarning,
-      sanitizeMessage,
-    });
-    token = minted.token;
+    try {
+      const minted = await mintInstallationTokenViaOidc({
+        brokerUrl: brokerUrlInput,
+        audience: audienceInput,
+        shouldRevoke,
+        trustedApiHost,
+        timeoutMs,
+        env: process.env,
+        logWarning,
+        sanitizeMessage,
+      });
+      token = minted.token;
+    } catch (err) {
+      if (mode !== "token" && explicitToken) {
+        logWarning(
+          `OIDC token minting unavailable (${err?.message || err}); falling back to explicit github-token.`
+        );
+        console.log(`::add-mask::${explicitToken}`);
+        token = explicitToken;
+      } else {
+        throw err;
+      }
+    }
   } else if (token) {
     console.log(`::add-mask::${token}`);
   }
@@ -135,6 +160,7 @@ async function run() {
     serverUrl: process.env.GITHUB_SERVER_URL,
     trustedApiHost,
     timeoutMs,
+    tagSigner,
   });
 
   // Load `.github/eggy.json` as repository single source of truth (with clamped pre-first-release `dev` fallback if 0 tags exist)
@@ -297,10 +323,20 @@ async function run() {
   } else if (mode === "pr-close") {
     await runPrCloseMode(gh, event, config);
   } else if (mode === "release") {
+    const allowOidcTagSign =
+      !tagSigner &&
+      String(rawUseOidcInput || "auto").trim().toLowerCase() !== "false" &&
+      Boolean(process.env.ACTIONS_ID_TOKEN_REQUEST_URL && process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN);
     await runReleaseMode(gh, config, {
       headSha: process.env.GITHUB_SHA || "",
       gitRef: process.env.GITHUB_REF || "",
       event,
+      oidcTagSign: allowOidcTagSign
+        ? {
+            brokerUrl: brokerUrlInput,
+            audience: audienceInput,
+          }
+        : null,
     });
   }
 }
