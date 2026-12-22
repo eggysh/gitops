@@ -1,5 +1,5 @@
 name: "Eggysh GitOps"
-description: "Zero-dependency Node 24 GitFlow governance, Verified SemVer releases, Zero-Sync-Commit sync, and Zero-PAT OIDC tokens."
+description: "Eggy GitHub Action to automate workflows, branch rules, software releases, and repository security."
 author: "Eggysh"
 branding:
   icon: "shield"
