@@ -14,10 +14,14 @@ export const EGGY_DOCS_DOMAINS = Object.freeze({
   hotfix: "docs-hot.eggy.sh",
   development: "docs-dev.eggy.sh",
 });
+export const EGGY_LOCAL_DOCS_ORIGIN = "http://localhost:3002";
 
 export function resolveEggyDocsOrigin(brokerUrlOrRef = DEFAULT_BROKER_URL) {
   const raw = String(brokerUrlOrRef ?? "").trim().toLowerCase();
   if (!raw) return `https://${EGGY_DOCS_DOMAINS.production}`;
+  if (raw === "local") {
+    return EGGY_LOCAL_DOCS_ORIGIN;
+  }
   if (raw === "hot" || raw === "hotfix" || raw.startsWith("hotfix/")) {
     return `https://${EGGY_DOCS_DOMAINS.hotfix}`;
   }
@@ -34,6 +38,9 @@ export function resolveEggyDocsOrigin(brokerUrlOrRef = DEFAULT_BROKER_URL) {
     } catch {
       host = raw;
     }
+  }
+  if (host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host.endsWith(".localhost")) {
+    return EGGY_LOCAL_DOCS_ORIGIN;
   }
   if (host === "api-hot.eggy.sh" || host === "hot.eggy.sh" || host === EGGY_DOCS_DOMAINS.hotfix || host.includes("-hot.") || host.startsWith("hot.")) {
     return `https://${EGGY_DOCS_DOMAINS.hotfix}`;

@@ -2603,6 +2603,7 @@ test("resolveEggyDocsOrigin and buildEggyDocsUrl map all 4 broker stages to docs
   assert.equal(resolveEggyDocsOrigin("https://api-stg.eggy.sh"), "https://docs-stg.eggy.sh");
   assert.equal(resolveEggyDocsOrigin("https://api-hot.eggy.sh"), "https://docs-hot.eggy.sh");
   assert.equal(resolveEggyDocsOrigin("https://api-dev.eggy.sh"), "https://docs-dev.eggy.sh");
+  assert.equal(resolveEggyDocsOrigin("http://localhost:3001"), "http://localhost:3002");
   assert.equal(
     buildEggyDocsUrl("/cli/deps#promote", "https://api-stg.eggy.sh"),
     "https://docs-stg.eggy.sh/cli/deps#promote"
