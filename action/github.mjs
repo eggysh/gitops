@@ -1,5 +1,6 @@
 import { appendFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
+import { pushSignedAnnotatedTagViaSmartHttp } from "./cloud-tag-signer.mjs";
 
 export const USER_AGENT = "eggy-app/1";
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
@@ -311,6 +312,7 @@ export function createGitHubClient({
   serverUrl,
   trustedApiHost = "",
   timeoutMs,
+  tagSigner = null,
 }) {
   if (!token) {
     throw new ActionRuntimeError("Missing github-token (or GITHUB_TOKEN).");
@@ -464,7 +466,49 @@ export function createGitHubClient({
     return createRes.data;
   }
 
-  async function createSignedReleaseTag(tagName, commitSha) {
+  async function createSignedReleaseTag(tagName, commitSha, message = `Release ${tagName}`) {
+    if (tagSigner) {
+      const existingRes = await rest(
+        `/repos/${repository}/git/ref/tags/${encodeURIComponent(tagName)}`
+      );
+      if (
+        existingRes.status === 200 &&
+        existingRes.data?.object?.type === "tag" &&
+        typeof existingRes.data.object.sha === "string"
+      ) {
+        const tagObjRes = await rest(
+          `/repos/${repository}/git/tags/${encodeURIComponent(existingRes.data.object.sha)}`
+        );
+        if (
+          tagObjRes.ok &&
+          tagObjRes.data?.object?.sha === commitSha &&
+          tagObjRes.data?.verification?.verified === true
+        ) {
+          return { tagSha: existingRes.data.object.sha, verified: true };
+        }
+      }
+      const pushed = await pushSignedAnnotatedTagViaSmartHttp({
+        serverUrl: baseServer,
+        trustedApiHost: resolvedTrustedHost,
+        repository,
+        token,
+        tagName,
+        commitSha,
+        message,
+        signer: tagSigner,
+        force: false,
+        timeoutMs,
+      });
+      let verified = true;
+      const verifyRes = await rest(
+        `/repos/${repository}/git/tags/${encodeURIComponent(pushed.tagSha)}`
+      );
+      if (verifyRes.ok && typeof verifyRes.data?.verification?.verified === "boolean") {
+        verified = verifyRes.data.verification.verified;
+      }
+      return { tagSha: pushed.tagSha, verified };
+    }
+
     const commitRes = await rest(`/repos/${repository}/commits/${encodeURIComponent(commitSha)}`);
     const verified = Boolean(commitRes.ok && commitRes.data?.commit?.verification?.verified);
     const refRes = await rest(`/repos/${repository}/git/refs`, {
@@ -479,7 +523,42 @@ export function createGitHubClient({
     return { tagSha: commitSha, verified };
   }
 
-  async function syncFloatingTag(floatingTag, commitSha) {
+  async function syncFloatingTag(floatingTag, commitSha, releaseTag = floatingTag) {
+    if (tagSigner) {
+      const existingRes = await rest(
+        `/repos/${repository}/git/ref/tags/${encodeURIComponent(floatingTag)}`
+      );
+      if (
+        existingRes.status === 200 &&
+        existingRes.data?.object?.type === "tag" &&
+        typeof existingRes.data.object.sha === "string"
+      ) {
+        const tagObjRes = await rest(
+          `/repos/${repository}/git/tags/${encodeURIComponent(existingRes.data.object.sha)}`
+        );
+        if (
+          tagObjRes.ok &&
+          tagObjRes.data?.object?.sha === commitSha &&
+          tagObjRes.data?.verification?.verified === true
+        ) {
+          return "updated";
+        }
+      }
+      const pushed = await pushSignedAnnotatedTagViaSmartHttp({
+        serverUrl: baseServer,
+        trustedApiHost: resolvedTrustedHost,
+        repository,
+        token,
+        tagName: floatingTag,
+        commitSha,
+        message: `Release ${releaseTag}`,
+        signer: tagSigner,
+        force: true,
+        timeoutMs,
+      });
+      return pushed.created ? "created" : "updated";
+    }
+
     const existingRes = await rest(
       `/repos/${repository}/git/ref/tags/${encodeURIComponent(floatingTag)}`
     );
