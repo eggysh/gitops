@@ -335,44 +335,110 @@ export function resolveDependabotTargetBranch(config) {
     : config?.devBranch || "dev";
 }
 
-export function isDependabotPrSafeMinorOrPatch({ title = "", headRef = "", body = "" } = {}) {
+const MAJOR_BUMP_RANGE_RE =
+  /\bfrom[ \t]{1,8}v?([0-9]{1,8})(?:\.[0-9]{1,8}(?:\.[0-9]{1,8})?)?(?:-[0-9A-Za-z.-]{1,40})?[ \t]{1,8}to[ \t]{1,8}v?([0-9]{1,8})(?:\.[0-9]{1,8}(?:\.[0-9]{1,8})?)?(?:-[0-9A-Za-z.-]{1,40})?\b/i;
+const MAJOR_BUMP_ARROW_RE =
+  /\bv?([0-9]{1,8})(?:\.[0-9]{1,8})?(?:\.[0-9]{1,8})?[ \t]{0,4}(?:->|→)[ \t]{0,4}v?([0-9]{1,8})(?:\.[0-9]{1,8})?(?:\.[0-9]{1,8})?/i;
+const STRICT_SEMVER_VERSION_RE =
+  /^v?([0-9]{1,8})\.([0-9]{1,8})(?:\.([0-9]{1,8}))?(?:-[0-9A-Za-z.-]{1,40})?$/i;
+const CANDIDATE_BUMP_RANGE_RE =
+  /\bfrom[ \t]{1,8}([^\s,;()]{1,64})[ \t]{1,8}to[ \t]{1,8}([^\s,;()]{1,64})/gi;
+const DEPENDABOT_UPDATE_LINE_RE = /^(?:[-*][ \t]{1,4})?updates[ \t]{1,4}\S/i;
+const DEPENDABOT_GROUP_UPDATE_LINE_RE = /^(?:[-*][ \t]{1,4})?updates[ \t]{1,4}the[ \t]{1,4}\S/i;
+
+function trimVersionTokenEdgePunctuation(raw) {
+  let start = 0;
+  let end = raw.length;
+  while (start < end && (raw[start] === "`" || raw[start] === '"' || raw[start] === "'")) {
+    start += 1;
+  }
+  while (
+    end > start &&
+    (raw[end - 1] === "`" ||
+      raw[end - 1] === '"' ||
+      raw[end - 1] === "'" ||
+      raw[end - 1] === "." ||
+      raw[end - 1] === ":" ||
+      raw[end - 1] === "!" ||
+      raw[end - 1] === "?")
+  ) {
+    end -= 1;
+  }
+  return raw.slice(start, end);
+}
+
+function hasMajorVersionBumpMessage(message) {
+  if (/^[a-z][a-z0-9-]*(?:\([^)]+\))?!:/m.test(message) || /\bBREAKING CHANGE\b/.test(message)) {
+    return true;
+  }
+  for (const re of [MAJOR_BUMP_RANGE_RE, MAJOR_BUMP_ARROW_RE]) {
+    const globalRe = new RegExp(re.source, "gi");
+    for (const match of message.matchAll(globalRe)) {
+      if (match[1] && match[2]) {
+        const fromMajor = Number(match[1]);
+        const toMajor = Number(match[2]);
+        if (Number.isFinite(fromMajor) && Number.isFinite(toMajor) && toMajor > fromMajor) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+export function isDependabotPrSafeMinorOrPatch({ title = "", headRef: _headRef = "", body = "" } = {}) {
   const cleanTitle = String(title ?? "").trim();
-  const cleanHead = String(headRef ?? "").trim();
   const cleanBody = String(body ?? "").trim();
   if (!cleanTitle) return false;
 
   const combined = `${cleanTitle}\n${cleanBody}`;
-  if (/\bbreaking\b/i.test(cleanTitle) || /\bmajor\s+(?:update|bump|version)\b/i.test(combined)) {
+  if (
+    /\bbreaking\b/i.test(cleanTitle) ||
+    /\bmajor[ \t]{1,8}(?:update|bump|version)\b/i.test(combined) ||
+    hasMajorVersionBumpMessage(combined)
+  ) {
     return false;
   }
 
-  const rangeRe =
-    /\bfrom\s+v?(\d+)\.(\d+)(?:\.(\d+))?(?:-[0-9A-Za-z.-]+)?\s+to\s+v?(\d+)\.(\d+)(?:\.(\d+))?(?:-[0-9A-Za-z.-]+)?\b/gi;
-  const matches = [...cleanTitle.matchAll(rangeRe)];
-  if (matches.length > 0) {
-    for (const m of matches) {
-      const oldMajor = Number(m[1]);
-      const oldMinor = Number(m[2]);
-      const newMajor = Number(m[4]);
-      const newMinor = Number(m[5]);
-      if (!Number.isSafeInteger(oldMajor) || !Number.isSafeInteger(newMajor) || newMajor !== oldMajor) {
-        return false;
-      }
-      if (oldMajor === 0 && newMinor !== oldMinor) {
-        return false;
+  if (cleanBody) {
+    for (const rawLine of cleanBody.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (DEPENDABOT_UPDATE_LINE_RE.test(line) && !DEPENDABOT_GROUP_UPDATE_LINE_RE.test(line)) {
+        CANDIDATE_BUMP_RANGE_RE.lastIndex = 0;
+        if (!CANDIDATE_BUMP_RANGE_RE.test(line)) {
+          return false;
+        }
       }
     }
-    return true;
   }
 
-  if (
-    /\bbump\s+the\s+(?:npm-minor-and-patch|github-actions)\b/i.test(cleanTitle) ||
-    cleanHead.includes("minor-and-patch")
-  ) {
-    return true;
+  CANDIDATE_BUMP_RANGE_RE.lastIndex = 0;
+  const candidates = [...combined.matchAll(CANDIDATE_BUMP_RANGE_RE)];
+  if (candidates.length === 0) {
+    return false;
   }
 
-  return false;
+  for (const m of candidates) {
+    const rawFrom = trimVersionTokenEdgePunctuation(m[1] ?? "");
+    const rawTo = trimVersionTokenEdgePunctuation(m[2] ?? "");
+    const parsedFrom = STRICT_SEMVER_VERSION_RE.exec(rawFrom);
+    const parsedTo = STRICT_SEMVER_VERSION_RE.exec(rawTo);
+    if (!parsedFrom || !parsedTo) {
+      return false;
+    }
+    const oldMajor = Number(parsedFrom[1]);
+    const oldMinor = Number(parsedFrom[2]);
+    const newMajor = Number(parsedTo[1]);
+    const newMinor = Number(parsedTo[2]);
+    if (!Number.isSafeInteger(oldMajor) || !Number.isSafeInteger(newMajor) || newMajor !== oldMajor) {
+      return false;
+    }
+    if (oldMajor === 0 && newMinor !== oldMinor) {
+      return false;
+    }
+  }
+
+  return true;
 }
 
 /**
@@ -463,6 +529,10 @@ export function buildBranchMatrix({
     DEFAULT_HOTFIX_ALLOWED_PREFIXES,
     "hotfix-allowed-prefixes"
   );
+  // Strict Eggy SOP invariant: `hotfix/*` and `release/*` branches accept ONLY non-breaking `fix/` task branches.
+  const clampedHotfixPrefixes = resolvedHotfixPrefixes.filter((p) => p === "fix/");
+  const enforcedHotfixPrefixes =
+    clampedHotfixPrefixes.length > 0 ? clampedHotfixPrefixes : [...DEFAULT_HOTFIX_ALLOWED_PREFIXES];
   const resolvedDevBots = parseBotRules(devAllowedBots, DEFAULT_DEV_ALLOWED_BOTS);
 
   const targets = new Map();
@@ -481,7 +551,7 @@ export function buildBranchMatrix({
     targets.set(validHotfix, {
       kind: "hotfix",
       allowedSources: [],
-      allowedPrefixes: [...resolvedHotfixPrefixes],
+      allowedPrefixes: [...enforcedHotfixPrefixes],
       allowedBots: [],
       sameRepoForSources: true,
     });
@@ -531,29 +601,47 @@ export function buildBranchMatrix({
           `Invalid kind '${kind}' for '${targetName}' in 'branch-matrix' (expected 'release', 'hotfix', or 'integration').`
         );
       }
-      targets.set(targetName, {
-        kind,
-        allowedSources:
-          rawRule.allowedSources !== undefined
-            ? Array.isArray(rawRule.allowedSources)
-              ? rawRule.allowedSources.map((s) => validateBranchName(s, `${targetName}.allowedSources`))
-              : parseBranchList(rawRule.allowedSources, [], `${targetName}.allowedSources`)
-            : existing.allowedSources,
-        allowedPrefixes:
-          rawRule.allowedPrefixes !== undefined
-            ? Array.isArray(rawRule.allowedPrefixes)
-              ? rawRule.allowedPrefixes.map((p) => validateBranchPrefix(p, `${targetName}.allowedPrefixes`))
-              : parsePrefixList(rawRule.allowedPrefixes, [], `${targetName}.allowedPrefixes`)
-            : existing.allowedPrefixes,
-        allowedBots:
-          rawRule.allowedBots !== undefined
-            ? parseBotRules(rawRule.allowedBots, [])
-            : existing.allowedBots,
-        sameRepoForSources:
-          rawRule.sameRepoForSources !== undefined
-            ? Boolean(rawRule.sameRepoForSources)
-            : existing.sameRepoForSources,
-      });
+      const isImmutableFixOnlyTarget =
+        kind === "hotfix" ||
+        isReleaseStagingBranch(targetName, validReleaseStem) ||
+        targetName.startsWith(`${validReleaseStem}/`) ||
+        (validHotfix !== null &&
+          (targetName === validHotfix ||
+            isHotfixStagingBranch(targetName, validHotfix) ||
+            targetName.startsWith(`${validHotfix}/`)));
+      if (isImmutableFixOnlyTarget) {
+        targets.set(targetName, {
+          kind: "hotfix",
+          allowedSources: [],
+          allowedPrefixes: [...DEFAULT_HOTFIX_ALLOWED_PREFIXES],
+          allowedBots: [],
+          sameRepoForSources: true,
+        });
+      } else {
+        targets.set(targetName, {
+          kind,
+          allowedSources:
+            rawRule.allowedSources !== undefined
+              ? Array.isArray(rawRule.allowedSources)
+                ? rawRule.allowedSources.map((s) => validateBranchName(s, `${targetName}.allowedSources`))
+                : parseBranchList(rawRule.allowedSources, [], `${targetName}.allowedSources`)
+              : existing.allowedSources,
+          allowedPrefixes:
+            rawRule.allowedPrefixes !== undefined
+              ? Array.isArray(rawRule.allowedPrefixes)
+                ? rawRule.allowedPrefixes.map((p) => validateBranchPrefix(p, `${targetName}.allowedPrefixes`))
+                : parsePrefixList(rawRule.allowedPrefixes, [], `${targetName}.allowedPrefixes`)
+              : existing.allowedPrefixes,
+          allowedBots:
+            rawRule.allowedBots !== undefined
+              ? parseBotRules(rawRule.allowedBots, [])
+              : existing.allowedBots,
+          sameRepoForSources:
+            rawRule.sameRepoForSources !== undefined
+              ? Boolean(rawRule.sameRepoForSources)
+              : existing.sameRepoForSources,
+        });
+      }
     }
   }
 
@@ -686,8 +774,14 @@ export function clampPreReleaseDevGitopsConfig(resolved) {
   };
 }
 
-const VALID_DEPENDABOT_PROMOTE_MODES = new Set(["rolling-pr", "manual"]);
-const VALID_DEPENDABOT_PROMOTE_SCHEDULES = new Set(["daily", "weekly", "monthly", "manual"]);
+const VALID_DEPENDABOT_PROMOTE_MODES = new Set(["rolling-pr", "manual", "auto-merge"]);
+const VALID_DEPENDABOT_PROMOTE_SCHEDULES = new Set([
+  "daily",
+  "weekly",
+  "biweekly",
+  "monthly",
+  "manual",
+]);
 const VALID_DEPENDABOT_PROMOTE_DAYS = new Set([
   "monday",
   "tuesday",
@@ -708,7 +802,7 @@ function parseDependabotPromote(raw) {
     const mode = String(raw.mode).trim().toLowerCase();
     if (!VALID_DEPENDABOT_PROMOTE_MODES.has(mode)) {
       throw new GitOpsError(
-        `Invalid 'dependabotPromote.mode' '${mode}' in .github/eggy.json (expected 'rolling-pr' or 'manual').`
+        `Invalid 'dependabotPromote.mode' '${mode}' in .github/eggy.json (expected 'rolling-pr', 'manual', or 'auto-merge').`
       );
     }
     result.mode = mode;
@@ -717,7 +811,7 @@ function parseDependabotPromote(raw) {
     const schedule = String(raw.schedule).trim().toLowerCase();
     if (!VALID_DEPENDABOT_PROMOTE_SCHEDULES.has(schedule)) {
       throw new GitOpsError(
-        `Invalid 'dependabotPromote.schedule' '${schedule}' in .github/eggy.json (expected 'daily', 'weekly', 'monthly', or 'manual').`
+        `Invalid 'dependabotPromote.schedule' '${schedule}' in .github/eggy.json (expected 'daily', 'weekly', 'biweekly', 'monthly', or 'manual').`
       );
     }
     result.schedule = schedule;
@@ -1162,10 +1256,14 @@ export function isHotfixStagingBranch(rawBranch, hotfixStem = "hotfix") {
 }
 
 export function resolveTargetBranchRule(matrix, baseRef) {
-  const direct = matrix.targets.get(baseRef);
-  if (direct) return direct;
   const releaseStem = matrix.releaseBranch || "release";
-  if (isReleaseStagingBranch(baseRef, releaseStem)) {
+  // Strict Eggy SOP invariant: evaluate `release/*` and `hotfix/*` BEFORE any custom matrix overrides
+  // so `branchMatrixJson` can never widen staging or hotfix branches beyond non-breaking `fix/` only,
+  // and reject malformed `<stem>/<non-semver>` targets (e.g. `release/foo`, `release/0.2.0`, `hotfix/foo`).
+  if (baseRef.startsWith(`${releaseStem}/`)) {
+    if (!isReleaseStagingBranch(baseRef, releaseStem)) {
+      return undefined;
+    }
     return {
       kind: "hotfix",
       allowedSources: [],
@@ -1174,17 +1272,30 @@ export function resolveTargetBranchRule(matrix, baseRef) {
       sameRepoForSources: true,
     };
   }
-  if (matrix.hotfixBranch && isHotfixStagingBranch(baseRef, matrix.hotfixBranch)) {
+  if (matrix.hotfixBranch && baseRef.startsWith(`${matrix.hotfixBranch}/`)) {
+    if (!isHotfixStagingBranch(baseRef, matrix.hotfixBranch)) {
+      return undefined;
+    }
     return {
       kind: "hotfix",
       allowedSources: [],
-      allowedPrefixes: [
-        ...(matrix.targets.get(matrix.hotfixBranch)?.allowedPrefixes ||
-          DEFAULT_HOTFIX_ALLOWED_PREFIXES),
-      ],
+      allowedPrefixes: [...DEFAULT_HOTFIX_ALLOWED_PREFIXES],
       allowedBots: [],
       sameRepoForSources: true,
     };
+  }
+  const direct = matrix.targets.get(baseRef);
+  if (direct) {
+    if (direct.kind === "hotfix") {
+      return {
+        kind: "hotfix",
+        allowedSources: [],
+        allowedPrefixes: [...DEFAULT_HOTFIX_ALLOWED_PREFIXES],
+        allowedBots: [],
+        sameRepoForSources: true,
+      };
+    }
+    return direct;
   }
   return undefined;
 }
@@ -1408,7 +1519,9 @@ export function validatePullRequest({
     targetRule.allowedSources.includes(headRef) && (!targetRule.sameRepoForSources || isSameRepo);
   const prefixMatched =
     matchesAnyPrefix(headRef, targetRule.allowedPrefixes) &&
-    (!targetRule.sameRepoForSources || targetRule.kind !== "release" || isSameRepo);
+    (!targetRule.sameRepoForSources ||
+      (targetRule.kind !== "release" && targetRule.kind !== "hotfix") ||
+      isSameRepo);
 
   if (!sourceMatched && !prefixMatched) {
     const allowedDesc = [
