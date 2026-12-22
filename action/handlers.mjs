@@ -612,18 +612,40 @@ async function cascadeSyncActiveReleaseBranchesOntoMain({
   return summary;
 }
 
+function extractLinearCommentMarkerValue(rawText, markerName, caseInsensitive = true) {
+  const text = typeof rawText === "string" ? rawText.slice(0, 65_536) : "";
+  const needle = caseInsensitive ? markerName.toLowerCase() : markerName;
+  let pos = 0;
+  while (pos < text.length) {
+    const start = text.indexOf("<!--", pos);
+    if (start === -1) return null;
+    const end = text.indexOf("-->", start + 4);
+    if (end === -1) return null;
+    const inner = text.slice(start + 4, end).trim();
+    const colonIdx = inner.indexOf(":");
+    if (colonIdx > 0) {
+      const key = inner.slice(0, colonIdx).trim();
+      if ((caseInsensitive ? key.toLowerCase() : key) === needle) {
+        const val = inner.slice(colonIdx + 1).trim();
+        if (val && !/\s|>/.test(val)) return val;
+      }
+    }
+    pos = end + 3;
+  }
+  return null;
+}
+
 function extractValidatedTaskBaseFromIssueBody(
   rawBody,
   config,
   commitType = "fix",
   breaking = false
 ) {
-  const text = typeof rawBody === "string" ? rawBody.slice(0, 65_536) : "";
-  const match = text.match(/<!--\s*eggy-task-base:\s*([^\s>]+)\s*-->/i);
-  if (!match?.[1]) return null;
+  const rawCandidate = extractLinearCommentMarkerValue(rawBody, "eggy-task-base", true);
+  if (!rawCandidate) return null;
   let candidate;
   try {
-    candidate = validateBranchName(match[1], "eggy-task-base");
+    candidate = validateBranchName(rawCandidate, "eggy-task-base");
   } catch {
     return null;
   }
@@ -1080,11 +1102,15 @@ export async function runIssueMode(gh, event, config) {
   }
 
   const extractValidatedExistingBranchFromIssueBody = async (issueBody) => {
-    const m = /<!--\s*eggy-existing-branch:\s*([^\s>]+)\s*-->/.exec(String(issueBody ?? ""));
-    if (!m?.[1]) return { matched: null, incompatible: null };
+    const rawCandidate = extractLinearCommentMarkerValue(
+      String(issueBody ?? ""),
+      "eggy-existing-branch",
+      false
+    );
+    if (!rawCandidate) return { matched: null, incompatible: null };
     let candidate = "";
     try {
-      candidate = validateBranchName(m[1].trim(), "eggy-existing-branch");
+      candidate = validateBranchName(rawCandidate, "eggy-existing-branch");
     } catch {
       return { matched: null, incompatible: null };
     }
