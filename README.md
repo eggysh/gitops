@@ -1,66 +1,90 @@
 # Eggysh GitOps (`@eggysh/gitops`)
 
-Unified, zero-runtime-dependency **Node 24** GitHub Marketplace Action implementing strict Eggy GitFlow branch governance, **3-Tier Zero-Sync-Commit** monotonic SemVer releases, **100% Cloud-Signed Annotated Tags (`@eggyshbot` Ed25519 `SSHSIG`)**, and **Zero-PAT OIDC Verified GitHub App token minting & post-job revocation** (`uses: eggysh/gitops@<40-char-sha>`).
+Eggy GitHub Action to automate workflows, branch rules, software releases, and repository security.
 
-## Highlights
+*Zero-configuration GitHub Action for automated branch governance, Pull Request validation, short-lived Zero-PAT OIDC tokens, Cloud-Signed Verified SemVer releases, and clean `main` to `dev` branch alignment.*
 
-- **Zero Runtime Dependencies**: Executes directly on Node 24 built-ins (`action/main.mjs`, `action/post.mjs`, `action/cloud-tag-signer.mjs`, `action/github.mjs`, `action/handlers.mjs`, `action/oidc.mjs` — `<100 KB`, zero `node_modules` supply-chain surface).
-- **Single-Step Zero-PAT OIDC Token Exchange & Auto-Revocation**: Exchanges GitHub Actions OIDC JWTs via `POST https://api.eggy.sh/api/token` for short-lived, single-repository Verified GitHub App installation tokens and automatically revokes them in `runs.post` (`action/post.mjs`).
-- **100% Cloud-Signed Annotated Tags & Automated Marketplace Releases**: Requests cloud-signed annotated SemVer (`vX.Y.Z`) and floating (`vX.Y`, `vX`) tags via OIDC `POST /api/tag-sign` (`@eggyshbot` Ed25519 `SSHSIG` over Git Smart-HTTP `git-receive-pack`) so GitHub displays green `Verified` badges on both `/releases` and `/tags` with zero local GPG keys, and automatically publishes GitHub Releases & Marketplace Action updates with auto-generated release notes.
-- **3-Tier Zero-Sync-Commit Back-Sync & Cascade PR Replay**:
-  - **Tier 1**: Atomic Fast-Forward (`main -> dev`) when `dev` has zero unshipped commits (`SHA(dev) === SHA(main)`).
-  - **Tier 2**: Verified linear tree replay of unique `dev` commits onto `main` + cascade replay of open work PRs with zero synthetic `chore: sync` merge commits.
-  - **Tier 3**: Fail-closed conflict resolution PR on true line-level conflicts.
-- **Bot-Only Dependabot Pool (`chore/dependabot`) & Security PR Retargeting**: Auto-retargets Dependabot Security PRs onto `chore/dependabot` (when `.github/eggy.json` configures `dependabotMode: "branch-pool"` and the pool branch exists), auto-squashes passing minor/patch bumps, parks major bumps as Drafts, and enforces bot-aware `devQueueLock`.
-- **Self-Hosted GHES Support (`trusted-api-host`)**: Rejects private IP literals, `.internal`/`.local` hostnames, and known DNS-rebinding suffixes by default on `GITHUB_API_URL`, `GITHUB_GRAPHQL_URL`, and `GITHUB_SERVER_URL`. For self-hosted GitHub Enterprise Server instances on private hosts, pass the exact hostname or IP literal via `trusted-api-host` (persisted via job state so post-job OIDC revocation works identically).
+## Quick Start
 
-## Supported Execution Modes (`mode` Input)
-
-| Mode | Trigger / Purpose |
-| :--- | :--- |
-| **`auto`** *(default)* | Automatically dispatches based on `GITHUB_EVENT_NAME` (`issues`, `pull_request`, `issue_comment`, `push`) |
-| **`issue`** | Enforces Conventional Commit Issue titles and provisions 1:1 linked topic branches (`<type>/<slug>`) |
-| **`pr`** | Enforces 1:1 Issue-Branch-PR parity, standardized `issues:` / `commits:` PR body, `devQueueLock`, and Dependabot pool rules |
-| **`release`** | Handles `/release` / `/production` promotion commands, monotonic SemVer calculation, and verified `release/v*` / `hotfix/v*` -> `main` merge commits |
-| **`post-release`** | Publishes cloud-signed annotated `vX.Y.Z` + floating `vX.Y` / `vX` tags, GitHub Release notes, and triggers 3-Tier `main -> dev` alignment |
-| **`sync-dev`** | Standalone 3-Tier Zero-Sync-Commit `main -> dev` alignment and open-PR cascade replay |
-| **`revoke`** | Explicit revocation of a minted OIDC installation token |
-
-## Minimal Caller Workflow Example
-
-Always pin `eggysh/gitops` to a full 40-character commit SHA with `# vX.Y.Z`:
+Add `eggysh/gitops` to your GitHub Actions workflow (pinned to a 40-character commit SHA or release tag) with least-privilege permissions:
 
 ```yaml
 permissions:
-  id-token: write
   contents: read
+  id-token: write
 
 jobs:
   gitops:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: eggysh/gitops@<40-char-commit-sha> # v0.2.0
+      - id: gitops
+        uses: eggysh/gitops@d6aee6d0685a8ccdcab0341c18b7a8a81c4d5752 # v0.1.2
         with:
-          mode: auto
-          eggy-api-url: https://api.eggy.sh
+          mode: "auto"
+          use-oidc: "auto"
 ```
 
-See reusable templates under [`templates/`](./templates) and the full 24-input / 11-output specification at [`docs.eggy.sh/guides/gitops`](https://docs.eggy.sh/guides/gitops).
+By default, `eggysh/gitops` automatically detects the current GitHub event, reads `.github/eggy.json` when present, and revokes any minted short-lived token automatically when the job finishes.
 
-## Documentation
+## What It Automates
 
-- [Eggy Documentation (`docs.eggy.sh`)](https://docs.eggy.sh) — 5-stage 3-pane documentation UI (`docs.eggy.sh`, `docs-stg.eggy.sh`, `docs-hot.eggy.sh`, `docs-dev.eggy.sh`, `http://localhost:3002`).
-- [Eggy GitOps Marketplace Action Guide](https://docs.eggy.sh/guides/gitops)
-- [3-Tier Zero-Sync-Commit GitFlow](https://docs.eggy.sh/guides/gitflow)
-- [Zero-PAT OIDC Security & Cloud Tag Signing](https://docs.eggy.sh/guides/security-oidc)
-- [4-Stage Distribution](https://docs.eggy.sh/guides/distribution)
+- **Issue & Branch Automation**: Validates Conventional Commit Issue titles and automatically creates 1:1 linked working branches (`<type>/<slug>`) from `dev`.
+- **Pull Request & Branch Rule Checks**: Enforces target-branch rules (`<type>/*` -> `dev`, `release/v*` and `hotfix/v*` -> `main`), Conventional Commit PR titles, 1:1 Issue-to-PR linkage, and trusted dependency bot rules without checking out untrusted fork code.
+- **Zero-PAT Short-Lived OIDC Tokens**: Exchanges GitHub Actions OIDC identity tokens with `https://api.eggy.sh` for single-repository GitHub App installation tokens — eliminating long-lived Personal Access Tokens (PATs) — and revokes them automatically after every job.
+- **Verified Releases & Cloud-Signed Tags**: Publishes monotonic SemVer 2.0 GitHub Releases with auto-generated release notes and **100% Cloud-Signed Annotated Tags** (`vX.Y.Z` plus floating `vX.Y` and `vX` tags displaying green `Verified` badges on GitHub with zero local GPG setup).
+- **Clean Post-Release Branch Sync**: Automatically aligns `dev` and open Pull Requests after every production release on `main` without polluting commit history with manual sync commits.
 
-## Verification
+## Execution Modes (`mode` Input)
 
-```sh
-pnpm verify
-```
+| Mode | When to Use |
+| :--- | :--- |
+| **`auto`** *(default)* | Automatically detects the GitHub event (`issues`, `pull_request`, `issue_comment`, or `push`) and runs the matching workflow step. |
+| **`token`** | Mints a short-lived, masked GitHub App token (`steps.<id>.outputs.token`) for downstream workflow steps and revokes it automatically after the job. |
+| **`issue`** | Validates Issue titles and creates the linked working branch from `dev-branch`. |
+| **`pr-validate`** | Validates Pull Request branch rules, titles, linked Issues, and bot rules safely. |
+| **`pr-merge`** | Verifies required checks, merges approved Pull Requests using the required merge strategy, and aligns branches. |
+| **`pr-close`** | Cleans up merged remote branches and updates linked Issues when Pull Requests close. |
+| **`release`** | Publishes Cloud-Signed SemVer and floating tags, creates the GitHub Release, and syncs `main` back into `dev`. |
+
+## Common Inputs
+
+All inputs are optional and fall back automatically to `.github/eggy.json` or built-in defaults:
+
+| Input | Default | Description |
+| :--- | :--- | :--- |
+| **`mode`** | `"auto"` | Execution mode (`auto`, `token`, `issue`, `pr-validate`, `pr-merge`, `pr-close`, or `release`). |
+| **`use-oidc`** | `"auto"` | Mint a short-lived Verified GitHub App token via Eggy OIDC (`auto`, `true`, or `false`). |
+| **`broker-url`** | `"https://api.eggy.sh"` | Eggy OIDC Token Broker origin (`https://api.eggy.sh`). |
+| **`github-token`** | `""` | Explicit token override when not using Eggy OIDC (defaults to `GITHUB_TOKEN`). |
+| **`main-branch`** | `"main"` | Production release branch. |
+| **`dev-branch`** | `"dev"` | Daily integration branch (`development` is also accepted). |
+| **`release-branch`** | `"release/v*"` | Staging release branch pattern. |
+| **`hotfix-branch`** | `"hotfix"` | Hotfix branch or pattern (`hotfix/v*`, or `none` to disable). |
+| **`required-checks`** | `""` | Comma-separated CI check names required to pass before `/release` merges. |
+| **`sync-floating-tags`** | `"true"` | Automatically update floating `v<major>` and `v<major>.<minor>` tags on stable releases. |
+| **`trusted-api-host`** | `""` | Exact hostname allowlist for self-hosted GitHub Enterprise Server instances. |
+
+For the complete input and output specification, visit [`docs.eggy.sh/guides/gitops`](https://docs.eggy.sh/guides/gitops).
+
+## Key Outputs
+
+| Output | Description |
+| :--- | :--- |
+| **`mode`** | Resolved execution mode that ran. |
+| **`token`** | Masked, short-lived GitHub App installation token (when OIDC is enabled). |
+| **`branch`** | Created topic branch name (in `issue` mode). |
+| **`version`** | Published SemVer version without `v` prefix (e.g. `1.2.0`). |
+| **`tag`** | Published Git tag name (e.g. `v1.2.0`), plus **`major-tag`** (`v1`) and **`minor-tag`** (`v1.2`). |
+| **`release-url`** | URL of the published GitHub Release. |
+
+## Documentation & Support
+
+- [Eggy GitOps Action Guide (`docs.eggy.sh/guides/gitops`)](https://docs.eggy.sh/guides/gitops)
+- [GitFlow & Branch Rules Guide (`docs.eggy.sh/guides/gitflow`)](https://docs.eggy.sh/guides/gitflow)
+- [Zero-PAT OIDC & Cloud Tag Signing (`docs.eggy.sh/guides/security-oidc`)](https://docs.eggy.sh/guides/security-oidc)
+- [Eggy Studio (`eggy.sh`)](https://eggy.sh) · [Full Documentation (`docs.eggy.sh`)](https://docs.eggy.sh)
 
 ## License
 
-[MIT](./LICENSE)
+MIT
