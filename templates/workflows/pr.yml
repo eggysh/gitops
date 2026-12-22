@@ -25,7 +25,7 @@ jobs:
       issues: write
       pull-requests: write
     steps:
-      - uses: eggysh/gitops@09e8978b004b2e7f18a9413d4155c725eae477ba # v0.1.1
+      - uses: eggysh/gitops@d6aee6d0685a8ccdcab0341c18b7a8a81c4d5752 # v0.1.2
         with:
           mode: pr-validate
           use-oidc: "false"
@@ -36,7 +36,9 @@ jobs:
       github.event_name == 'issue_comment' &&
       github.event.issue.pull_request != null &&
       github.event.issue.state == 'open' &&
-      (github.event.comment.body == '/release' || startsWith(github.event.comment.body, '/release ')) &&
+      (github.event.comment.body == '/production' || startsWith(github.event.comment.body, '/production ') ||
+       github.event.comment.body == '/release' || startsWith(github.event.comment.body, '/release ') ||
+       github.event.comment.body == '/sync-dev' || startsWith(github.event.comment.body, '/sync-dev ')) &&
       contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -47,16 +49,13 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: eggysh/gitops@09e8978b004b2e7f18a9413d4155c725eae477ba # v0.1.1
+      - uses: eggysh/gitops@d6aee6d0685a8ccdcab0341c18b7a8a81c4d5752 # v0.1.2
         with:
           mode: pr-merge
           use-oidc: "true"
 
   close-linked-issue:
-    # The pinned v0.1.1 close handler only acts on merged PRs (linked-issue auto-close).
-    # Widen this to all closes (and grant checks/contents/pull-requests write) only after
-    # re-pinning to a release whose close handler also cleans up unmerged PRs.
-    if: github.event_name == 'pull_request_target' && github.event.pull_request.merged == true
+    if: github.event_name == 'pull_request_target'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
@@ -64,10 +63,11 @@ jobs:
       cancel-in-progress: false
     permissions:
       checks: write
+      contents: write
       issues: write
-      pull-requests: read
+      pull-requests: write
     steps:
-      - uses: eggysh/gitops@09e8978b004b2e7f18a9413d4155c725eae477ba # v0.1.1
+      - uses: eggysh/gitops@d6aee6d0685a8ccdcab0341c18b7a8a81c4d5752 # v0.1.2
         with:
           mode: pr-close
           use-oidc: "false"
