@@ -1475,7 +1475,16 @@ export function validatePullRequest({
     };
   }
 
-  if (String(authorType).trim() === "Bot" && !matchedBot) {
+  const isTrustedSystemSyncBot =
+    isSystemMainToDevSyncPr({
+      headRef,
+      baseRef,
+      isSameRepo: Boolean(isSameRepo),
+      mainBranch: matrix.mainBranch,
+      devCandidates: matrix.devCandidates,
+    }) && SYSTEM_SYNC_TRUSTED_BOT_LOGINS.has(String(authorLogin ?? "").trim().toLowerCase());
+
+  if (String(authorType).trim() === "Bot" && !matchedBot && !isTrustedSystemSyncBot) {
     errors.push(
       `Bot '${authorLogin}' from branch '${headRef}' is not permitted to target '${baseRef}'.`
     );
@@ -1757,4 +1766,233 @@ export function generateChangelogMarkdown({
   }
 
   return out.join("\n");
+}
+
+export const SYSTEM_SYNC_TRUSTED_BOT_LOGINS = new Set([
+  "eggysh[bot]",
+  "eggysh-hot[bot]",
+  "eggysh-stg[bot]",
+  "eggysh-dev[bot]",
+  "eggysh-local[bot]",
+  "github-actions[bot]",
+]);
+
+export function isSystemMainToDevSyncPr({
+  headRef,
+  baseRef,
+  isSameRepo,
+  mainBranch = "main",
+  devCandidates = ["dev"],
+}) {
+  const head = String(headRef ?? "").trim();
+  const base = String(baseRef ?? "").trim();
+  const main = String(mainBranch || "main").trim() || "main";
+  const prefix = `chore/sync-${main}-`;
+  return (
+    Boolean(isSameRepo) &&
+    Array.isArray(devCandidates) &&
+    devCandidates.includes(base) &&
+    head.startsWith(prefix) &&
+    head.length > prefix.length
+  );
+}
+
+const VALID_HEX_SHA_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
+
+export function encodeTier3SyncMetaComment(meta) {
+  const mainSha = String(meta?.mainSha ?? "").trim();
+  if (!VALID_HEX_SHA_RE.test(mainSha)) return "";
+  const clean = { mainSha };
+  if (typeof meta?.prefixTipSha === "string" && VALID_HEX_SHA_RE.test(meta.prefixTipSha.trim())) {
+    clean.prefixTipSha = meta.prefixTipSha.trim();
+  }
+  if (typeof meta?.baseDevSha === "string" && VALID_HEX_SHA_RE.test(meta.baseDevSha.trim())) {
+    clean.baseDevSha = meta.baseDevSha.trim();
+  }
+  if (
+    typeof meta?.conflictCommitSha === "string" &&
+    VALID_HEX_SHA_RE.test(meta.conflictCommitSha.trim())
+  ) {
+    clean.conflictCommitSha = meta.conflictCommitSha.trim();
+  }
+  if (typeof meta?.tag === "string" && meta.tag.trim()) {
+    const cleanTag = meta.tag.replace(/[\r\n<>]+|--!?>/g, "").trim().slice(0, 64);
+    if (cleanTag) clean.tag = cleanTag;
+  }
+  if (Array.isArray(meta?.remainingCommits) && meta.remainingCommits.length > 0) {
+    const shas = meta.remainingCommits
+      .map((s) => String(s ?? "").trim())
+      .filter((s) => VALID_HEX_SHA_RE.test(s))
+      .slice(0, 200);
+    if (shas.length > 0) clean.remainingCommits = shas;
+  }
+  const serialized = JSON.stringify(clean).replace(/--/g, "\\u002d\\u002d");
+  return `<!-- eggy-sync-meta: ${serialized} -->`;
+}
+
+export function parseTier3SyncMetaComment(rawBody) {
+  const text = boundedBody(rawBody);
+  const match = /<!--\s*eggy-sync-meta:\s*(\{[\s\S]*?\})\s*-->/.exec(text);
+  if (!match?.[1]) return null;
+  try {
+    const parsed = JSON.parse(match[1]);
+    if (!parsed || typeof parsed !== "object") return null;
+    const mainSha = typeof parsed.mainSha === "string" ? parsed.mainSha.trim() : "";
+    if (!VALID_HEX_SHA_RE.test(mainSha)) return null;
+    const out = { mainSha };
+    if (
+      typeof parsed.prefixTipSha === "string" &&
+      VALID_HEX_SHA_RE.test(parsed.prefixTipSha.trim())
+    ) {
+      out.prefixTipSha = parsed.prefixTipSha.trim();
+    }
+    if (typeof parsed.baseDevSha === "string" && VALID_HEX_SHA_RE.test(parsed.baseDevSha.trim())) {
+      out.baseDevSha = parsed.baseDevSha.trim();
+    }
+    if (
+      typeof parsed.conflictCommitSha === "string" &&
+      VALID_HEX_SHA_RE.test(parsed.conflictCommitSha.trim())
+    ) {
+      out.conflictCommitSha = parsed.conflictCommitSha.trim();
+    }
+    if (typeof parsed.tag === "string" && parsed.tag.trim()) {
+      out.tag = parsed.tag.replace(/[\r\n<>]+/g, "").trim().slice(0, 64);
+    }
+    if (Array.isArray(parsed.remainingCommits)) {
+      const shas = parsed.remainingCommits
+        .map((s) => (typeof s === "string" ? s.trim() : ""))
+        .filter((s) => VALID_HEX_SHA_RE.test(s))
+        .slice(0, 200);
+      if (shas.length > 0) out.remainingCommits = shas;
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+export function sanitizeReplayedCommitBody(rawMessage) {
+  const clean = boundedBody(rawMessage).replace(/\r\n/g, "\n").trim();
+  if (!clean) return "chore: replay commit";
+  const lines = clean.split("\n");
+  const subject = lines[0].trim() || "chore: replay commit";
+  if (lines.length === 1) return subject;
+
+  const keptBody = [];
+  let inIssuesBlock = false;
+  for (let i = 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (/^issues\s*:\s*(?:#\d+)?\s*$/i.test(trimmed)) {
+      inIssuesBlock = true;
+      continue;
+    }
+    if (inIssuesBlock) {
+      if (/^[-*]\s/.test(trimmed)) continue;
+      if (trimmed === "") {
+        inIssuesBlock = false;
+        continue;
+      }
+      inIssuesBlock = false;
+    }
+    if (/^(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+#\d+(?:\s*,\s*#\d+)*\s*$/i.test(trimmed)) {
+      continue;
+    }
+    keptBody.push(line);
+  }
+  const collapsed = keptBody
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return collapsed ? `${subject}\n\n${collapsed}` : subject;
+}
+
+const WEB_UI_COMMIT_TYPE_PRECEDENCE = {
+  feat: 50,
+  security: 40,
+  fix: 40,
+  perf: 35,
+  refactor: 30,
+  revert: 25,
+  docs: 20,
+  build: 15,
+  ci: 15,
+  test: 15,
+  style: 10,
+  chore: 5,
+};
+
+export function selectCanonicalWebUiResolvedCommitMessage(commits) {
+  const candidates = (Array.isArray(commits) ? commits : []).filter((c) => {
+    const subj = String(c?.message ?? "").split(/\r?\n/)[0]?.trim() ?? "";
+    if (!subj) return false;
+    if (/^chore:\s*sync\s+/i.test(subj)) return false;
+    if (/^merge\s+(?:branch|pull request|remote-tracking branch)\b/i.test(subj)) return false;
+    return true;
+  });
+  if (candidates.length === 0) {
+    return { message: "fix: reconcile branch changes", author: null };
+  }
+  if (candidates.length === 1) {
+    return {
+      message: sanitizeReplayedCommitBody(candidates[0].message),
+      author: candidates[0].author ?? null,
+    };
+  }
+  let best = candidates[0];
+  let bestScore = -1;
+  const breakingNotes = [];
+  const coAuthors = new Set();
+  const otherSubjects = [];
+  for (const c of candidates) {
+    const msg = sanitizeReplayedCommitBody(c.message);
+    const firstLine = msg.split("\n")[0].trim();
+    const m = firstLine.match(/^([a-z][a-z0-9-]*)(?:\([^)]+\))?(!)?:\s*(.+)$/);
+    const cType = m?.[1]?.toLowerCase() ?? "";
+    const isBreaking = Boolean(m?.[2]) || hasBreakingChangeMarker(msg);
+    const score = (isBreaking ? 1000 : 0) + (WEB_UI_COMMIT_TYPE_PRECEDENCE[cType] ?? 1);
+    if (score > bestScore) {
+      bestScore = score;
+      best = c;
+    }
+    for (const note of extractBreakingNotes(msg)) {
+      if (!breakingNotes.includes(note)) breakingNotes.push(note);
+    }
+    for (const line of msg.split("\n")) {
+      if (/^co-authored-by:/i.test(line.trim())) coAuthors.add(line.trim());
+    }
+    const rawName =
+      typeof c.author?.name === "string" ? c.author.name.replace(/[\r\n<>]+/g, " ").trim() : "";
+    const rawEmail =
+      typeof c.author?.email === "string" ? c.author.email.replace(/[\r\n\s<>]+/g, "").trim() : "";
+    if (
+      rawName &&
+      rawEmail &&
+      rawEmail.includes("@") &&
+      !/^noreply@github\.com$/i.test(rawEmail) &&
+      !/\[bot\]/i.test(rawName)
+    ) {
+      coAuthors.add(`Co-authored-by: ${rawName} <${rawEmail}>`);
+    }
+  }
+  const bestSanitized = sanitizeReplayedCommitBody(best.message);
+  const bestSubject = bestSanitized.split("\n")[0].trim();
+  for (const c of candidates) {
+    if (c === best) continue;
+    const subj = sanitizeReplayedCommitBody(c.message).split("\n")[0].trim();
+    if (subj && subj !== bestSubject && !otherSubjects.includes(subj)) otherSubjects.push(subj);
+  }
+  const sections = [bestSubject];
+  if (otherSubjects.length > 0) {
+    sections.push(`commits:\n${otherSubjects.map((s) => `- ${s}`).join("\n")}`);
+  }
+  const existingBreaking = new Set(extractBreakingNotes(bestSanitized));
+  const extraBreaking = breakingNotes.filter((n) => !existingBreaking.has(n));
+  if (extraBreaking.length > 0) {
+    sections.push(extraBreaking.map((n) => `BREAKING CHANGE: ${n}`).join("\n"));
+  } else if (existingBreaking.size > 0) {
+    sections.push([...existingBreaking].map((n) => `BREAKING CHANGE: ${n}`).join("\n"));
+  }
+  if (coAuthors.size > 0) sections.push([...coAuthors].join("\n"));
+  return { message: sections.join("\n\n"), author: best.author ?? null };
 }
