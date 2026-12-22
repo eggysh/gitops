@@ -43,7 +43,7 @@
     "node": ">=24.0.0"
   },
   "scripts": {
-    "check": "node --check action/gitops.mjs action/github.mjs action/oidc.mjs action/handlers.mjs action/main.mjs action/post.mjs test/action.test.mjs scripts/verify-production-readiness.mjs",
+    "check": "node --check action/cloud-tag-signer.mjs action/gitops.mjs action/github.mjs action/oidc.mjs action/handlers.mjs action/main.mjs action/post.mjs test/action.test.mjs scripts/verify-production-readiness.mjs",
     "check:production": "node scripts/verify-production-readiness.mjs",
     "test": "node --test test/action.test.mjs",
     "test:watch": "node --test --watch test/action.test.mjs",

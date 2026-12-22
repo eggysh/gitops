@@ -5,6 +5,7 @@ import {
   DEFAULT_DEPENDABOT_POOL_BRANCH,
   DEFAULT_DEPENDABOT_POOL_ISSUE_TITLE,
   doesWorkBranchMatchParsedTitle,
+  encodeTier3SyncMetaComment,
   extractBreakingNotes,
   extractLinkedIssueNumbers,
   extractReleaseSummary,
@@ -17,14 +18,18 @@ import {
   isDependabotSecurityPrTargetingMain,
   isHotfixStagingBranch,
   isReleaseStagingBranch,
+  isSystemMainToDevSyncPr,
   isTrustedBotPullRequest,
   matchTrustedBotRule,
   parseIssueOrPrTitle,
   parseReleaseBranchVersion,
   parseReleaseCommitSubject,
   parseSemver,
+  parseTier3SyncMetaComment,
   resolveDependabotTargetBranch,
   resolveTargetBranchRule,
+  sanitizeReplayedCommitBody,
+  selectCanonicalWebUiResolvedCommitMessage,
   suggestNextPatchVersion,
   validateBranchName,
   validatePullRequest,
@@ -37,6 +42,7 @@ import {
   sanitizeCommentText,
   setOutput,
 } from "./github.mjs";
+import { requestCloudSignedTagsViaOidc } from "./oidc.mjs";
 
 const ISSUE_GUARD_MARKER = "<!-- eggy-gitops:issue-guard -->";
 const ISSUE_BRANCH_MARKER_PREFIX = "<!-- eggy-gitops:issue-branch:";
@@ -67,7 +73,7 @@ function randomShortNonce() {
 }
 
 function buildReplayedCommitMessage(rawMessage, author) {
-  const cleanMsg = String(rawMessage ?? "").trim() || "chore: replay commit";
+  const cleanMsg = sanitizeReplayedCommitBody(rawMessage);
   const rawName = typeof author?.name === "string" ? author.name.replace(/[\r\n<>]+/g, " ").trim() : "";
   const rawEmail =
     typeof author?.email === "string" ? author.email.replace(/[\r\n\s<>]+/g, "").trim() : "";
@@ -85,6 +91,104 @@ function buildReplayedCommitMessage(rawMessage, author) {
     return cleanMsg;
   }
   return `${cleanMsg}\n\n${trailer}`;
+}
+
+async function patchBranchRefWithScopedRulesetWindow({
+  repoBase,
+  rest,
+  targetBranch,
+  nextSha,
+  force,
+  protectedMainBranch = "main",
+  releaseStem = "release",
+  hotfixStem = null,
+  allowScopedRulesetWindow = false,
+}) {
+  const direct = await rest(`${repoBase}/git/refs/heads/${encodeRef(targetBranch)}`, {
+    method: "PATCH",
+    body: { sha: nextSha, force },
+  });
+  if (direct.ok) return true;
+
+  const recheckRes = await rest(`${repoBase}/git/ref/heads/${encodeRef(targetBranch)}`);
+  const recheck =
+    recheckRes.ok && typeof recheckRes.data?.object?.sha === "string"
+      ? recheckRes.data.object.sha.trim()
+      : "";
+  if (recheck === nextSha) return true;
+
+  if (!allowScopedRulesetWindow || targetBranch === protectedMainBranch) {
+    return false;
+  }
+
+  const listRs = await rest(`${repoBase}/rulesets?per_page=100`);
+  if (!listRs.ok || !Array.isArray(listRs.data)) return false;
+  const relPrefix = `${releaseStem || "release"}/`;
+  const hfPrefix = hotfixStem ? `${hotfixStem}/` : "hotfix/";
+  const expectedNames = new Set([
+    `Eggy ${targetBranch} Protection`,
+    `eggy-${targetBranch}-governance`,
+    ...(targetBranch === "chore/dependabot" || /^chore\/.*dependabot/i.test(targetBranch)
+      ? ["Eggy dependabot Pool Protection"]
+      : []),
+    ...(targetBranch.startsWith("release/") ||
+    targetBranch.startsWith("hotfix/") ||
+    targetBranch.startsWith(relPrefix) ||
+    targetBranch.startsWith(hfPrefix) ||
+    (hotfixStem && targetBranch === hotfixStem)
+      ? ["Eggy release Protection"]
+      : []),
+  ]);
+  const matchedRs = listRs.data.filter(
+    (r) =>
+      typeof r?.id === "number" &&
+      r?.target !== "tag" &&
+      typeof r?.name === "string" &&
+      expectedNames.has(r.name) &&
+      r.name !== `Eggy ${protectedMainBranch} Protection` &&
+      r.name !== `eggy-${protectedMainBranch}-governance`
+  );
+  if (matchedRs.length === 0) return false;
+
+  const snapshots = [];
+  try {
+    for (const item of matchedRs) {
+      const rsId = item.id;
+      const fullRs = await rest(`${repoBase}/rulesets/${rsId}`);
+      if (fullRs.ok && fullRs.data && fullRs.data.enforcement === "active") {
+        const cleanPayload = {
+          name: fullRs.data.name,
+          target: fullRs.data.target ?? "branch",
+          enforcement: "active",
+          bypass_actors: Array.isArray(fullRs.data.bypass_actors)
+            ? fullRs.data.bypass_actors
+            : [],
+          conditions: fullRs.data.conditions,
+          rules: fullRs.data.rules,
+        };
+        snapshots.push({ id: rsId, payload: cleanPayload });
+        await rest(`${repoBase}/rulesets/${rsId}`, {
+          method: "PUT",
+          body: { ...cleanPayload, enforcement: "disabled" },
+        });
+      }
+    }
+    const retried = await rest(`${repoBase}/git/refs/heads/${encodeRef(targetBranch)}`, {
+      method: "PATCH",
+      body: { sha: nextSha, force },
+    });
+    return retried.ok;
+  } finally {
+    for (const snap of snapshots) {
+      for (let restoreTry = 0; restoreTry < 3; restoreTry += 1) {
+        const restored = await rest(`${repoBase}/rulesets/${snap.id}`, {
+          method: "PUT",
+          body: snap.payload,
+        }).catch(() => ({ ok: false }));
+        if (restored.ok) break;
+      }
+    }
+  }
 }
 
 async function syncBranchOntoBaseZeroCommit({
@@ -122,86 +226,18 @@ async function syncBranchOntoBaseZeroCommit({
       : "";
   };
 
-  const patchTargetRef = async (nextSha, force) => {
-    const direct = await rest(`${repoBase}/git/refs/heads/${encodeRef(targetBranch)}`, {
-      method: "PATCH",
-      body: { sha: nextSha, force },
+  const patchTargetRef = async (nextSha, force) =>
+    patchBranchRefWithScopedRulesetWindow({
+      repoBase,
+      rest,
+      targetBranch,
+      nextSha,
+      force,
+      protectedMainBranch,
+      releaseStem,
+      hotfixStem,
+      allowScopedRulesetWindow,
     });
-    if (direct.ok) return true;
-
-    const recheck = await readTargetSha();
-    if (recheck === nextSha) return true;
-
-    if (!allowScopedRulesetWindow || targetBranch === protectedMainBranch) {
-      return false;
-    }
-
-    const listRs = await rest(`${repoBase}/rulesets?per_page=100`);
-    if (!listRs.ok || !Array.isArray(listRs.data)) return false;
-    const relPrefix = `${releaseStem || "release"}/`;
-    const hfPrefix = hotfixStem ? `${hotfixStem}/` : "hotfix/";
-    const expectedNames = new Set([
-      `Eggy ${targetBranch} Protection`,
-      `eggy-${targetBranch}-governance`,
-      ...(targetBranch.startsWith("release/") ||
-      targetBranch.startsWith("hotfix/") ||
-      targetBranch.startsWith(relPrefix) ||
-      targetBranch.startsWith(hfPrefix) ||
-      (hotfixStem && targetBranch === hotfixStem)
-        ? ["Eggy release Protection"]
-        : []),
-    ]);
-    const matchedRs = listRs.data.filter(
-      (r) =>
-        typeof r?.id === "number" &&
-        r?.target !== "tag" &&
-        typeof r?.name === "string" &&
-        expectedNames.has(r.name) &&
-        r.name !== `Eggy ${protectedMainBranch} Protection` &&
-        r.name !== `eggy-${protectedMainBranch}-governance`
-    );
-    if (matchedRs.length === 0) return false;
-
-    const snapshots = [];
-    try {
-      for (const item of matchedRs) {
-        const rsId = item.id;
-        const fullRs = await rest(`${repoBase}/rulesets/${rsId}`);
-        if (fullRs.ok && fullRs.data && fullRs.data.enforcement === "active") {
-          const cleanPayload = {
-            name: fullRs.data.name,
-            target: fullRs.data.target ?? "branch",
-            enforcement: "active",
-            bypass_actors: Array.isArray(fullRs.data.bypass_actors)
-              ? fullRs.data.bypass_actors
-              : [],
-            conditions: fullRs.data.conditions,
-            rules: fullRs.data.rules,
-          };
-          snapshots.push({ id: rsId, payload: cleanPayload });
-          await rest(`${repoBase}/rulesets/${rsId}`, {
-            method: "PUT",
-            body: { ...cleanPayload, enforcement: "disabled" },
-          });
-        }
-      }
-      const retried = await rest(`${repoBase}/git/refs/heads/${encodeRef(targetBranch)}`, {
-        method: "PATCH",
-        body: { sha: nextSha, force },
-      });
-      return retried.ok;
-    } finally {
-      for (const snap of snapshots) {
-        for (let restoreTry = 0; restoreTry < 3; restoreTry += 1) {
-          const restored = await rest(`${repoBase}/rulesets/${snap.id}`, {
-            method: "PUT",
-            body: snap.payload,
-          }).catch(() => ({ ok: false }));
-          if (restored.ok) break;
-        }
-      }
-    }
-  };
 
   for (let casAttempt = 0; casAttempt < 2; casAttempt += 1) {
     const initialTargetSha = await readTargetSha();
@@ -324,7 +360,8 @@ async function syncBranchOntoBaseZeroCommit({
     let replayedCount = 0;
     let replayFailed = false;
     try {
-      for (const entry of commitsToReplay) {
+      for (let idx = 0; idx < commitsToReplay.length; idx += 1) {
+        const entry = commitsToReplay[idx];
         const commitSha = String(entry.sha).trim();
         const mergeStep = await rest(`${repoBase}/merges`, {
           method: "POST",
@@ -336,7 +373,16 @@ async function syncBranchOntoBaseZeroCommit({
         });
         if (mergeStep.status === 204) continue;
         if (mergeStep.status === 409) {
-          return { status: "conflict", conflictCommitSha: commitSha };
+          return {
+            status: "conflict",
+            conflictCommitSha: commitSha,
+            prefixTipSha: currentTip,
+            baseTargetSha: initialTargetSha,
+            remainingCommitShas: commitsToReplay
+              .slice(idx)
+              .map((c) => String(c?.sha ?? "").trim())
+              .filter(Boolean),
+          };
         }
         if (!mergeStep.ok) {
           replayFailed = true;
@@ -464,6 +510,8 @@ async function cascadeReplayOpenWorkBranchesOntoBase({
       headRef.startsWith("hotfix/") ||
       headRef.startsWith(relPrefix) ||
       headRef.startsWith(hfPrefix) ||
+      headRef.startsWith("chore/sync-") ||
+      headRef === "chore/dependabot" ||
       headRef.startsWith("__eggy-")
     ) {
       continue;
@@ -611,16 +659,45 @@ async function cascadeSyncActiveReleaseBranchesOntoMain({
   return summary;
 }
 
-function extractValidatedTaskBaseFromIssueBody(rawBody, config, commitType = "fix") {
-  const text = typeof rawBody === "string" ? rawBody.slice(0, 65_536) : "";
-  const match = text.match(/<!--\s*eggy-task-base:\s*([^\s>]+)\s*-->/i);
-  if (!match?.[1]) return null;
+function extractLinearCommentMarkerValue(rawText, markerName, caseInsensitive = true) {
+  const text = typeof rawText === "string" ? rawText.slice(0, 65_536) : "";
+  const needle = caseInsensitive ? markerName.toLowerCase() : markerName;
+  let pos = 0;
+  while (pos < text.length) {
+    const start = text.indexOf("<!--", pos);
+    if (start === -1) return null;
+    const end = text.indexOf("-->", start + 4);
+    if (end === -1) return null;
+    const inner = text.slice(start + 4, end).trim();
+    const colonIdx = inner.indexOf(":");
+    if (colonIdx > 0) {
+      const key = inner.slice(0, colonIdx).trim();
+      if ((caseInsensitive ? key.toLowerCase() : key) === needle) {
+        const val = inner.slice(colonIdx + 1).trim();
+        if (val && !/\s|>/.test(val)) return val;
+      }
+    }
+    pos = end + 3;
+  }
+  return null;
+}
+
+function extractValidatedTaskBaseFromIssueBody(
+  rawBody,
+  config,
+  commitType = "fix",
+  breaking = false
+) {
+  const rawCandidate = extractLinearCommentMarkerValue(rawBody, "eggy-task-base", true);
+  if (!rawCandidate) return null;
   let candidate;
   try {
-    candidate = validateBranchName(match[1], "eggy-task-base");
+    candidate = validateBranchName(rawCandidate, "eggy-task-base");
   } catch {
     return null;
   }
+  const candidatePrefix = breaking ? `${commitType}-breaking/` : `${commitType}/`;
+  if (candidatePrefix !== "fix/") return null;
   const releaseStem = getReleaseStem(config);
   const hotfixStem = config.hotfixBranch || config.branchMatrix?.hotfixBranch || null;
   const isAllowedStagingOrHotfix =
@@ -629,7 +706,11 @@ function extractValidatedTaskBaseFromIssueBody(rawBody, config, commitType = "fi
   if (!isAllowedStagingOrHotfix) return null;
   if (config.branchMatrix) {
     const rule = resolveTargetBranchRule(config.branchMatrix, candidate);
-    if (rule && rule.allowedPrefixes.length > 0 && !rule.allowedPrefixes.includes(`${commitType}/`)) {
+    if (
+      !rule ||
+      rule.allowedPrefixes.length === 0 ||
+      !rule.allowedPrefixes.includes(candidatePrefix)
+    ) {
       return null;
     }
   }
@@ -1013,7 +1094,12 @@ export async function runIssueMode(gh, event, config) {
     return;
   }
 
-  const requestedTaskBase = extractValidatedTaskBaseFromIssueBody(issue.body, config, parsed.type);
+  const requestedTaskBase = extractValidatedTaskBaseFromIssueBody(
+    issue.body,
+    config,
+    parsed.type,
+    parsed.breaking
+  );
 
   if (!canProvisionBranch) {
     await gh.upsertBotComment(
@@ -1063,11 +1149,15 @@ export async function runIssueMode(gh, event, config) {
   }
 
   const extractValidatedExistingBranchFromIssueBody = async (issueBody) => {
-    const m = /<!--\s*eggy-existing-branch:\s*([^\s>]+)\s*-->/.exec(String(issueBody ?? ""));
-    if (!m?.[1]) return { matched: null, incompatible: null };
+    const rawCandidate = extractLinearCommentMarkerValue(
+      String(issueBody ?? ""),
+      "eggy-existing-branch",
+      false
+    );
+    if (!rawCandidate) return { matched: null, incompatible: null };
     let candidate = "";
     try {
-      candidate = validateBranchName(m[1].trim(), "eggy-existing-branch");
+      candidate = validateBranchName(rawCandidate, "eggy-existing-branch");
     } catch {
       return { matched: null, incompatible: null };
     }
@@ -1138,12 +1228,18 @@ async function findOpenIssuesByExactTitle(
   gh,
   targetTitle,
   headRef,
-  { trustedAssociations = null, requireTrusted = false } = {}
+  {
+    trustedAssociations = null,
+    requireTrusted = false,
+    disambiguateByHeadSuffix = true,
+    returnSearchMeta = false,
+  } = {}
 ) {
   const wanted = String(targetTitle ?? "").trim();
-  if (!wanted) return [];
+  if (!wanted) return returnSearchMeta ? { matches: [], incomplete: false } : [];
 
   let matches = [];
+  let incomplete = false;
   for (let page = 1; page <= 10; page += 1) {
     const res = await gh.rest(`/repos/${gh.repository}/issues?state=open&per_page=100&page=${page}`);
     if (!res.ok || !Array.isArray(res.data)) {
@@ -1173,6 +1269,7 @@ async function findOpenIssuesByExactTitle(
       }
     }
     if (res.data.length < 100) break;
+    if (page === 10) incomplete = true;
   }
 
   if (requireTrusted && trustedAssociations && !trustedAssociations.has("*")) {
@@ -1181,11 +1278,14 @@ async function findOpenIssuesByExactTitle(
     );
   }
 
-  if (matches.length > 1 && headRef) {
+  if (disambiguateByHeadSuffix && matches.length > 1 && headRef) {
     const suffixMatch = String(headRef).match(/-(\d+)$/);
     if (suffixMatch) {
       const bySuffix = matches.find((m) => m.number === Number(suffixMatch[1]));
-      if (bySuffix) return [bySuffix];
+      if (bySuffix) {
+        const resolved = [bySuffix];
+        return returnSearchMeta ? { matches: resolved, incomplete } : resolved;
+      }
     }
   }
 
@@ -1193,10 +1293,12 @@ async function findOpenIssuesByExactTitle(
     const trustedOnly = matches.filter(
       (m) => !m.authorAssociation || isTrustedAuthorAssociation(m.authorAssociation, trustedAssociations)
     );
-    if (trustedOnly.length === 1) return trustedOnly;
+    if (trustedOnly.length === 1) {
+      return returnSearchMeta ? { matches: trustedOnly, incomplete } : trustedOnly;
+    }
   }
 
-  return matches;
+  return returnSearchMeta ? { matches, incomplete } : matches;
 }
 
 async function findConflictingOpenPrs(gh, { currentPrNumber, issueNumber, issueTitle }) {
@@ -1306,10 +1408,14 @@ async function findBlockingActiveIntegrationPr(
 
   if (others.length === 0) return null;
 
-  // Draft Tier-3 conflict-alert PRs (`draft && headRef === mainBranch`) and parked Draft trusted-bot PRs
-  // must NEVER block human feature/fix PRs from shipping to `dev`!
+  // Draft Tier-3 conflict-alert PRs (`draft && (headRef === mainBranch || chore/sync-*)`) and parked Draft trusted-bot PRs
+  // must NEVER block human feature/fix PRs from running Draft CI checks on `dev`!
   const eligibleBlockers = others.filter(
-    (p) => !(p.draft && (p.headRef === mainBranch || p.isTrustedBot))
+    (p) =>
+      !(
+        p.draft &&
+        (p.headRef === mainBranch || p.headRef.startsWith("chore/sync-") || p.isTrustedBot)
+      )
   );
   if (eligibleBlockers.length === 0) return null;
 
@@ -2044,6 +2150,73 @@ async function cleanupClosedEphemeralBotBranch(gh, pr, config) {
   }
 }
 
+function isEphemeralTaskWorkBranch(rawHeadRef, config = null) {
+  const headRef = String(rawHeadRef || "").trim();
+  if (!headRef) return false;
+  const mainBranch = config?.mainBranch || "main";
+  const devBranch = config?.devBranch || "dev";
+  const poolBranch =
+    (typeof config?.dependabotPoolBranch === "string" && config.dependabotPoolBranch.trim()) ||
+    DEFAULT_DEPENDABOT_POOL_BRANCH;
+  const devCandidates = Array.isArray(config?.branchMatrix?.devCandidates)
+    ? config.branchMatrix.devCandidates
+    : [devBranch, ...(devBranch === "dev" ? ["development"] : [])];
+  const protectedExact = new Set([
+    "main",
+    "dev",
+    "development",
+    "release",
+    "hotfix",
+    DEFAULT_DEPENDABOT_POOL_BRANCH,
+    mainBranch,
+    devBranch,
+    poolBranch,
+    ...devCandidates,
+  ]);
+  for (const extraSource of [
+    ...(Array.isArray(config?.devAllowedSources) ? config.devAllowedSources : []),
+    ...(Array.isArray(config?.mainAllowedSources) ? config.mainAllowedSources : []),
+  ]) {
+    const name = String(extraSource || "").trim();
+    if (name) protectedExact.add(name);
+  }
+  const matrixTargets = config?.branchMatrix?.targets;
+  if (matrixTargets && typeof matrixTargets.entries === "function") {
+    for (const [targetName, rule] of matrixTargets.entries()) {
+      const normalizedTarget = String(targetName || "").trim();
+      if (normalizedTarget) protectedExact.add(normalizedTarget);
+      if (Array.isArray(rule?.allowedSources)) {
+        for (const src of rule.allowedSources) {
+          const normalizedSrc = String(src || "").trim();
+          if (normalizedSrc) protectedExact.add(normalizedSrc);
+        }
+      }
+    }
+  }
+  if (protectedExact.has(headRef)) return false;
+
+  const releaseStem = getReleaseStem(config);
+  const rawHotfix = config?.hotfixBranch ?? config?.branchMatrix?.hotfixBranch ?? null;
+  const hotfixStem = rawHotfix
+    ? extractVersionedBranchStem(rawHotfix, "hotfix-branch")
+    : "hotfix";
+
+  if (
+    headRef.startsWith("release/") ||
+    headRef.startsWith("hotfix/") ||
+    isReleaseStagingBranch(headRef, releaseStem) ||
+    headRef === releaseStem ||
+    headRef.startsWith(`${releaseStem}/`) ||
+    (hotfixStem &&
+      (headRef === hotfixStem ||
+        headRef.startsWith(`${hotfixStem}/`) ||
+        isHotfixStagingBranch(headRef, hotfixStem)))
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export async function runPrCloseMode(gh, event, config = null) {
   const pr = event?.pull_request;
   if (!pr) {
@@ -2071,9 +2244,124 @@ export async function runPrCloseMode(gh, event, config = null) {
     return;
   }
 
+  const headRef = String(pr.head?.ref || "").trim();
+  const prTitle = String(pr.title || "").trim();
+  const isWorkBranch = isEphemeralTaskWorkBranch(headRef, config);
+
+  const cleanupMergedTaskWorkBranchIfNeeded = async () => {
+    if (!isWorkBranch) return;
+    const headRepoFullName = String(pr.head?.repo?.full_name || "").trim();
+    if (
+      pr.head?.repo?.fork === true ||
+      !headRepoFullName ||
+      headRepoFullName.toLowerCase() !== String(gh.repository || "").toLowerCase()
+    ) {
+      return;
+    }
+    try {
+      const owner = String(gh.repository || "").split("/")[0] || "";
+      const expectedHeadSha = String(pr.head?.sha || "").trim();
+      if (expectedHeadSha) {
+        const refRes = await gh.rest(
+          `/repos/${gh.repository}/git/ref/heads/${encodeRef(headRef)}`
+        );
+        if (refRes?.status === 404) {
+          return;
+        }
+        const liveSha = String(refRes?.data?.object?.sha || "").trim();
+        if (!refRes?.ok || !liveSha || liveSha !== expectedHeadSha) {
+          return;
+        }
+      }
+      const [openHeadRes, openBaseRes] = await Promise.all([
+        gh.rest(
+          `/repos/${gh.repository}/pulls?state=open&head=${encodeURIComponent(`${owner}:${headRef}`)}&per_page=5`
+        ),
+        gh.rest(
+          `/repos/${gh.repository}/pulls?state=open&base=${encodeURIComponent(headRef)}&per_page=5`
+        ),
+      ]);
+      if (
+        !openHeadRes?.ok ||
+        !Array.isArray(openHeadRes.data) ||
+        openHeadRes.data.length > 0 ||
+        !openBaseRes?.ok ||
+        !Array.isArray(openBaseRes.data) ||
+        openBaseRes.data.length > 0
+      ) {
+        return;
+      }
+      const delRes = await gh.rest(
+        `/repos/${gh.repository}/git/refs/heads/${encodeRef(headRef)}`,
+        { method: "DELETE" }
+      );
+      if (delRes?.ok) {
+        console.log(`Deleted merged work branch '${headRef}' in ${gh.repository}.`);
+      } else if (delRes && delRes.status !== 404 && delRes.status !== 422) {
+        logWarning(
+          `Could not delete merged work branch '${headRef}' in ${gh.repository} (HTTP ${delRes.status}).`
+        );
+      }
+    } catch {
+      // Best-effort non-fatal cleanup
+    }
+  };
+
   const issueNumbers = extractLinkedIssueNumbers(pr.body || "");
   if (issueNumbers.length === 0) {
+    if (isWorkBranch && prTitle) {
+      try {
+        const { matches: matched, incomplete } = await findOpenIssuesByExactTitle(
+          gh,
+          prTitle,
+          headRef,
+          {
+            trustedAssociations: config?.branchAuthorAssociations || null,
+            disambiguateByHeadSuffix: false,
+            returnSearchMeta: true,
+          }
+        );
+        if (incomplete) {
+          logWarning(
+            `Open issue search reached pagination limit while matching merged PR #${pr.number} ("${prTitle}"); skipping exact-title auto-close to avoid ambiguity.`
+          );
+          await cleanupMergedTaskWorkBranchIfNeeded();
+          await unlockNextIfNeeded();
+          return;
+        }
+        if (matched.length === 1) {
+          const fallbackNum = matched[0].number;
+          const closeFallbackRes = await gh.rest(`/repos/${gh.repository}/issues/${fallbackNum}`, {
+            method: "PATCH",
+            body: { state: "closed", state_reason: "completed" },
+          });
+          if (closeFallbackRes.ok) {
+            console.log(
+              `Closed exact-title matched Issue #${fallbackNum} after merging PR #${pr.number}.`
+            );
+          } else {
+            logWarning(`Could not close Issue #${fallbackNum}: HTTP ${closeFallbackRes.status}.`);
+          }
+          await cleanupMergedTaskWorkBranchIfNeeded();
+          await unlockNextIfNeeded();
+          return;
+        }
+        if (matched.length > 1) {
+          logWarning(
+            `Merged PR #${pr.number} matched multiple open issues titled "${prTitle}" (${matched.map((m) => `#${m.number}`).join(", ")}); skipping auto-close to enforce 1 PR = 1 Issue.`
+          );
+          await cleanupMergedTaskWorkBranchIfNeeded();
+          await unlockNextIfNeeded();
+          return;
+        }
+      } catch (err) {
+        logWarning(
+          `Could not search open issues by title for merged PR #${pr.number}: ${err?.message || err}`
+        );
+      }
+    }
     console.log("No linked issue found in merged PR; nothing to close.");
+    await cleanupMergedTaskWorkBranchIfNeeded();
     await unlockNextIfNeeded();
     return;
   }
@@ -2081,6 +2369,7 @@ export async function runPrCloseMode(gh, event, config = null) {
     logWarning(
       `Merged PR #${pr.number} references multiple issues (${issueNumbers.map((n) => `#${n}`).join(", ")}); skipping auto-close to enforce 1 PR = 1 Issue.`
     );
+    await cleanupMergedTaskWorkBranchIfNeeded();
     await unlockNextIfNeeded();
     return;
   }
@@ -2089,22 +2378,24 @@ export async function runPrCloseMode(gh, event, config = null) {
   const issueRes = await gh.rest(`/repos/${gh.repository}/issues/${num}`);
   if (!issueRes.ok || !issueRes.data || issueRes.data.pull_request) {
     logWarning(`Could not load linked Issue #${num} (HTTP ${issueRes.status}); skipping auto-close.`);
+    await cleanupMergedTaskWorkBranchIfNeeded();
     await unlockNextIfNeeded();
     return;
   }
 
-  const prTitle = String(pr.title || "").trim();
   const issueTitle = String(issueRes.data.title || "").trim();
   if (prTitle !== issueTitle) {
     logWarning(
       `Skipping auto-close of Issue #${num}: title "${issueTitle}" does not match merged PR #${pr.number} title "${prTitle}".`
     );
+    await cleanupMergedTaskWorkBranchIfNeeded();
     await unlockNextIfNeeded();
     return;
   }
 
   if (issueRes.data.state === "closed") {
     console.log(`Linked Issue #${num} is already closed.`);
+    await cleanupMergedTaskWorkBranchIfNeeded();
     await unlockNextIfNeeded();
     return;
   }
@@ -2118,6 +2409,7 @@ export async function runPrCloseMode(gh, event, config = null) {
   } else {
     logWarning(`Could not close Issue #${num}: HTTP ${closeRes.status}.`);
   }
+  await cleanupMergedTaskWorkBranchIfNeeded();
   await unlockNextIfNeeded();
 }
 
@@ -2284,8 +2576,33 @@ export async function runPrMergeMode(gh, event, config) {
     }
 
     const releaseStem = getReleaseStem(config);
-    const syncSourceBranch = headRef === config.mainBranch ? config.mainBranch : headRef;
-    const syncSourceSha = headRef === config.mainBranch ? mainSha : headSha;
+    if (headRef.startsWith("chore/sync-")) {
+      const promoted = await promoteSyncBranchLinearlyOntoDev({
+        gh,
+        config,
+        prNumber,
+        prTitle: pr.title || "",
+        prBody: pr.body || "",
+        headRef,
+        headSha,
+      });
+      if (promoted.status === "conflict") {
+        const msg = promoted.reason || `Concurrent conflict detected while promoting '${headRef}' onto '${config.devBranch}'.`;
+        await gh.upsertBotComment(prNumber, PR_GUARD_MARKER, `⚠️ **Sync Conflict Remaining**\n\n- ${msg}`);
+        throw new ActionRuntimeError(msg);
+      }
+      if (promoted.status !== "promoted") {
+        throw new ActionRuntimeError(
+          `Zero-sync-commit linear promotion of '${headRef}' into '${config.devBranch}' could not complete (${promoted.reason || promoted.status}).`
+        );
+      }
+      setOutput("merged-sha", promoted.devSha);
+      setOutput("dev-sync-status", promoted.replayedCount === 0 ? "fast-forwarded" : "linear-replayed");
+      return;
+    }
+
+    const syncSourceBranch = config.mainBranch;
+    const syncSourceSha = mainSha;
     const syncRes = await syncBranchOntoBaseZeroCommit({
       repository: gh.repository,
       rest: gh.rest,
@@ -2299,7 +2616,7 @@ export async function runPrMergeMode(gh, event, config) {
     });
 
     if (syncRes.status === "conflict") {
-      const msg = `Line-level conflict remains between '${syncSourceBranch}' (${syncSourceSha.slice(0, 7)}) and '${config.devBranch}' at commit ${(syncRes.conflictCommitSha || "").slice(0, 7)}. Resolve overlapping lines via 'eggy sync' or a 'fix/*' PR into '${config.devBranch}'.`;
+      const msg = `Line-level conflict remains between '${syncSourceBranch}' (${syncSourceSha.slice(0, 7)}) and '${config.devBranch}' at commit ${(syncRes.conflictCommitSha || "").slice(0, 7)}. Resolve overlapping lines via 'eggy sync --resolve' or GitHub Web UI on 'chore/sync-${config.mainBranch}-*'.`;
       await gh.upsertBotComment(prNumber, PR_GUARD_MARKER, `⚠️ **Sync Conflict Remaining**\n\n- ${msg}`);
       throw new ActionRuntimeError(msg);
     }
@@ -2324,6 +2641,19 @@ export async function runPrMergeMode(gh, event, config) {
         hotfixStem: config.hotfixBranch,
       }).catch(() => []);
     }
+    if (config.dependabotMode === "branch-pool" && config.dependabotPoolBranch && syncRes.sha) {
+      await syncBranchOntoBaseZeroCommit({
+        repository: gh.repository,
+        rest: gh.rest,
+        baseBranch: config.devBranch,
+        baseSha: syncRes.sha,
+        targetBranch: config.dependabotPoolBranch,
+        protectedMainBranch: config.mainBranch,
+        releaseStem,
+        hotfixStem: config.hotfixBranch,
+        allowScopedRulesetWindow: true,
+      }).catch(() => undefined);
+    }
 
     const syncedSha = String(syncRes.sha || syncSourceSha);
     setOutput("merged-sha", syncedSha);
@@ -2339,13 +2669,15 @@ export async function runPrMergeMode(gh, event, config) {
         body: { state: "closed" },
       })
       .catch(() => undefined);
-    if (headRef.startsWith("chore/sync-")) {
+    for (const issueNum of extractLinkedIssueNumbers(pr.body || "")) {
       await gh
-        .rest(`/repos/${gh.repository}/git/refs/heads/${encodeRef(headRef)}`, {
-          method: "DELETE",
+        .rest(`/repos/${gh.repository}/issues/${issueNum}`, {
+          method: "PATCH",
+          body: { state: "closed", state_reason: "completed" },
         })
         .catch(() => undefined);
     }
+    await revalidateNextQueuedPrInAction(gh, config, config.devBranch, prNumber).catch(() => undefined);
     return;
   }
 
@@ -2566,7 +2898,11 @@ async function fetchCommitsForRelease(gh, previousTag, headSha) {
   return commits;
 }
 
-export async function runReleaseMode(gh, config, { headSha, gitRef = "", event = {} }) {
+export async function runReleaseMode(
+  gh,
+  config,
+  { headSha, gitRef = "", event = {}, oidcTagSign = null }
+) {
   if (event?.deleted || /^0+$/.test(String(headSha || ""))) {
     console.log("Ref deletion event detected; skipping release.");
     return;
@@ -2694,14 +3030,40 @@ export async function runReleaseMode(gh, config, { headSha, gitRef = "", event =
     fullNotes = [summary, changelog].filter(Boolean).join("\n\n");
   }
 
+  const desiredFloatingTags =
+    !isPrerelease && config.syncFloatingTags
+      ? [`v${target.semver.major}`, `v${target.semver.major}.${target.semver.minor}`]
+      : [];
+
   let tagVerified = false;
+  let floatingTagsAlreadySyncedViaCloud = false;
   if (!existingSameTag) {
-    const createdTag = await gh.createSignedReleaseTag(
-      target.tag,
-      headSha,
-      `Release ${target.tag}`
-    );
-    tagVerified = createdTag.verified;
+    let cloudSigned = null;
+    if (oidcTagSign) {
+      cloudSigned = await requestCloudSignedTagsViaOidc({
+        brokerUrl: oidcTagSign.brokerUrl,
+        audience: oidcTagSign.audience,
+        tag: target.tag,
+        commitSha: headSha,
+        message: `Release ${target.tag}`,
+        floatingTags: desiredFloatingTags,
+        timeoutMs: config.timeoutMs || 20_000,
+        logWarning,
+      });
+    }
+    if (cloudSigned) {
+      tagVerified = cloudSigned.verified;
+      floatingTagsAlreadySyncedViaCloud =
+        desiredFloatingTags.length > 0 &&
+        cloudSigned.floatingTags.length === desiredFloatingTags.length;
+    } else {
+      const createdTag = await gh.createSignedReleaseTag(
+        target.tag,
+        headSha,
+        `Release ${target.tag}`
+      );
+      tagVerified = createdTag.verified;
+    }
   } else {
     console.log(
       `Tag ${target.tag} already points to ${headSha}; verifying GitHub Release and floating tags.`
@@ -2754,8 +3116,25 @@ export async function runReleaseMode(gh, config, { headSha, gitRef = "", event =
   if (!isPrerelease && config.syncFloatingTags) {
     const majorTag = `v${target.semver.major}`;
     const minorTag = `v${target.semver.major}.${target.semver.minor}`;
-    await gh.syncFloatingTag(majorTag, headSha, target.tag);
-    await gh.syncFloatingTag(minorTag, headSha, target.tag);
+    if (!floatingTagsAlreadySyncedViaCloud) {
+      let syncedCloud = null;
+      if (oidcTagSign && existingSameTag) {
+        syncedCloud = await requestCloudSignedTagsViaOidc({
+          brokerUrl: oidcTagSign.brokerUrl,
+          audience: oidcTagSign.audience,
+          tag: target.tag,
+          commitSha: headSha,
+          message: `Release ${target.tag}`,
+          floatingTags: [majorTag, minorTag],
+          timeoutMs: config.timeoutMs || 20_000,
+          logWarning,
+        });
+      }
+      if (!syncedCloud) {
+        await gh.syncFloatingTag(majorTag, headSha, target.tag);
+        await gh.syncFloatingTag(minorTag, headSha, target.tag);
+      }
+    }
     setOutput("major-tag", majorTag);
     setOutput("minor-tag", minorTag);
     console.log(`Synced signed floating tags ${majorTag} and ${minorTag} -> ${headSha}`);
@@ -2868,55 +3247,475 @@ async function syncBranchesAfterReleaseInAction(
       return;
     }
 
-    // Tier 3 (True line-level HTTP 409 conflict): open a Draft conflict-alert PR without auto-merging any `chore: sync` commit
+    // Tier 3 (True line-level HTTP 409 conflict): open one unified idempotent `chore/sync-<main>-<tag>` Issue + Branch + Draft PR
     if (syncRes.status === "conflict") {
-      const [repoOwner = ""] = String(gh.repository || "").split("/");
-      const existingSyncPrs = await gh.rest(
-        `/repos/${gh.repository}/pulls?state=open&head=${encodeURIComponent(`${repoOwner}:${config.mainBranch}`)}&base=${encodeURIComponent(config.devBranch)}&per_page=5`
-      );
-      let syncPrNumber =
-        existingSyncPrs.ok &&
-        Array.isArray(existingSyncPrs.data) &&
-        typeof existingSyncPrs.data[0]?.number === "number"
-          ? existingSyncPrs.data[0].number
-          : null;
-
-      const syncTitle = `fix: resolve ${tag} conflict on ${config.devBranch}`;
-      if (syncPrNumber === null) {
-        const createdPr = await gh.rest(`/repos/${gh.repository}/pulls`, {
-          method: "POST",
-          body: {
-            title: syncTitle,
-            head: config.mainBranch,
-            base: config.devBranch,
-            draft: true,
-            body: [
-              `Release ${formatInlineCode(tag)} (${formatInlineCode(mainSha.slice(0, 7))}) modified lines that overlap with unreleased commit ${formatInlineCode((syncRes.conflictCommitSha || "").slice(0, 7))} on ${formatInlineCode(config.devBranch)}.`,
-              "",
-              `- Resolve the overlapping lines on a \`fix/*\` branch targeting ${formatInlineCode(config.devBranch)} so ${formatInlineCode(config.devBranch)} stays 100% linear with zero synthetic sync commits.`,
-            ].join("\n"),
-          },
-        });
-        if (createdPr.ok && typeof createdPr.data?.number === "number") {
-          syncPrNumber = createdPr.data.number;
-        }
-      }
-
-      if (syncPrNumber !== null) {
+      const tier3 = await ensureTier3SyncBranchIssueAndPr({
+        repository: gh.repository,
+        rest: gh.rest,
+        mainBranch: config.mainBranch,
+        devBranch: config.devBranch,
+        mainSha,
+        tag,
+        conflictCommitSha: syncRes.conflictCommitSha,
+        prefixTipSha: syncRes.prefixTipSha,
+        baseDevSha: syncRes.baseTargetSha,
+        remainingCommits: syncRes.remainingCommitShas,
+        upsertBotComment: (num, marker, body) => gh.upsertBotComment(num, marker, body),
+      });
+      if (tier3.prNumber !== null) {
         setOutput("dev-sync-status", "conflict-pr-opened");
-        await gh.upsertBotComment(
-          syncPrNumber,
-          PR_GUARD_MARKER,
-          [
-            `⚠️ **Line-Level Conflict Detected (${formatInlineCode(config.mainBranch)} ${formatInlineCode(tag)} → ${formatInlineCode(config.devBranch)})**`,
-            "",
-            `- Release ${formatInlineCode(tag)} (${formatInlineCode(mainSha.slice(0, 7))}) has overlapping line edits with unreleased commit ${formatInlineCode((syncRes.conflictCommitSha || "").slice(0, 7))} on ${formatInlineCode(config.devBranch)}.`,
-            `- Resolve the conflict via \`eggy sync\` / \`eggy push\` so ${formatInlineCode(config.devBranch)} preserves 100% linear history without extra sync commits.`,
-          ].join("\n")
-        );
       }
     }
   } catch (err) {
     logWarning(`Post-release sync of '${config.mainBranch}' into '${config.devBranch}' skipped: ${err?.message || err}`);
   }
+}
+
+export async function ensureTier3SyncBranchIssueAndPr({
+  repository,
+  rest,
+  mainBranch,
+  devBranch,
+  mainSha,
+  tag,
+  conflictCommitSha,
+  prefixTipSha,
+  baseDevSha,
+  remainingCommits,
+  upsertBotComment,
+}) {
+  const [rawOwner = "", rawRepo = ""] = String(repository || "").split("/");
+  const tagSlug =
+    String(tag || "latest")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "latest";
+  const syncBranch = `chore/sync-${mainBranch}-${tagSlug}`;
+  const syncTitle = `chore: sync ${mainBranch} ${tag}`;
+  if (!rawOwner || !rawRepo) {
+    return { syncBranch, effectiveHead: syncBranch, issueNumber: null, prNumber: null };
+  }
+  const repoBase = `/repos/${encodeURIComponent(rawOwner)}/${encodeURIComponent(rawRepo)}`;
+  const seedSha = String(prefixTipSha || mainSha || "").trim();
+  const conflictShort = String(conflictCommitSha || "").slice(0, 7);
+
+  const openPrsRes = await rest(
+    `${repoBase}/pulls?state=open&base=${encodeURIComponent(devBranch)}&per_page=50`
+  );
+  const sameRepoOpenPrs =
+    openPrsRes.ok && Array.isArray(openPrsRes.data)
+      ? openPrsRes.data.filter((p) => {
+          const full = typeof p?.head?.repo?.full_name === "string" ? p.head.repo.full_name : "";
+          return !full || full.toLowerCase() === String(repository).toLowerCase();
+        })
+      : [];
+
+  const existingSyncPr =
+    sameRepoOpenPrs.find((p) => String(p?.head?.ref ?? "").trim() === syncBranch) ??
+    sameRepoOpenPrs.find((p) => String(p?.head?.ref ?? "").trim() === mainBranch);
+
+  let issueNumber = null;
+  const openIssuesRes = await rest(`${repoBase}/issues?state=open&per_page=100`);
+  if (openIssuesRes.ok && Array.isArray(openIssuesRes.data)) {
+    const matched = openIssuesRes.data.find(
+      (it) =>
+        !it?.pull_request &&
+        typeof it?.number === "number" &&
+        typeof it?.title === "string" &&
+        it.title.trim().toLowerCase() === syncTitle.toLowerCase()
+    );
+    if (matched) issueNumber = matched.number;
+  }
+
+  const summaryLine = `Release ${formatInlineCode(tag)} (${formatInlineCode(String(mainSha).slice(0, 7))}) modified lines that overlap with unreleased commit ${formatInlineCode(conflictShort || "unknown")} on ${formatInlineCode(devBranch)}.`;
+
+  if (issueNumber === null) {
+    const createdIssue = await rest(`${repoBase}/issues`, {
+      method: "POST",
+      body: {
+        title: syncTitle,
+        body: [
+          summaryLine,
+          "",
+          `- Run \`eggy sync --resolve\` locally (or resolve conflicts in GitHub UI on \`${syncBranch}\`) and run \`eggy push\` / \`/sync-dev\` to promote linearly onto \`${devBranch}\` with 0 synthetic sync commits.`,
+        ].join("\n"),
+      },
+    });
+    if (createdIssue.ok && typeof createdIssue.data?.number === "number") {
+      issueNumber = createdIssue.data.number;
+    }
+  }
+
+  let effectiveHead = syncBranch;
+  if (existingSyncPr && typeof existingSyncPr.head?.ref === "string" && existingSyncPr.head.ref.trim()) {
+    effectiveHead = existingSyncPr.head.ref.trim();
+  } else {
+    const refCheck = await rest(`${repoBase}/git/ref/heads/${encodeRef(syncBranch)}`);
+    if (!refCheck.ok && seedSha) {
+      const createdRef = await rest(`${repoBase}/git/refs`, {
+        method: "POST",
+        body: { ref: `refs/heads/${syncBranch}`, sha: seedSha },
+      });
+      if (!createdRef.ok && createdRef.status !== 422) {
+        effectiveHead = mainBranch;
+      }
+    }
+  }
+
+  const metaComment = encodeTier3SyncMetaComment({
+    mainSha,
+    ...(seedSha ? { prefixTipSha: seedSha } : {}),
+    ...(baseDevSha ? { baseDevSha } : {}),
+    ...(conflictCommitSha ? { conflictCommitSha } : {}),
+    tag,
+    ...(Array.isArray(remainingCommits) && remainingCommits.length > 0 ? { remainingCommits } : {}),
+  });
+
+  const prBodyParts = [];
+  if (issueNumber !== null) prBodyParts.push(`issues:\n- ${syncTitle} (#${issueNumber})`);
+  prBodyParts.push(summaryLine);
+  prBodyParts.push(
+    `- Resolve overlapping lines via \`eggy sync --resolve\` locally (or GitHub Web UI "Resolve conflicts" on ${formatInlineCode(effectiveHead)}), then run \`eggy push\` or comment \`/sync-dev\` to linearly promote onto ${formatInlineCode(devBranch)} with zero synthetic \`chore: sync\` commits.`
+  );
+  if (metaComment) prBodyParts.push(metaComment);
+  const prBody = prBodyParts.join("\n\n");
+
+  let prNumber = existingSyncPr && typeof existingSyncPr.number === "number" ? existingSyncPr.number : null;
+  if (prNumber === null) {
+    const createdPr = await rest(`${repoBase}/pulls`, {
+      method: "POST",
+      body: {
+        title: syncTitle,
+        head: effectiveHead,
+        base: devBranch,
+        draft: true,
+        body: prBody,
+      },
+    });
+    if (createdPr.ok && typeof createdPr.data?.number === "number") {
+      prNumber = createdPr.data.number;
+    } else if (createdPr.status === 422) {
+      const retryOpen = await rest(
+        `${repoBase}/pulls?state=open&head=${encodeURIComponent(`${rawOwner}:${effectiveHead}`)}&base=${encodeURIComponent(devBranch)}&per_page=5`
+      );
+      if (retryOpen.ok && Array.isArray(retryOpen.data) && typeof retryOpen.data[0]?.number === "number") {
+        prNumber = retryOpen.data[0].number;
+      }
+    }
+  } else {
+    await rest(`${repoBase}/pulls/${prNumber}`, {
+      method: "PATCH",
+      body: { title: syncTitle, body: prBody },
+    }).catch(() => undefined);
+  }
+
+  if (prNumber !== null && upsertBotComment) {
+    await upsertBotComment(
+      prNumber,
+      PR_GUARD_MARKER,
+      [
+        `⚠️ **Line-Level Conflict Detected (${formatInlineCode(mainBranch)} ${formatInlineCode(tag)} → ${formatInlineCode(devBranch)})**`,
+        "",
+        `- ${summaryLine}`,
+        `- Run \`eggy sync --resolve\` locally (or use GitHub "Resolve conflicts" on ${formatInlineCode(effectiveHead)}), then run \`eggy push\` or comment \`/sync-dev\` so ${formatInlineCode(devBranch)} preserves 100% linear GitHub-Verified history with zero synthetic sync commits.`,
+      ].join("\n")
+    ).catch(() => undefined);
+  }
+
+  return { syncBranch, effectiveHead, issueNumber, prNumber };
+}
+
+export async function promoteSyncBranchLinearlyOntoDev({
+  gh,
+  config,
+  prNumber,
+  prBody,
+  headRef,
+  headSha,
+  pollDelayMs = 250,
+}) {
+  const [rawOwner = "", rawRepo = ""] = String(gh.repository || "").split("/");
+  if (!rawOwner || !rawRepo) return { status: "skipped", reason: "Invalid repository identifier." };
+  const repoBase = `/repos/${encodeURIComponent(rawOwner)}/${encodeURIComponent(rawRepo)}`;
+  const releaseStem = getReleaseStem(config);
+
+  const mainRefRes = await gh.rest(`${repoBase}/git/ref/heads/${encodeRef(config.mainBranch)}`);
+  const mainSha =
+    mainRefRes.ok && typeof mainRefRes.data?.object?.sha === "string"
+      ? mainRefRes.data.object.sha.trim()
+      : "";
+  if (!mainSha) return { status: "skipped", reason: `Could not resolve '${config.mainBranch}' SHA.` };
+
+  const readDevSha = async () => {
+    const devRes = await gh.rest(`${repoBase}/git/ref/heads/${encodeRef(config.devBranch)}`);
+    return devRes.ok && typeof devRes.data?.object?.sha === "string"
+      ? devRes.data.object.sha.trim()
+      : "";
+  };
+  const initialDevSha = await readDevSha();
+  if (!initialDevSha) return { status: "skipped", reason: `Could not resolve '${config.devBranch}' SHA.` };
+
+  const meta = parseTier3SyncMetaComment(prBody);
+
+  const cmpMainToHead = await gh.rest(
+    `${repoBase}/compare/${encodeURIComponent(mainSha)}...${encodeURIComponent(headSha)}`
+  );
+  if (!cmpMainToHead.ok) {
+    return { status: "skipped", reason: `Failed to compare '${config.mainBranch}' and '${headRef}'.` };
+  }
+  if (Number(cmpMainToHead.data?.behind_by ?? -1) !== 0) {
+    return {
+      status: "blocked",
+      reason: `Sync branch '${headRef}' (${headSha.slice(0, 7)}) does not contain latest '${config.mainBranch}' (${mainSha.slice(0, 7)}).`,
+    };
+  }
+
+  const readCommitTreeSha = async (commitSha) => {
+    const res = await gh.rest(`${repoBase}/git/commits/${encodeURIComponent(commitSha)}`);
+    if (!res.ok || !res.data) return "";
+    if (typeof res.data.tree?.sha === "string" && res.data.tree.sha.trim()) return res.data.tree.sha.trim();
+    if (typeof res.data.commit?.tree?.sha === "string" && res.data.commit.tree.sha.trim()) {
+      return res.data.commit.tree.sha.trim();
+    }
+    return "";
+  };
+
+  const mainTreeSha = await readCommitTreeSha(mainSha);
+  const headTreeSha = headSha === mainSha ? mainTreeSha : await readCommitTreeSha(headSha);
+  const headCommits = Array.isArray(cmpMainToHead.data?.commits) ? cmpMainToHead.data.commits : [];
+
+  let verifiedSyncTipSha = mainSha;
+  let replayedCount = 0;
+
+  if (headSha === mainSha || (mainTreeSha && headTreeSha && mainTreeSha === headTreeSha)) {
+    verifiedSyncTipSha = mainSha;
+    replayedCount = 0;
+  } else {
+    const hasTwoParentMerge = headCommits.some((c) => Array.isArray(c.parents) && c.parents.length > 1);
+    if (!hasTwoParentMerge && headCommits.length > 0) {
+      let curTip = mainSha;
+      let curTree = mainTreeSha;
+      for (const entry of headCommits) {
+        const entrySha = typeof entry?.sha === "string" ? entry.sha.trim() : "";
+        if (!entrySha) continue;
+        const entryTree =
+          typeof entry.commit?.tree?.sha === "string" && entry.commit.tree.sha.trim()
+            ? entry.commit.tree.sha.trim()
+            : await readCommitTreeSha(entrySha);
+        if (!entryTree) {
+          return { status: "skipped", reason: `Could not resolve tree SHA for ${entrySha.slice(0, 7)}.` };
+        }
+        if (curTree && entryTree === curTree) continue;
+        const msg = buildReplayedCommitMessage(entry.commit?.message, entry.commit?.author);
+        const minted = await gh.rest(`${repoBase}/git/commits`, {
+          method: "POST",
+          body: { message: msg, tree: entryTree, parents: [curTip] },
+        });
+        if (!minted.ok || typeof minted.data?.sha !== "string" || !minted.data.sha.trim()) {
+          return { status: "skipped", reason: `Failed to mint verified commit for ${entrySha.slice(0, 7)}.` };
+        }
+        curTip = minted.data.sha.trim();
+        curTree = entryTree;
+        replayedCount += 1;
+      }
+      verifiedSyncTipSha = curTip;
+    } else {
+      if (!headTreeSha) {
+        return { status: "skipped", reason: `Could not resolve tree SHA for '${headRef}' HEAD.` };
+      }
+      const refDevForCanonical = meta?.baseDevSha || initialDevSha;
+      const devCmp = await gh.rest(
+        `${repoBase}/compare/${encodeURIComponent(mainSha)}...${encodeURIComponent(refDevForCanonical)}`
+      );
+      const unreleasedDevCommits =
+        devCmp.ok && Array.isArray(devCmp.data?.commits)
+          ? devCmp.data.commits.map((c) => ({
+              sha: typeof c?.sha === "string" ? c.sha.trim() : "",
+              message: typeof c?.commit?.message === "string" ? c.commit.message : "",
+              author: c?.commit?.author ?? null,
+            }))
+          : [];
+      const picked = selectCanonicalWebUiResolvedCommitMessage(unreleasedDevCommits);
+      const msg = buildReplayedCommitMessage(picked.message, picked.author);
+      const minted = await gh.rest(`${repoBase}/git/commits`, {
+        method: "POST",
+        body: { message: msg, tree: headTreeSha, parents: [mainSha] },
+      });
+      if (!minted.ok || typeof minted.data?.sha !== "string" || !minted.data.sha.trim()) {
+        return { status: "skipped", reason: "Failed to mint verified commit from Web UI conflict merge." };
+      }
+      verifiedSyncTipSha = minted.data.sha.trim();
+      replayedCount = 1;
+    }
+  }
+
+  const liveDevSha = await readDevSha();
+  let finalDevSha = verifiedSyncTipSha;
+  if (meta?.baseDevSha && liveDevSha && liveDevSha !== meta.baseDevSha) {
+    const driftCmp = await gh.rest(
+      `${repoBase}/compare/${encodeURIComponent(meta.baseDevSha)}...${encodeURIComponent(liveDevSha)}`
+    );
+    if (!driftCmp.ok) {
+      return { status: "skipped", reason: `Failed to inspect concurrent drift on '${config.devBranch}'.` };
+    }
+    const driftCommits = Array.isArray(driftCmp.data?.commits) ? driftCmp.data.commits : [];
+    if (Number(driftCmp.data?.ahead_by ?? 0) > 0 && driftCommits.length > 0) {
+      const scratchBranch = `__eggy-sync-tmp-${Date.now().toString(36)}-${randomShortNonce()}`;
+      const createdScratch = await gh.rest(`${repoBase}/git/refs`, {
+        method: "POST",
+        body: { ref: `refs/heads/${scratchBranch}`, sha: verifiedSyncTipSha },
+      });
+      if (!createdScratch.ok) return { status: "skipped", reason: "Failed to create temporary drift-replay ref." };
+      let curTip = verifiedSyncTipSha;
+      let curTree = await readCommitTreeSha(verifiedSyncTipSha);
+      try {
+        for (const dEntry of driftCommits) {
+          const dSha = typeof dEntry?.sha === "string" ? dEntry.sha.trim() : "";
+          if (!dSha) continue;
+          const mergeStep = await gh.rest(`${repoBase}/merges`, {
+            method: "POST",
+            body: { base: scratchBranch, head: dSha, commit_message: "eggy: replay concurrent dev drift" },
+          });
+          if (mergeStep.status === 204) continue;
+          if (mergeStep.status === 409) {
+            return {
+              status: "conflict",
+              reason: `Concurrent commit ${dSha.slice(0, 7)} on '${config.devBranch}' conflicts with '${headRef}'.`,
+            };
+          }
+          if (!mergeStep.ok) return { status: "skipped", reason: `Failed to replay drift commit ${dSha.slice(0, 7)}.` };
+          let mergedTree =
+            typeof mergeStep.data?.commit?.tree?.sha === "string"
+              ? mergeStep.data.commit.tree.sha.trim()
+              : typeof mergeStep.data?.tree?.sha === "string"
+                ? mergeStep.data.tree.sha.trim()
+                : "";
+          if (!mergedTree && typeof mergeStep.data?.sha === "string" && mergeStep.data.sha) {
+            mergedTree = await readCommitTreeSha(mergeStep.data.sha.trim());
+          }
+          if (!mergedTree) return { status: "skipped", reason: "Could not resolve merged tree SHA during drift replay." };
+          if (curTree && mergedTree === curTree) continue;
+          const dMsg = buildReplayedCommitMessage(dEntry.commit?.message, dEntry.commit?.author);
+          const minted = await gh.rest(`${repoBase}/git/commits`, {
+            method: "POST",
+            body: { message: dMsg, tree: mergedTree, parents: [curTip] },
+          });
+          if (!minted.ok || typeof minted.data?.sha !== "string" || !minted.data.sha.trim()) {
+            return { status: "skipped", reason: `Failed to mint drift commit ${dSha.slice(0, 7)}.` };
+          }
+          curTip = minted.data.sha.trim();
+          curTree = mergedTree;
+          replayedCount += 1;
+        }
+      } finally {
+        await gh
+          .rest(`${repoBase}/git/refs/heads/${encodeRef(scratchBranch)}`, { method: "DELETE" })
+          .catch(() => undefined);
+      }
+      finalDevSha = curTip;
+    }
+  }
+
+  if (headRef.startsWith("chore/sync-") && replayedCount > 0 && headSha !== verifiedSyncTipSha) {
+    await gh
+      .rest(`${repoBase}/git/refs/heads/${encodeRef(headRef)}`, {
+        method: "PATCH",
+        body: { sha: verifiedSyncTipSha, force: true },
+      })
+      .catch(() => undefined);
+    for (let p = 0; p < 3; p += 1) {
+      const prCheck = await gh.rest(`${repoBase}/pulls/${prNumber}`);
+      if (prCheck.ok && String(prCheck.data?.head?.sha ?? "").trim() === verifiedSyncTipSha) break;
+      if (pollDelayMs > 0) await new Promise((r) => setTimeout(r, pollDelayMs));
+    }
+  }
+
+  const casDevNow = await readDevSha();
+  if (casDevNow && liveDevSha && casDevNow !== liveDevSha) {
+    return { status: "skipped", reason: `Concurrent update detected on '${config.devBranch}' during CAS check.` };
+  }
+
+  const devUpdated = await patchBranchRefWithScopedRulesetWindow({
+    repoBase,
+    rest: gh.rest,
+    targetBranch: config.devBranch,
+    nextSha: finalDevSha,
+    force: true,
+    protectedMainBranch: config.mainBranch,
+    releaseStem,
+    hotfixStem: config.hotfixBranch,
+    allowScopedRulesetWindow: true,
+  });
+  if (!devUpdated) {
+    return { status: "skipped", reason: `Failed to update '${config.devBranch}' ref to ${finalDevSha.slice(0, 7)}.` };
+  }
+
+  let prStillOpen = true;
+  for (let p = 0; p < (replayedCount > 0 ? 3 : 1); p += 1) {
+    const prState = await gh.rest(`${repoBase}/pulls/${prNumber}`);
+    if (prState.ok && (prState.data?.merged === true || prState.data?.state === "closed")) {
+      prStillOpen = false;
+      break;
+    }
+    if (replayedCount > 0 && pollDelayMs > 0 && p < 2) {
+      await new Promise((r) => setTimeout(r, pollDelayMs));
+    }
+  }
+  if (prStillOpen) {
+    await gh.rest(`${repoBase}/pulls/${prNumber}`, { method: "PATCH", body: { state: "closed" } }).catch(() => undefined);
+  }
+
+  for (const issueNum of extractLinkedIssueNumbers(prBody || "")) {
+    await gh
+      .rest(`${repoBase}/issues/${issueNum}`, {
+        method: "PATCH",
+        body: { state: "closed", state_reason: "completed" },
+      })
+      .catch(() => undefined);
+  }
+
+  if (headRef.startsWith("chore/sync-")) {
+    await gh.rest(`${repoBase}/git/refs/heads/${encodeRef(headRef)}`, { method: "DELETE" }).catch(() => undefined);
+  }
+
+  const cascaded = await cascadeReplayOpenWorkBranchesOntoBase({
+    repository: gh.repository,
+    rest: gh.rest,
+    devBranch: config.devBranch,
+    newDevSha: finalDevSha,
+    protectedMainBranch: config.mainBranch,
+    releaseStem,
+    hotfixStem: config.hotfixBranch,
+  }).catch(() => []);
+
+  if (config.dependabotMode === "branch-pool" && config.dependabotPoolBranch) {
+    await syncBranchOntoBaseZeroCommit({
+      repository: gh.repository,
+      rest: gh.rest,
+      baseBranch: config.devBranch,
+      baseSha: finalDevSha,
+      targetBranch: config.dependabotPoolBranch,
+      protectedMainBranch: config.mainBranch,
+      releaseStem,
+      hotfixStem: config.hotfixBranch,
+      allowScopedRulesetWindow: true,
+    }).catch(() => undefined);
+  }
+
+  const receiptSummary =
+    replayedCount === 0
+      ? `Aligned ${formatInlineCode(config.devBranch)} directly to ${formatInlineCode(config.mainBranch)} (${formatInlineCode(finalDevSha.slice(0, 7))}) with 0 remaining unreleased commits — 0 diff, 0 synthetic sync commits.`
+      : `Promoted ${replayedCount} GitHub-Verified linear commit(s) onto ${formatInlineCode(config.mainBranch)} (${formatInlineCode(finalDevSha.slice(0, 7))}, cascaded open PRs: ${cascaded.length}) — 100% commit-hash parity with zero synthetic \`chore: sync\` commits.`;
+
+  await gh
+    .upsertBotComment(
+      prNumber,
+      PR_GUARD_MARKER,
+      `🔄 **Synced ${formatInlineCode(config.mainBranch)} into ${formatInlineCode(config.devBranch)}**\n\n- ${receiptSummary}`
+    )
+    .catch(() => undefined);
+
+  await revalidateNextQueuedPrInAction(gh, config, config.devBranch, prNumber).catch(() => undefined);
+
+  return { status: "promoted", devSha: finalDevSha, replayedCount };
 }
