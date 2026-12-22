@@ -2590,3 +2590,22 @@ test("clampPreReleaseDevGitopsConfig rejects unclaimed eggysh-rc[bot] while trus
     assert.equal(devActors.has(bot), true, `expected ${bot} to remain trusted`);
   }
 });
+
+test("resolveEggyDocsOrigin and buildEggyDocsUrl map all 4 broker stages to docs.eggy.sh environments", async () => {
+  const { EGGY_DOCS_DOMAINS, resolveEggyDocsOrigin, buildEggyDocsUrl } = await import("../action/oidc.mjs");
+  assert.deepEqual(EGGY_DOCS_DOMAINS, {
+    production: "docs.eggy.sh",
+    staging: "docs-stg.eggy.sh",
+    hotfix: "docs-hot.eggy.sh",
+    development: "docs-dev.eggy.sh",
+  });
+  assert.equal(resolveEggyDocsOrigin("https://api.eggy.sh"), "https://docs.eggy.sh");
+  assert.equal(resolveEggyDocsOrigin("https://api-stg.eggy.sh"), "https://docs-stg.eggy.sh");
+  assert.equal(resolveEggyDocsOrigin("https://api-hot.eggy.sh"), "https://docs-hot.eggy.sh");
+  assert.equal(resolveEggyDocsOrigin("https://api-dev.eggy.sh"), "https://docs-dev.eggy.sh");
+  assert.equal(
+    buildEggyDocsUrl("/cli/deps#promote", "https://api-stg.eggy.sh"),
+    "https://docs-stg.eggy.sh/cli/deps#promote"
+  );
+  assert.equal(buildEggyDocsUrl("/guides/gitops", "https://api.eggy.sh"), "https://docs.eggy.sh/guides/gitops");
+});

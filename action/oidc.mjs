@@ -8,6 +8,52 @@ import {
 
 export const DEFAULT_BROKER_URL = "https://api.eggy.sh";
 export const OIDC_USER_AGENT = "eggy-app/1";
+export const EGGY_DOCS_DOMAINS = Object.freeze({
+  production: "docs.eggy.sh",
+  staging: "docs-stg.eggy.sh",
+  hotfix: "docs-hot.eggy.sh",
+  development: "docs-dev.eggy.sh",
+});
+
+export function resolveEggyDocsOrigin(brokerUrlOrRef = DEFAULT_BROKER_URL) {
+  const raw = String(brokerUrlOrRef ?? "").trim().toLowerCase();
+  if (!raw) return `https://${EGGY_DOCS_DOMAINS.production}`;
+  if (raw === "hot" || raw === "hotfix" || raw.startsWith("hotfix/")) {
+    return `https://${EGGY_DOCS_DOMAINS.hotfix}`;
+  }
+  if (raw === "stg" || raw === "staging" || raw.startsWith("release/")) {
+    return `https://${EGGY_DOCS_DOMAINS.staging}`;
+  }
+  if (raw === "dev" || raw === "development") {
+    return `https://${EGGY_DOCS_DOMAINS.development}`;
+  }
+  let host = raw;
+  if (raw.startsWith("http://") || raw.startsWith("https://")) {
+    try {
+      host = new URL(raw).hostname.toLowerCase();
+    } catch {
+      host = raw;
+    }
+  }
+  if (host === "api-hot.eggy.sh" || host === "hot.eggy.sh" || host === EGGY_DOCS_DOMAINS.hotfix || host.includes("-hot.") || host.startsWith("hot.")) {
+    return `https://${EGGY_DOCS_DOMAINS.hotfix}`;
+  }
+  if (host === "api-stg.eggy.sh" || host === "stg.eggy.sh" || host === EGGY_DOCS_DOMAINS.staging || host.includes("-stg.") || host.startsWith("stg.")) {
+    return `https://${EGGY_DOCS_DOMAINS.staging}`;
+  }
+  if (host === "api-dev.eggy.sh" || host === "dev.eggy.sh" || host === EGGY_DOCS_DOMAINS.development || host.includes("-dev.") || host.startsWith("dev.")) {
+    return `https://${EGGY_DOCS_DOMAINS.development}`;
+  }
+  return `https://${EGGY_DOCS_DOMAINS.production}`;
+}
+
+export function buildEggyDocsUrl(pathAndHash = "/", brokerUrlOrRef = DEFAULT_BROKER_URL) {
+  const origin = resolveEggyDocsOrigin(brokerUrlOrRef);
+  const raw = String(pathAndHash ?? "").trim();
+  if (!raw || raw === "/") return origin;
+  if (raw.startsWith("#")) return `${origin}/${raw}`;
+  return `${origin}${raw.startsWith("/") ? raw : `/${raw}`}`;
+}
 
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const TOKEN_REGEX = /^[\x21-\x7e]{20,4096}$/;

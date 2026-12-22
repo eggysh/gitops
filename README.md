@@ -9,6 +9,14 @@ Unified, zero-runtime-dependency **Node 24** GitHub Marketplace Action implement
 - **3-Tier Zero-Sync-Commit & Bot-Only Dependabot Pool**: Keeps `dev` and `main` at zero diff without synthetic merge commits, cascade-replays open work PRs, auto-retargets Dependabot Security PRs onto `chore/dependabot` (only when `.github/eggy.json` sets `dependabotMode: "branch-pool"` and the pool branch exists; otherwise they fall back to `dev`), parks major bumps as Drafts, and enforces bot-aware `devQueueLock`.
 - **Self-Hosted GHES Support (`trusted-api-host`)**: Private IP literals, `.internal`/`.local` hostnames, and known DNS-rebinding service suffixes are rejected by default for `GITHUB_API_URL`, `GITHUB_GRAPHQL_URL`, and `GITHUB_SERVER_URL` (checks validate URL hostnames and IP literals directly and do not resolve arbitrary DNS answers). For self-hosted GitHub Enterprise Server deployments on private IP literals or internal hostnames, pass the exact hostname or IP literal via the optional `trusted-api-host` input (e.g. `trusted-api-host: github.internal`); it is persisted via job state so post-job OIDC token revocation works identically.
 
+## Documentation
+
+- [Eggy Documentation (`docs.eggy.sh`)](https://docs.eggy.sh) — Interactive 3-pane documentation UI across all stages (`docs.eggy.sh`, `docs-stg.eggy.sh`, `docs-hot.eggy.sh`, `docs-dev.eggy.sh`).
+- [Eggy GitOps Marketplace Action Guide](https://docs.eggy.sh/guides/gitops)
+- [3-Tier Zero-Sync-Commit GitFlow](https://docs.eggy.sh/guides/gitflow)
+- [Zero-PAT OIDC Security & Cloud Tag Signing](https://docs.eggy.sh/guides/security-oidc)
+- [4-Stage Distribution](https://docs.eggy.sh/guides/distribution)
+
 ## Verification
 
 ```sh
