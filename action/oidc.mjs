@@ -284,3 +284,93 @@ export async function mintInstallationTokenViaOidc({
 
   return minted;
 }
+
+export async function requestCloudSignedTagsViaOidc({
+  brokerUrl,
+  audience,
+  tag,
+  commitSha,
+  message = "",
+  floatingTags = [],
+  timeoutMs = 20_000,
+  env = process.env,
+  logWarning,
+}) {
+  const requestUrl = env.ACTIONS_ID_TOKEN_REQUEST_URL;
+  const requestToken = env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+  if (!requestUrl || !requestToken) {
+    return null;
+  }
+
+  const brokerOrigin = normalizeBrokerUrl(brokerUrl || DEFAULT_BROKER_URL);
+  const resolvedAudience = validateAudience(audience || brokerOrigin);
+
+  let oidcRes;
+  try {
+    oidcRes = await fetch(buildOidcRequestUrl(requestUrl, resolvedAudience), {
+      headers: { Authorization: `bearer ${requestToken}`, "User-Agent": OIDC_USER_AGENT },
+      redirect: "error",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err) {
+    logWarning?.(`Cloud tag signing OIDC token request failed; falling back (${err?.message || err}).`);
+    return null;
+  }
+  if (!oidcRes.ok) {
+    logWarning?.(`Cloud tag signing OIDC endpoint returned HTTP ${oidcRes.status}; falling back.`);
+    return null;
+  }
+  const oidcData = await readJsonSafe(oidcRes);
+  const oidcJwt = typeof oidcData?.value === "string" ? oidcData.value : "";
+  if (
+    oidcJwt.length > 8192 ||
+    !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(oidcJwt)
+  ) {
+    return null;
+  }
+  console.log(`::add-mask::${oidcJwt}`);
+
+  let signRes;
+  try {
+    signRes = await fetch(new URL("/api/tag-sign", brokerOrigin), {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${oidcJwt}`,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        "User-Agent": OIDC_USER_AGENT,
+      },
+      body: JSON.stringify({
+        tag,
+        commit_sha: commitSha,
+        ...(message ? { message } : {}),
+        ...(Array.isArray(floatingTags) && floatingTags.length > 0
+          ? { floating_tags: floatingTags }
+          : {}),
+      }),
+      redirect: "error",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err) {
+    logWarning?.(`Cloud tag signing broker unreachable (${err?.message || err}); falling back.`);
+    return null;
+  }
+
+  const data = await readJsonSafe(signRes);
+  if (signRes.status === 404 || signRes.status === 503) {
+    return null;
+  }
+  if (!signRes.ok) {
+    const reason = typeof data?.error === "string" ? data.error : `HTTP ${signRes.status}`;
+    logWarning?.(`Cloud tag signing broker declined request (${reason}); falling back.`);
+    return null;
+  }
+  if (typeof data?.tag_sha !== "string" || !/^[0-9a-f]{40}$/i.test(data.tag_sha)) {
+    return null;
+  }
+  return {
+    tagSha: data.tag_sha,
+    verified: Boolean(data.verified),
+    floatingTags: Array.isArray(data.floating_tags) ? data.floating_tags : [],
+  };
+}

@@ -138,6 +138,28 @@ if (existsSync(workflowsDir)) {
   }
 }
 
+const actionYmlFull = join(ROOT_DIR, "action.yml");
+if (!existsSync(actionYmlFull)) {
+  fail("Missing required GitHub Marketplace action.yml.");
+} else {
+  const actionTxt = readFileSync(actionYmlFull, "utf8");
+  const descMatch = /^description:\s*["']?(.+?)["']?\s*$/m.exec(actionTxt);
+  if (!descMatch || !descMatch[1].trim() || descMatch[1].trim().length > 125) {
+    fail("action.yml description must be non-empty and <= 125 characters for GitHub Marketplace.");
+  } else if (descMatch[1].includes("&")) {
+    fail("action.yml description should avoid '&' (GitHub Marketplace strips '&' in catalog metadata); use 'and'.");
+  }
+  if (!/^name:\s*["']?Eggysh GitOps["']?\s*$/m.test(actionTxt)) {
+    fail('action.yml must declare name: "Eggysh GitOps".');
+  }
+  if (!/^author:\s*["']?Eggysh["']?\s*$/m.test(actionTxt)) {
+    fail('action.yml must declare author: "Eggysh".');
+  }
+  if (!/^\s+using:\s*["']?node24["']?\s*$/m.test(actionTxt)) {
+    fail('action.yml runs.using must target "node24".');
+  }
+}
+
 if (errors.length > 0) {
   console.error("GitHub & Production Readiness verification failed:");
   for (const err of errors) {

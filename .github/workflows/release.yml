@@ -31,12 +31,54 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      id-token: write
+      attestations: write
+    outputs:
+      version: ${{ steps.gitops.outputs.version }}
+      tag: ${{ steps.gitops.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./
+      - id: gitops
+        uses: ./
         with:
           mode: release
-          use-oidc: "false"
+          use-oidc: "true"
           github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build release archive
+        if: steps.gitops.outputs.tag != ''
+        id: archive
+        env:
+          RELEASE_TAG: ${{ steps.gitops.outputs.tag }}
+        run: |
+          ARCHIVE="eggysh-gitops-${RELEASE_TAG}.tar.gz"
+          tar -czf "$ARCHIVE" action.yml action LICENSE README.md package.json
+          sha256sum "$ARCHIVE" > SHA256SUMS.txt
+          echo "archive=$ARCHIVE" >> "$GITHUB_OUTPUT"
+      - name: Attest GitHub Action release provenance (SLSA)
+        if: steps.gitops.outputs.tag != ''
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ steps.archive.outputs.archive }}
+      - name: Upload attested archive & Marketplace release summary
+        if: steps.gitops.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.gitops.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.gitops.outputs.version }}
+          MAJOR_TAG: ${{ steps.gitops.outputs.major-tag }}
+          MINOR_TAG: ${{ steps.gitops.outputs.minor-tag }}
+          ARCHIVE: ${{ steps.archive.outputs.archive }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          gh release upload "$RELEASE_TAG" "$ARCHIVE" SHA256SUMS.txt --clobber
+          {
+            echo "### Eggysh GitOps Release ${RELEASE_TAG}"
+            echo ""
+            echo "- **Verified Release Tag:** \`${RELEASE_TAG}\` (\`${COMMIT_SHA}\`)"
+            echo "- **Floating Tags:** \`${MAJOR_TAG}\`, \`${MINOR_TAG}\`"
+            echo "- **Attested Archive:** \`${ARCHIVE}\` + \`SHA256SUMS.txt\`"
+            echo "- **Marketplace Listing:** https://github.com/marketplace/actions/eggysh-gitops"
+            echo "- **1-Click Marketplace Version Picker Sync (GitHub Web UI):** https://github.com/eggysh/gitops/releases/edit/${RELEASE_TAG}"
+          } >> "$GITHUB_STEP_SUMMARY"

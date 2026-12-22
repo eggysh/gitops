@@ -2610,3 +2610,115 @@ test("resolveEggyDocsOrigin and buildEggyDocsUrl map all 4 broker stages to docs
   );
   assert.equal(buildEggyDocsUrl("/guides/gitops", "https://api.eggy.sh"), "https://docs.eggy.sh/guides/gitops");
 });
+
+test("gitops action supports pure Node 24 SSHSIG Smart-HTTP tag push, floating tag upgrade, and OIDC /api/tag-sign", async () => {
+  const { generateKeyPairSync } = await import("node:crypto");
+  const { resolveTagSignerConfig } = await import("../action/cloud-tag-signer.mjs");
+  const { createGitHubClient } = await import("../action/github.mjs");
+  const { requestCloudSignedTagsViaOidc } = await import("../action/oidc.mjs");
+
+  const { privateKey } = generateKeyPairSync("ed25519");
+  const pkcs8B64 = Buffer.from(
+    privateKey.export({ format: "pem", type: "pkcs8" }).toString(),
+    "utf8"
+  ).toString("base64");
+  const tagSigner = resolveTagSignerConfig({
+    sshSigningKey: pkcs8B64,
+    taggerName: "Eggysh Bot",
+    taggerEmail: "12345+eggyshbot@users.noreply.github.com",
+  });
+  assert.ok(tagSigner);
+
+  const commitSha = "c".repeat(40);
+  const receivePackUrls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init = {}) => {
+    const url = String(input);
+    const method = (init.method || "GET").toUpperCase();
+    if (url.includes("/git/ref/tags/v0.1.3")) {
+      return new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
+    }
+    if (url.includes("/git/ref/tags/v0")) {
+      // Simulate existing lightweight floating tag `v0` pointing to commitSha -> must upgrade to signed annotated tag!
+      return new Response(
+        JSON.stringify({ ref: "refs/tags/v0", object: { type: "commit", sha: commitSha } }),
+        { status: 200 }
+      );
+    }
+    if (url.includes("/info/refs?service=git-receive-pack")) {
+      const refLine = `${commitSha} refs/tags/v0\n`;
+      const pkt = `${(refLine.length + 4).toString(16).padStart(4, "0")}${refLine}`;
+      return new Response(`001f# service=git-receive-pack\n0000${pkt}0000`, { status: 200 });
+    }
+    if (url.endsWith("/git-receive-pack")) {
+      receivePackUrls.push(url);
+      const head = Buffer.from(init.body).subarray(0, 180).toString("utf8");
+      const m = /refs\/tags\/([^\0\s]+)/.exec(head);
+      const target = m ? `refs/tags/${m[1]}` : "refs/tags/v0.1.3";
+      const okLine = `ok ${target}\n`;
+      const okPkt = `${(okLine.length + 4).toString(16).padStart(4, "0")}${okLine}`;
+      return new Response(`000eunpack ok\n${okPkt}0000`, { status: 200 });
+    }
+    if (url.includes("/git/tags/")) {
+      return new Response(JSON.stringify({ verification: { verified: true } }), { status: 200 });
+    }
+    if (url.startsWith("https://token.actions.githubusercontent.com/")) {
+      return new Response(JSON.stringify({ value: "aaa.bbb.ccc" }), { status: 200 });
+    }
+    if (url === "https://api.eggy.sh/api/tag-sign" && method === "POST") {
+      const parsed = JSON.parse(String(init.body));
+      assert.equal(parsed.tag, "v0.1.3");
+      assert.deepEqual(parsed.floating_tags, ["v0", "v0.1"]);
+      return new Response(
+        JSON.stringify({
+          repository: "eggysh/gitops",
+          tag: "v0.1.3",
+          tag_sha: "e".repeat(40),
+          commit_sha: commitSha,
+          verified: true,
+          floating_tags: [
+            { tag: "v0", status: "updated" },
+            { tag: "v0.1", status: "updated" },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  };
+
+  try {
+    const gh = createGitHubClient({
+      token: "ghs_test_token_1234567890abcdef",
+      repository: "eggysh/gitops",
+      apiUrl: "https://api.github.com",
+      serverUrl: "https://github.com",
+      timeoutMs: 15_000,
+      tagSigner,
+    });
+    const rel = await gh.createSignedReleaseTag("v0.1.3", commitSha, "Release v0.1.3");
+    assert.notEqual(rel.tagSha, commitSha);
+    assert.equal(rel.verified, true);
+    const fl = await gh.syncFloatingTag("v0", commitSha, "v0.1.3");
+    assert.equal(fl, "updated");
+    assert.equal(receivePackUrls.length, 2, "Must push both annotated release tag and upgraded floating tag");
+
+    const oidcRes = await requestCloudSignedTagsViaOidc({
+      brokerUrl: "https://api.eggy.sh",
+      tag: "v0.1.3",
+      commitSha,
+      message: "Release v0.1.3",
+      floatingTags: ["v0", "v0.1"],
+      env: {
+        ACTIONS_ID_TOKEN_REQUEST_URL: "https://token.actions.githubusercontent.com/oidc",
+        ACTIONS_ID_TOKEN_REQUEST_TOKEN: "oidc-req-token",
+      },
+    });
+    assert.ok(oidcRes);
+    assert.equal(oidcRes.tagSha, "e".repeat(40));
+    assert.equal(oidcRes.verified, true);
+    assert.equal(oidcRes.floatingTags.length, 2);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
