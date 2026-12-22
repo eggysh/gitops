@@ -3236,4 +3236,134 @@ test("runPrCloseMode closes linked Issue via exact-title fallback and deletes me
     beforeProtectedCount,
     "runPrCloseMode must never delete main, dev, chore/dependabot, release/*, hotfix/*, or fork branches"
   );
+
+  // 4. Hardened cleanup guards: skip configured standing devAllowedSources ('qa'), skip when head SHA moved or open PR exists,
+  // and skip ambiguous exact-title auto-close (natural numeric suffix like '-2' or truncated 10-page search).
+  const cfgWithQa = resolveRepoEggyConfig(
+    JSON.stringify({
+      mainBranch: "main",
+      devBranch: "dev",
+      releaseBranch: "release/v*",
+      hotfixBranch: "hotfix/v*",
+      devAllowedSources: ["main", "qa"],
+      dependabotMode: "branch-pool",
+      dependabotPoolBranch: "chore/dependabot",
+    })
+  );
+  const guardedDeleted = [];
+  const guardedClosed = [];
+  const guardedGh = {
+    repository: "mnrendra/demo",
+    rest: async (path, init = {}) => {
+      const method = (init.method || "GET").toUpperCase();
+      if (method === "GET" && path.startsWith("/repos/mnrendra/demo/issues?state=open")) {
+        if (path.includes("page=10")) {
+          return { ok: true, status: 200, data: Array.from({ length: 100 }, (_, i) => ({ number: 900 + i, title: "chore: filler", state: "open", author_association: "OWNER" })) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          data: [
+            { number: 2, title: "fix: support http 2", state: "open", author_association: "OWNER" },
+            { number: 77, title: "fix: support http 2", state: "open", author_association: "OWNER" },
+          ],
+        };
+      }
+      if (method === "GET" && path === "/repos/mnrendra/demo/git/ref/heads/fix/moved-sha") {
+        return { ok: true, status: 200, data: { object: { sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } } };
+      }
+      if (method === "GET" && path === "/repos/mnrendra/demo/git/ref/heads/fix/open-pr") {
+        return { ok: true, status: 200, data: { object: { sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } };
+      }
+      if (method === "GET" && path.includes("/pulls?state=open&head=mnrendra%3Afix%2Fopen-pr")) {
+        return { ok: true, status: 200, data: [{ number: 99 }] };
+      }
+      if (method === "GET" && path.includes("/pulls?state=open")) {
+        return { ok: true, status: 200, data: [] };
+      }
+      if (method === "PATCH" && path.startsWith("/repos/mnrendra/demo/issues/")) {
+        guardedClosed.push(path);
+        return { ok: true, status: 200, data: {} };
+      }
+      if (method === "DELETE" && path.startsWith("/repos/mnrendra/demo/git/refs/heads/")) {
+        guardedDeleted.push(path);
+        return { ok: true, status: 204, data: null };
+      }
+      return { ok: true, status: 200, data: {} };
+    },
+    graphql: async () => ({ ok: true, status: 200, data: {} }),
+    findCommentWithMarker: async () => null,
+    upsertBotComment: async () => ({ ok: true, status: 200 }),
+    listAllTags: async () => [],
+  };
+
+  // Standing configured source 'qa' is preserved
+  await runPrCloseMode(
+    guardedGh,
+    {
+      action: "closed",
+      pull_request: {
+        number: 90,
+        merged: true,
+        title: "chore: promote qa",
+        body: "",
+        base: { ref: "dev", repo: { full_name: "mnrendra/demo" } },
+        head: { ref: "qa", sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", repo: { full_name: "mnrendra/demo", fork: false } },
+        user: { login: "mnrendra", type: "User" },
+      },
+    },
+    cfgWithQa
+  );
+  // Head SHA moved after merge -> do not delete
+  await runPrCloseMode(
+    guardedGh,
+    {
+      action: "closed",
+      pull_request: {
+        number: 91,
+        merged: true,
+        title: "fix: support http 2",
+        body: "",
+        base: { ref: "dev", repo: { full_name: "mnrendra/demo" } },
+        head: { ref: "fix/moved-sha", sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", repo: { full_name: "mnrendra/demo", fork: false } },
+        user: { login: "mnrendra", type: "User" },
+      },
+    },
+    cfgWithQa
+  );
+  // Open PR still targets/uses branch -> do not delete; duplicate exact-title 'fix: support http 2' with -2 suffix does NOT close #2
+  await runPrCloseMode(
+    guardedGh,
+    {
+      action: "closed",
+      pull_request: {
+        number: 92,
+        merged: true,
+        title: "fix: support http 2",
+        body: "",
+        base: { ref: "dev", repo: { full_name: "mnrendra/demo" } },
+        head: { ref: "fix/support-http-2", sha: "cccccccccccccccccccccccccccccccccccccccc", repo: { full_name: "mnrendra/demo", fork: false } },
+        user: { login: "mnrendra", type: "User" },
+      },
+    },
+    cfgWithQa
+  );
+  await runPrCloseMode(
+    guardedGh,
+    {
+      action: "closed",
+      pull_request: {
+        number: 93,
+        merged: true,
+        title: "fix: open pr branch",
+        body: "",
+        base: { ref: "dev", repo: { full_name: "mnrendra/demo" } },
+        head: { ref: "fix/open-pr", sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", repo: { full_name: "mnrendra/demo", fork: false } },
+        user: { login: "mnrendra", type: "User" },
+      },
+    },
+    cfgWithQa
+  );
+  assert.deepEqual(guardedDeleted, [], "must not delete standing devAllowedSources, moved-SHA refs, or branches with open PRs");
+  assert.deepEqual(guardedClosed, [], "must not auto-close ambiguous exact-title issues even when headRef ends with -2");
 });
