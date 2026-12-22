@@ -3367,3 +3367,190 @@ test("runPrCloseMode closes linked Issue via exact-title fallback and deletes me
   assert.deepEqual(guardedDeleted, [], "must not delete standing devAllowedSources, moved-SHA refs, or branches with open PRs");
   assert.deepEqual(guardedClosed, [], "must not auto-close ambiguous exact-title issues even when headRef ends with -2");
 });
+
+test("Tier-3 Zero-Sync-Commit in @eggysh/gitops: bot sync validation, idempotent provisioner, and linear /sync-dev promotion", async () => {
+  const {
+    validatePullRequest,
+    encodeTier3SyncMetaComment,
+    resolveRepoEggyConfig,
+  } = await import("../action/gitops.mjs");
+  const {
+    ensureTier3SyncBranchIssueAndPr,
+    promoteSyncBranchLinearlyOntoDev,
+  } = await import("../action/handlers.mjs");
+
+  // 1. Eggy stage bots and github-actions[bot] pass validatePullRequest on same-repo chore/sync-main-* with 1:1 Issue
+  for (const botLogin of ["eggysh[bot]", "github-actions[bot]"]) {
+    const res = validatePullRequest({
+      prTitle: "chore: sync main v0.2.0",
+      prBody: "issues:\n- chore: sync main v0.2.0 (#77)",
+      baseRef: "dev",
+      headRef: "chore/sync-main-v0-2-0",
+      isSameRepo: true,
+      authorLogin: botLogin,
+      authorType: "Bot",
+      linkedIssues: [{ number: 77, title: "chore: sync main v0.2.0", state: "open", isPullRequest: false }],
+    });
+    assert.equal(res.ok, true, `${botLogin} must pass on chore/sync-main-v0-2-0: ${res.errors.join("; ")}`);
+  }
+
+  // 2. Idempotent provisioner creates exactly 1 Issue, 1 chore/sync-main-v0-2-0 branch, and 1 Draft PR
+  const MAIN_SHA = "1".repeat(40);
+  const MAIN_TREE = "a".repeat(40);
+  const BASE_DEV_SHA = "2".repeat(40);
+  const HEAD_SHA = "4".repeat(40);
+  const HEAD_TREE = "b".repeat(40);
+  const MINTED_1 = "5".repeat(40);
+
+  let issuesCreated = 0;
+  let refsCreated = 0;
+  let prsCreated = 0;
+  const provRest = async (path, init) => {
+    const m = init?.method || "GET";
+    if (m === "GET" && path.includes("/pulls?state=open")) {
+      return {
+        ok: true,
+        status: 200,
+        data: prsCreated > 0 ? [{ number: 60, head: { ref: "chore/sync-main-v0-2-0", repo: { full_name: "eggysh/demo" } } }] : [],
+      };
+    }
+    if (m === "GET" && path.includes("/issues?state=open")) {
+      return { ok: true, status: 200, data: issuesCreated > 0 ? [{ number: 77, title: "chore: sync main v0.2.0" }] : [] };
+    }
+    if (m === "POST" && path.endsWith("/issues")) {
+      issuesCreated += 1;
+      return { ok: true, status: 201, data: { number: 77 } };
+    }
+    if (m === "GET" && path.includes("/git/ref/heads/chore/sync-main-v0-2-0")) {
+      return refsCreated > 0 ? { ok: true, status: 200, data: { object: { sha: MAIN_SHA } } } : { ok: false, status: 404, data: null };
+    }
+    if (m === "POST" && path.endsWith("/git/refs")) {
+      refsCreated += 1;
+      return { ok: true, status: 201, data: {} };
+    }
+    if (m === "POST" && path.endsWith("/pulls")) {
+      prsCreated += 1;
+      return { ok: true, status: 201, data: { number: 60 } };
+    }
+    return { ok: true, status: 200, data: {} };
+  };
+
+  const r1 = await ensureTier3SyncBranchIssueAndPr({
+    repository: "eggysh/demo",
+    rest: provRest,
+    mainBranch: "main",
+    devBranch: "dev",
+    mainSha: MAIN_SHA,
+    tag: "v0.2.0",
+    conflictCommitSha: BASE_DEV_SHA,
+    baseDevSha: BASE_DEV_SHA,
+  });
+  const r2 = await ensureTier3SyncBranchIssueAndPr({
+    repository: "eggysh/demo",
+    rest: provRest,
+    mainBranch: "main",
+    devBranch: "dev",
+    mainSha: MAIN_SHA,
+    tag: "v0.2.0",
+    conflictCommitSha: BASE_DEV_SHA,
+    baseDevSha: BASE_DEV_SHA,
+  });
+  assert.equal(r1.prNumber, 60);
+  assert.equal(r2.prNumber, 60);
+  assert.equal(issuesCreated, 1);
+  assert.equal(refsCreated, 1);
+  assert.equal(prsCreated, 1);
+
+  // 3. Linear promotion handles 1-parent CLI replay, 2-parent Web UI resolution, and 0-diff alignment + closes Issue #77
+  const cfg = resolveRepoEggyConfig(JSON.stringify({ mainBranch: "main", devBranch: "dev", dependabotMode: "branch-pool" }));
+  const runPromotionCase = async (mode) => {
+    const patchOrder = [];
+    const mintedMsgs = [];
+    let closed77 = false;
+    let deletedSync = false;
+    let devSha = BASE_DEV_SHA;
+    let prHead = HEAD_SHA;
+    const gh = {
+      repository: "eggysh/demo",
+      rest: async (path, init) => {
+        const m = init?.method || "GET";
+        if (m === "GET" && path.endsWith("/git/ref/heads/main")) return { ok: true, status: 200, data: { object: { sha: MAIN_SHA } } };
+        if (m === "GET" && path.endsWith("/git/ref/heads/dev")) return { ok: true, status: 200, data: { object: { sha: devSha } } };
+        if (m === "GET" && path.endsWith("/git/ref/heads/chore/dependabot")) return { ok: true, status: 200, data: { object: { sha: BASE_DEV_SHA } } };
+        if (m === "GET" && path.includes(`/compare/${MAIN_SHA}...${HEAD_SHA}`)) {
+          return {
+            ok: true,
+            status: 200,
+            data: {
+              behind_by: 0,
+              commits:
+                mode === "webui-2p"
+                  ? [{ sha: HEAD_SHA, parents: [{ sha: MAIN_SHA }, { sha: BASE_DEV_SHA }], commit: { message: "Merge branch 'dev'", tree: { sha: HEAD_TREE } } }]
+                  : [{ sha: HEAD_SHA, parents: [{ sha: MAIN_SHA }], commit: { message: "feat: docs ui (#95)\n\nCloses #90", tree: { sha: mode === "zero-diff" ? MAIN_TREE : HEAD_TREE } } }],
+            },
+          };
+        }
+        if (m === "GET" && path.includes(`/compare/${MAIN_SHA}...${BASE_DEV_SHA}`)) {
+          return { ok: true, status: 200, data: { commits: [{ sha: BASE_DEV_SHA, parents: [{}], commit: { message: "feat: docs ui (#95)\n\nCloses #90" } }] } };
+        }
+        if (m === "GET" && path.includes("/compare/chore%2Fdependabot...")) return { ok: true, status: 200, data: { ahead_by: 1, behind_by: 0 } };
+        if (m === "GET" && path.endsWith(`/git/commits/${MAIN_SHA}`)) return { ok: true, status: 200, data: { tree: { sha: MAIN_TREE } } };
+        if (m === "GET" && path.endsWith(`/git/commits/${HEAD_SHA}`)) return { ok: true, status: 200, data: { tree: { sha: mode === "zero-diff" ? MAIN_TREE : HEAD_TREE } } };
+        if (m === "POST" && path.endsWith("/git/commits")) {
+          mintedMsgs.push(init.body.message);
+          return { ok: true, status: 201, data: { sha: MINTED_1 } };
+        }
+        if (m === "PATCH" && path.includes("/git/refs/heads/")) {
+          patchOrder.push(path);
+          if (path.endsWith("/chore/sync-main-v0-2-0")) prHead = init.body.sha;
+          if (path.endsWith("/dev")) devSha = init.body.sha;
+          return { ok: true, status: 200, data: {} };
+        }
+        if (m === "GET" && path.endsWith("/pulls/60")) {
+          const merged = mode !== "zero-diff" && devSha === MINTED_1;
+          return { ok: true, status: 200, data: { state: merged ? "closed" : "open", merged, head: { sha: prHead } } };
+        }
+        if (m === "PATCH" && path.endsWith("/issues/77")) {
+          closed77 = true;
+          return { ok: true, status: 200, data: {} };
+        }
+        if (m === "DELETE" && path.endsWith("/git/refs/heads/chore/sync-main-v0-2-0")) {
+          deletedSync = true;
+          return { ok: true, status: 204, data: null };
+        }
+        if (m === "GET" && path.includes("/pulls?state=open")) return { ok: true, status: 200, data: [] };
+        return { ok: true, status: 200, data: {} };
+      },
+      upsertBotComment: async () => ({ ok: true, status: 200 }),
+    };
+    const prBody = `issues:\n- chore: sync main v0.2.0 (#77)\n\n${encodeTier3SyncMetaComment({ mainSha: MAIN_SHA, baseDevSha: BASE_DEV_SHA, tag: "v0.2.0" })}`;
+    const res = await promoteSyncBranchLinearlyOntoDev({
+      gh,
+      config: cfg,
+      prNumber: 60,
+      prBody,
+      headRef: "chore/sync-main-v0-2-0",
+      headSha: HEAD_SHA,
+      pollDelayMs: 0,
+    });
+    return { res, patchOrder, mintedMsgs, closed77, deletedSync };
+  };
+
+  const c1 = await runPromotionCase("cli-1p");
+  assert.equal(c1.res.status, "promoted");
+  assert.equal(c1.res.devSha, MINTED_1);
+  assert.equal(c1.patchOrder[0].endsWith("/chore/sync-main-v0-2-0"), true);
+  assert.equal(c1.patchOrder[1].endsWith("/dev"), true);
+  assert.equal(c1.closed77, true);
+  assert.equal(c1.deletedSync, true);
+  assert.doesNotMatch(c1.mintedMsgs[0], /Closes #90/);
+
+  const c2 = await runPromotionCase("webui-2p");
+  assert.equal(c2.res.status, "promoted");
+  assert.ok(c2.mintedMsgs[0].startsWith("feat: docs ui (#95)"));
+
+  const c3 = await runPromotionCase("zero-diff");
+  assert.equal(c3.res.status, "promoted");
+  assert.equal(c3.res.devSha, MAIN_SHA);
+  assert.equal(c3.mintedMsgs.length, 0);
+});
