@@ -612,16 +612,45 @@ async function cascadeSyncActiveReleaseBranchesOntoMain({
   return summary;
 }
 
-function extractValidatedTaskBaseFromIssueBody(rawBody, config, commitType = "fix") {
-  const text = typeof rawBody === "string" ? rawBody.slice(0, 65_536) : "";
-  const match = text.match(/<!--\s*eggy-task-base:\s*([^\s>]+)\s*-->/i);
-  if (!match?.[1]) return null;
+function extractLinearCommentMarkerValue(rawText, markerName, caseInsensitive = true) {
+  const text = typeof rawText === "string" ? rawText.slice(0, 65_536) : "";
+  const needle = caseInsensitive ? markerName.toLowerCase() : markerName;
+  let pos = 0;
+  while (pos < text.length) {
+    const start = text.indexOf("<!--", pos);
+    if (start === -1) return null;
+    const end = text.indexOf("-->", start + 4);
+    if (end === -1) return null;
+    const inner = text.slice(start + 4, end).trim();
+    const colonIdx = inner.indexOf(":");
+    if (colonIdx > 0) {
+      const key = inner.slice(0, colonIdx).trim();
+      if ((caseInsensitive ? key.toLowerCase() : key) === needle) {
+        const val = inner.slice(colonIdx + 1).trim();
+        if (val && !/\s|>/.test(val)) return val;
+      }
+    }
+    pos = end + 3;
+  }
+  return null;
+}
+
+function extractValidatedTaskBaseFromIssueBody(
+  rawBody,
+  config,
+  commitType = "fix",
+  breaking = false
+) {
+  const rawCandidate = extractLinearCommentMarkerValue(rawBody, "eggy-task-base", true);
+  if (!rawCandidate) return null;
   let candidate;
   try {
-    candidate = validateBranchName(match[1], "eggy-task-base");
+    candidate = validateBranchName(rawCandidate, "eggy-task-base");
   } catch {
     return null;
   }
+  const candidatePrefix = breaking ? `${commitType}-breaking/` : `${commitType}/`;
+  if (candidatePrefix !== "fix/") return null;
   const releaseStem = getReleaseStem(config);
   const hotfixStem = config.hotfixBranch || config.branchMatrix?.hotfixBranch || null;
   const isAllowedStagingOrHotfix =
@@ -630,7 +659,11 @@ function extractValidatedTaskBaseFromIssueBody(rawBody, config, commitType = "fi
   if (!isAllowedStagingOrHotfix) return null;
   if (config.branchMatrix) {
     const rule = resolveTargetBranchRule(config.branchMatrix, candidate);
-    if (rule && rule.allowedPrefixes.length > 0 && !rule.allowedPrefixes.includes(`${commitType}/`)) {
+    if (
+      !rule ||
+      rule.allowedPrefixes.length === 0 ||
+      !rule.allowedPrefixes.includes(candidatePrefix)
+    ) {
       return null;
     }
   }
@@ -1014,7 +1047,12 @@ export async function runIssueMode(gh, event, config) {
     return;
   }
 
-  const requestedTaskBase = extractValidatedTaskBaseFromIssueBody(issue.body, config, parsed.type);
+  const requestedTaskBase = extractValidatedTaskBaseFromIssueBody(
+    issue.body,
+    config,
+    parsed.type,
+    parsed.breaking
+  );
 
   if (!canProvisionBranch) {
     await gh.upsertBotComment(
@@ -1064,11 +1102,15 @@ export async function runIssueMode(gh, event, config) {
   }
 
   const extractValidatedExistingBranchFromIssueBody = async (issueBody) => {
-    const m = /<!--\s*eggy-existing-branch:\s*([^\s>]+)\s*-->/.exec(String(issueBody ?? ""));
-    if (!m?.[1]) return { matched: null, incompatible: null };
+    const rawCandidate = extractLinearCommentMarkerValue(
+      String(issueBody ?? ""),
+      "eggy-existing-branch",
+      false
+    );
+    if (!rawCandidate) return { matched: null, incompatible: null };
     let candidate = "";
     try {
-      candidate = validateBranchName(m[1].trim(), "eggy-existing-branch");
+      candidate = validateBranchName(rawCandidate, "eggy-existing-branch");
     } catch {
       return { matched: null, incompatible: null };
     }
@@ -2045,6 +2087,53 @@ async function cleanupClosedEphemeralBotBranch(gh, pr, config) {
   }
 }
 
+function isEphemeralTaskWorkBranch(rawHeadRef, config = null) {
+  const headRef = String(rawHeadRef || "").trim();
+  if (!headRef) return false;
+  const mainBranch = config?.mainBranch || "main";
+  const devBranch = config?.devBranch || "dev";
+  const poolBranch =
+    (typeof config?.dependabotPoolBranch === "string" && config.dependabotPoolBranch.trim()) ||
+    DEFAULT_DEPENDABOT_POOL_BRANCH;
+  const devCandidates = Array.isArray(config?.branchMatrix?.devCandidates)
+    ? config.branchMatrix.devCandidates
+    : [devBranch, ...(devBranch === "dev" ? ["development"] : [])];
+  const protectedExact = new Set([
+    "main",
+    "dev",
+    "development",
+    "release",
+    "hotfix",
+    DEFAULT_DEPENDABOT_POOL_BRANCH,
+    mainBranch,
+    devBranch,
+    poolBranch,
+    ...devCandidates,
+  ]);
+  if (protectedExact.has(headRef)) return false;
+
+  const releaseStem = getReleaseStem(config);
+  const rawHotfix = config?.hotfixBranch ?? config?.branchMatrix?.hotfixBranch ?? null;
+  const hotfixStem = rawHotfix
+    ? extractVersionedBranchStem(rawHotfix, "hotfix-branch")
+    : "hotfix";
+
+  if (
+    headRef.startsWith("release/") ||
+    headRef.startsWith("hotfix/") ||
+    isReleaseStagingBranch(headRef, releaseStem) ||
+    headRef === releaseStem ||
+    headRef.startsWith(`${releaseStem}/`) ||
+    (hotfixStem &&
+      (headRef === hotfixStem ||
+        headRef.startsWith(`${hotfixStem}/`) ||
+        isHotfixStagingBranch(headRef, hotfixStem)))
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export async function runPrCloseMode(gh, event, config = null) {
   const pr = event?.pull_request;
   if (!pr) {
@@ -2072,9 +2161,77 @@ export async function runPrCloseMode(gh, event, config = null) {
     return;
   }
 
+  const headRef = String(pr.head?.ref || "").trim();
+  const prTitle = String(pr.title || "").trim();
+  const isWorkBranch = isEphemeralTaskWorkBranch(headRef, config);
+
+  const cleanupMergedTaskWorkBranchIfNeeded = async () => {
+    if (!isWorkBranch) return;
+    const headRepoFullName = String(pr.head?.repo?.full_name || "").trim();
+    if (
+      pr.head?.repo?.fork === true ||
+      !headRepoFullName ||
+      headRepoFullName.toLowerCase() !== String(gh.repository || "").toLowerCase()
+    ) {
+      return;
+    }
+    try {
+      const delRes = await gh.rest(
+        `/repos/${gh.repository}/git/refs/heads/${encodeRef(headRef)}`,
+        { method: "DELETE" }
+      );
+      if (delRes?.ok) {
+        console.log(`Deleted merged work branch '${headRef}' in ${gh.repository}.`);
+      } else if (delRes && delRes.status !== 404 && delRes.status !== 422) {
+        logWarning(
+          `Could not delete merged work branch '${headRef}' in ${gh.repository} (HTTP ${delRes.status}).`
+        );
+      }
+    } catch {
+      // Best-effort non-fatal cleanup
+    }
+  };
+
   const issueNumbers = extractLinkedIssueNumbers(pr.body || "");
   if (issueNumbers.length === 0) {
+    if (isWorkBranch && prTitle) {
+      try {
+        const matched = await findOpenIssuesByExactTitle(gh, prTitle, headRef, {
+          trustedAssociations: config?.branchAuthorAssociations || null,
+        });
+        if (matched.length === 1) {
+          const fallbackNum = matched[0].number;
+          const closeFallbackRes = await gh.rest(`/repos/${gh.repository}/issues/${fallbackNum}`, {
+            method: "PATCH",
+            body: { state: "closed", state_reason: "completed" },
+          });
+          if (closeFallbackRes.ok) {
+            console.log(
+              `Closed exact-title matched Issue #${fallbackNum} after merging PR #${pr.number}.`
+            );
+          } else {
+            logWarning(`Could not close Issue #${fallbackNum}: HTTP ${closeFallbackRes.status}.`);
+          }
+          await cleanupMergedTaskWorkBranchIfNeeded();
+          await unlockNextIfNeeded();
+          return;
+        }
+        if (matched.length > 1) {
+          logWarning(
+            `Merged PR #${pr.number} matched multiple open issues titled "${prTitle}" (${matched.map((m) => `#${m.number}`).join(", ")}); skipping auto-close to enforce 1 PR = 1 Issue.`
+          );
+          await cleanupMergedTaskWorkBranchIfNeeded();
+          await unlockNextIfNeeded();
+          return;
+        }
+      } catch (err) {
+        logWarning(
+          `Could not search open issues by title for merged PR #${pr.number}: ${err?.message || err}`
+        );
+      }
+    }
     console.log("No linked issue found in merged PR; nothing to close.");
+    await cleanupMergedTaskWorkBranchIfNeeded();
     await unlockNextIfNeeded();
     return;
   }
@@ -2082,6 +2239,7 @@ export async function runPrCloseMode(gh, event, config = null) {
     logWarning(
       `Merged PR #${pr.number} references multiple issues (${issueNumbers.map((n) => `#${n}`).join(", ")}); skipping auto-close to enforce 1 PR = 1 Issue.`
     );
+    await cleanupMergedTaskWorkBranchIfNeeded();
     await unlockNextIfNeeded();
     return;
   }
@@ -2090,22 +2248,24 @@ export async function runPrCloseMode(gh, event, config = null) {
   const issueRes = await gh.rest(`/repos/${gh.repository}/issues/${num}`);
   if (!issueRes.ok || !issueRes.data || issueRes.data.pull_request) {
     logWarning(`Could not load linked Issue #${num} (HTTP ${issueRes.status}); skipping auto-close.`);
+    await cleanupMergedTaskWorkBranchIfNeeded();
     await unlockNextIfNeeded();
     return;
   }
 
-  const prTitle = String(pr.title || "").trim();
   const issueTitle = String(issueRes.data.title || "").trim();
   if (prTitle !== issueTitle) {
     logWarning(
       `Skipping auto-close of Issue #${num}: title "${issueTitle}" does not match merged PR #${pr.number} title "${prTitle}".`
     );
+    await cleanupMergedTaskWorkBranchIfNeeded();
     await unlockNextIfNeeded();
     return;
   }
 
   if (issueRes.data.state === "closed") {
     console.log(`Linked Issue #${num} is already closed.`);
+    await cleanupMergedTaskWorkBranchIfNeeded();
     await unlockNextIfNeeded();
     return;
   }
@@ -2119,6 +2279,7 @@ export async function runPrCloseMode(gh, event, config = null) {
   } else {
     logWarning(`Could not close Issue #${num}: HTTP ${closeRes.status}.`);
   }
+  await cleanupMergedTaskWorkBranchIfNeeded();
   await unlockNextIfNeeded();
 }
 

@@ -1462,6 +1462,17 @@ test("resolveRepoEggyConfig parses and validates dependabotPromote", async () =>
     day: "friday",
   });
 
+  const autoMergeBiweekly = resolveRepoEggyConfig(
+    JSON.stringify({
+      dependabotPromote: { mode: "auto-merge", schedule: "biweekly", day: "wednesday" },
+    })
+  );
+  assert.deepEqual(autoMergeBiweekly.dependabotPromote, {
+    mode: "auto-merge",
+    schedule: "biweekly",
+    day: "wednesday",
+  });
+
   const emptyPromote = resolveRepoEggyConfig(JSON.stringify({ dependabotPromote: {} }));
   assert.equal("dependabotPromote" in emptyPromote, false);
 
@@ -1700,13 +1711,39 @@ test("validateDependabotPoolBranch checks main/dev ref namespaces and isDependab
     }),
     true
   );
-  // Groups restricted to minor/patch in dependabot.yml remain classified safe.
+  // Grouped PRs without explicit minor/patch SemVer ranges in body fail closed.
   assert.equal(
     isDependabotPrSafeMinorOrPatch({
       title: "chore: bump the github-actions group with 2 updates",
       headRef: "dependabot/github_actions/github-actions-abc123",
     }),
+    false
+  );
+  // Grouped PRs with explicit minor/patch Updates lines in body pass.
+  assert.equal(
+    isDependabotPrSafeMinorOrPatch({
+      title: "chore: bump the github-actions group with 2 updates",
+      headRef: "dependabot/github_actions/github-actions-abc123",
+      body: "Updates actions/setup-node from 4.1.0 to 4.2.0\nUpdates actions/cache from 4.0.0 to 4.0.2",
+    }),
     true
+  );
+  // Grouped PRs whose body contains a major bump (or major-only v4 -> v5 or 0.x minor bump) fail closed.
+  assert.equal(
+    isDependabotPrSafeMinorOrPatch({
+      title: "chore: bump the github-actions group with 2 updates",
+      headRef: "dependabot/github_actions/github-actions-abc123",
+      body: "Updates actions/setup-node from 4.1.0 to 4.2.0\nUpdates actions/checkout from 4.2.0 to 6.0.0",
+    }),
+    false
+  );
+  assert.equal(
+    isDependabotPrSafeMinorOrPatch({
+      title: "chore(deps): bump the npm-minor-and-patch group with 2 updates",
+      headRef: "dependabot/npm_and_yarn/npm-minor-and-patch-abc123",
+      body: "Updates `zod` from 3.23.0 to 3.23.8.\nUpdates `hono` from 0.1.0 to 0.2.0.",
+    }),
+    false
   );
 });
 
@@ -2721,4 +2758,502 @@ test("gitops action supports pure Node 24 SSHSIG Smart-HTTP tag push, floating t
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test("Strict Eggy SOP: runIssueMode routes non-fix and fix!: tasks to dev even with release/hotfix eggy-task-base marker", async () => {
+  const { resolveRepoEggyConfig } = await import("../action/gitops.mjs");
+  const { runIssueMode } = await import("../action/handlers.mjs");
+
+  const cfg = resolveRepoEggyConfig(
+    JSON.stringify({
+      mainBranch: "main",
+      devBranch: "dev",
+      releaseBranch: "release/v*",
+      hotfixBranch: "hotfix/v*",
+    })
+  );
+
+  const DEV_SHA = "d".repeat(40);
+  const REL_SHA = "e".repeat(40);
+  const HF_SHA = "f".repeat(40);
+
+  const runCase = async ({ number, title, body }) => {
+    const created = [];
+    const comments = [];
+    const gh = {
+      repository: "mnrendra/demo",
+      owner: "mnrendra",
+      repo: "demo",
+      repoWebUrl: "https://github.com/mnrendra/demo",
+      rest: async (path, init = {}) => {
+        const method = (init.method || "GET").toUpperCase();
+        if (method === "GET" && path === "/repos/mnrendra/demo/git/ref/heads/dev") {
+          return { ok: true, status: 200, data: { object: { sha: DEV_SHA } } };
+        }
+        if (method === "GET" && path === "/repos/mnrendra/demo/git/ref/heads/release/v0.2.0") {
+          return { ok: true, status: 200, data: { object: { sha: REL_SHA } } };
+        }
+        if (method === "GET" && path === "/repos/mnrendra/demo/git/ref/heads/hotfix/v0.2.1") {
+          return { ok: true, status: 200, data: { object: { sha: HF_SHA } } };
+        }
+        if (method === "GET" && path.includes("/git/ref/heads/")) {
+          return { ok: false, status: 404, data: {} };
+        }
+        if (method === "POST" && path === "/repos/mnrendra/demo/git/refs") {
+          created.push(init.body);
+          return { ok: true, status: 201, data: init.body };
+        }
+        return { ok: true, status: 200, data: [] };
+      },
+      graphql: async () => ({ ok: false, status: 200, data: {} }),
+      findCommentWithMarker: async () => null,
+      upsertBotComment: async (_num, _marker, commentBody) => {
+        comments.push(commentBody);
+        return { ok: true, status: 200 };
+      },
+      listAllTags: async () => [],
+    };
+
+    await runIssueMode(
+      gh,
+      {
+        action: "opened",
+        repository: { node_id: "" },
+        issue: {
+          number,
+          node_id: "",
+          title,
+          body,
+          author_association: "OWNER",
+          user: { login: "mnrendra", type: "User" },
+        },
+      },
+      cfg
+    );
+    return { created, comments };
+  };
+
+  // 1. feat: with release/v0.2.0 marker -> always branches from dev
+  const featRel = await runCase({
+    number: 101,
+    title: "feat: add widget",
+    body: "<!-- eggy-task-base: release/v0.2.0 -->\nNew feature request",
+  });
+  assert.deepEqual(featRel.created, [{ ref: "refs/heads/feat/add-widget", sha: DEV_SHA }]);
+  assert.match(featRel.comments[0], /from `dev`/);
+
+  // 2. chore: with hotfix/v0.2.1 marker -> always branches from dev
+  const choreHf = await runCase({
+    number: 102,
+    title: "chore: bump deps",
+    body: "<!-- eggy-task-base: hotfix/v0.2.1 -->\nMaintenance task",
+  });
+  assert.deepEqual(choreHf.created, [{ ref: "refs/heads/chore/bump-deps", sha: DEV_SHA }]);
+  assert.match(choreHf.comments[0], /from `dev`/);
+
+  // 3. fix!: (breaking) with release/v0.2.0 and hotfix/v0.2.1 markers -> always branches from dev
+  const breakingRel = await runCase({
+    number: 103,
+    title: "fix!: breaking auth fix",
+    body: "<!-- eggy-task-base: release/v0.2.0 -->\nBreaking fix",
+  });
+  assert.deepEqual(breakingRel.created, [
+    { ref: "refs/heads/fix-breaking/breaking-auth-fix", sha: DEV_SHA },
+  ]);
+  const breakingHf = await runCase({
+    number: 104,
+    title: "fix(api)!: drop legacy token",
+    body: "<!-- eggy-task-base: hotfix/v0.2.1 -->\nBreaking scoped fix",
+  });
+  assert.deepEqual(breakingHf.created, [
+    { ref: "refs/heads/fix-breaking/api/drop-legacy-token", sha: DEV_SHA },
+  ]);
+
+  // 4. Non-breaking fix: honors release/v0.2.0 and hotfix/v0.2.1 markers
+  const validFixRel = await runCase({
+    number: 105,
+    title: "fix: patch staging crash",
+    body: "<!-- eggy-task-base: release/v0.2.0 -->\nUAT bug fix",
+  });
+  assert.deepEqual(validFixRel.created, [{ ref: "refs/heads/fix/patch-staging-crash", sha: REL_SHA }]);
+  assert.match(validFixRel.comments[0], /from `release\/v0\.2\.0`/);
+
+  const validFixHf = await runCase({
+    number: 106,
+    title: "fix: patch prod crash",
+    body: "<!-- eggy-task-base: hotfix/v0.2.1 -->\nUrgent prod hotfix",
+  });
+  assert.deepEqual(validFixHf.created, [{ ref: "refs/heads/fix/patch-prod-crash", sha: HF_SHA }]);
+  assert.match(validFixHf.comments[0], /from `hotfix\/v0\.2\.1`/);
+});
+
+test("Strict Eggy SOP: runPrValidateMode enforces fix/*-only same-repo rules on release/v* and hotfix/v* and rejects malformed staging targets", async () => {
+  const { resolveRepoEggyConfig } = await import("../action/gitops.mjs");
+  const { runPrValidateMode } = await import("../action/handlers.mjs");
+
+  // Attempt to widen hotfixAllowedPrefixes and branchMatrix in eggy.json — must be hard-clamped to fix/* only!
+  const cfg = resolveRepoEggyConfig(
+    JSON.stringify({
+      mainBranch: "main",
+      devBranch: "dev",
+      releaseBranch: "release/v*",
+      hotfixBranch: "hotfix/v*",
+      hotfixAllowedPrefixes: "fix/,feat/,chore/",
+      branchMatrix: {
+        "release/v0.2.0": {
+          kind: "integration",
+          allowedPrefixes: ["fix/", "feat/", "chore/", "docs/", "fix-breaking/"],
+          allowedBots: ["dependabot[bot]:dependabot/"],
+        },
+        "hotfix/v0.2.1": {
+          kind: "hotfix",
+          allowedPrefixes: ["fix/", "feat/", "chore/", "docs/", "fix-breaking/"],
+          allowedBots: ["dependabot[bot]:dependabot/"],
+        },
+        "release/foo": {
+          kind: "integration",
+          allowedPrefixes: ["fix/", "feat/"],
+        },
+        "hotfix/0.2.1": {
+          kind: "hotfix",
+          allowedPrefixes: ["fix/"],
+        },
+      },
+    })
+  );
+
+  const makeValidateGh = (issueTitle) => ({
+    repository: "mnrendra/demo",
+    rest: async (path) => {
+      if (path.includes("/pulls?state=open")) {
+        return { ok: true, status: 200, data: [] };
+      }
+      if (/\/pulls\/\d+\/commits/.test(path)) {
+        return {
+          ok: true,
+          status: 200,
+          data: [{ sha: "a".repeat(40), commit: { message: issueTitle }, parents: [{}] }],
+        };
+      }
+      if (/\/pulls\/\d+$/.test(path)) {
+        return { ok: true, status: 200, data: { body: "Closes #50" } };
+      }
+      if (path.endsWith("/issues/50")) {
+        return {
+          ok: true,
+          status: 200,
+          data: {
+            number: 50,
+            title: issueTitle,
+            state: "open",
+            author_association: "OWNER",
+          },
+        };
+      }
+      return { ok: true, status: 200, data: [] };
+    },
+    graphql: async () => ({ ok: true, status: 200, data: {} }),
+    findCommentWithMarker: async () => null,
+    upsertBotComment: async () => ({ ok: true, status: 200 }),
+    listAllTags: async () => [],
+  });
+
+  for (const targetBase of ["release/v0.2.0", "hotfix/v0.2.1"]) {
+    // Valid same-repo non-breaking fix/* passes
+    await runPrValidateMode(
+      makeValidateGh("fix: valid patch"),
+      {
+        action: "opened",
+        pull_request: {
+          number: 51,
+          node_id: "PR_51",
+          title: "fix: valid patch",
+          body: "Closes #50",
+          state: "open",
+          draft: false,
+          base: { ref: targetBase, repo: { full_name: "mnrendra/demo" } },
+          head: { ref: "fix/valid-patch", sha: "a".repeat(40), repo: { full_name: "mnrendra/demo" } },
+          user: { login: "mnrendra", type: "User" },
+        },
+      },
+      cfg
+    );
+
+    // Rejects feat/*, chore/*, docs/*, fix-breaking/*
+    for (const [badTitle, badHead] of [
+      ["feat: sneak feature", "feat/sneak-feature"],
+      ["chore: sneak chore", "chore/sneak-chore"],
+      ["docs: sneak docs", "docs/sneak-docs"],
+      ["fix!: breaking patch", "fix-breaking/breaking-patch"],
+    ]) {
+      await assert.rejects(
+        runPrValidateMode(
+          makeValidateGh(badTitle),
+          {
+            action: "opened",
+            pull_request: {
+              number: 52,
+              node_id: "PR_52",
+              title: badTitle,
+              body: "Closes #50",
+              state: "open",
+              draft: false,
+              base: { ref: targetBase, repo: { full_name: "mnrendra/demo" } },
+              head: { ref: badHead, sha: "b".repeat(40), repo: { full_name: "mnrendra/demo" } },
+              user: { login: "mnrendra", type: "User" },
+            },
+          },
+          cfg
+        ),
+        new RegExp(`only accepts Pull Requests from 'fix/\\*'|must not introduce breaking changes`)
+      );
+    }
+
+    // Rejects fork fix/* PR targeting release/v* or hotfix/v*
+    await assert.rejects(
+      runPrValidateMode(
+        makeValidateGh("fix: fork patch"),
+        {
+          action: "opened",
+          pull_request: {
+            number: 53,
+            node_id: "PR_53",
+            title: "fix: fork patch",
+            body: "Closes #50",
+            state: "open",
+            draft: false,
+            base: { ref: targetBase, repo: { full_name: "mnrendra/demo" } },
+            head: { ref: "fix/fork-patch", sha: "c".repeat(40), repo: { full_name: "forker/demo" } },
+            user: { login: "forker", type: "User" },
+          },
+        },
+        cfg
+      ),
+      /from fork/
+    );
+
+    // Rejects dependabot/* targeting release/v* or hotfix/v*
+    await assert.rejects(
+      runPrValidateMode(
+        makeValidateGh("chore(deps): bump zod from 3.23.0 to 3.23.8"),
+        {
+          action: "opened",
+          pull_request: {
+            number: 54,
+            node_id: "PR_54",
+            title: "chore(deps): bump zod from 3.23.0 to 3.23.8",
+            body: "",
+            state: "open",
+            draft: false,
+            base: { ref: targetBase, repo: { full_name: "mnrendra/demo" } },
+            head: {
+              ref: "dependabot/npm_and_yarn/zod-3.23.8",
+              sha: "d".repeat(40),
+              repo: { full_name: "mnrendra/demo" },
+            },
+            user: { login: "dependabot[bot]", type: "Bot" },
+          },
+        },
+        cfg
+      ),
+      /is not permitted to target/
+    );
+  }
+
+  // Rejects malformed release/foo and hotfix/0.2.1 (even when listed in branchMatrix!)
+  for (const malformedBase of ["release/foo", "release/0.2.0", "hotfix/foo", "hotfix/0.2.1"]) {
+    await assert.rejects(
+      runPrValidateMode(
+        makeValidateGh("fix: valid patch"),
+        {
+          action: "opened",
+          pull_request: {
+            number: 55,
+            node_id: "PR_55",
+            title: "fix: valid patch",
+            body: "Closes #50",
+            state: "open",
+            draft: false,
+            base: { ref: malformedBase, repo: { full_name: "mnrendra/demo" } },
+            head: { ref: "fix/valid-patch", sha: "e".repeat(40), repo: { full_name: "mnrendra/demo" } },
+            user: { login: "mnrendra", type: "User" },
+          },
+        },
+        cfg
+      ),
+      /Pull Requests may only target/
+    );
+  }
+});
+
+test("runPrCloseMode closes linked Issue via exact-title fallback and deletes merged work branch without deleting standing/protected branches", async () => {
+  const { resolveRepoEggyConfig } = await import("../action/gitops.mjs");
+  const { runPrCloseMode } = await import("../action/handlers.mjs");
+
+  const cfg = resolveRepoEggyConfig(
+    JSON.stringify({
+      mainBranch: "main",
+      devBranch: "dev",
+      releaseBranch: "release/v*",
+      hotfixBranch: "hotfix/v*",
+      dependabotMode: "branch-pool",
+      dependabotPoolBranch: "chore/dependabot",
+    })
+  );
+
+  const closedIssues = [];
+  const deletedRefs = [];
+  const gh = {
+    repository: "mnrendra/demo",
+    rest: async (path, init = {}) => {
+      const method = (init.method || "GET").toUpperCase();
+      if (method === "GET" && path.startsWith("/repos/mnrendra/demo/issues?state=open")) {
+        return {
+          ok: true,
+          status: 200,
+          data: [
+            {
+              number: 77,
+              title: "fix: handle race condition",
+              state: "open",
+              author_association: "OWNER",
+            },
+            {
+              number: 78,
+              title: "chore: dependabot",
+              state: "open",
+              author_association: "OWNER",
+            },
+          ],
+        };
+      }
+      if (method === "PATCH" && path.startsWith("/repos/mnrendra/demo/issues/")) {
+        closedIssues.push({ path, body: init.body });
+        return { ok: true, status: 200, data: {} };
+      }
+      if (method === "DELETE" && path.startsWith("/repos/mnrendra/demo/git/refs/heads/")) {
+        deletedRefs.push(path);
+        // Simulate 422 when ref was already auto-deleted on second test to ensure 404/422 are ignored
+        if (path.endsWith("feat/already-deleted")) {
+          return { ok: false, status: 422, data: { message: "Reference does not exist" } };
+        }
+        return { ok: true, status: 204, data: null };
+      }
+      if (method === "GET" && path.includes("/pulls?state=open")) {
+        return { ok: true, status: 200, data: [] };
+      }
+      return { ok: true, status: 200, data: {} };
+    },
+    graphql: async () => ({ ok: true, status: 200, data: {} }),
+    findCommentWithMarker: async () => null,
+    upsertBotComment: async () => ({ ok: true, status: 200 }),
+    listAllTags: async () => [],
+  };
+
+  // 1. Merged work PR with empty body -> closes Issue #77 via exact-title fallback & deletes fix/handle-race-condition
+  await runPrCloseMode(
+    gh,
+    {
+      action: "closed",
+      pull_request: {
+        number: 80,
+        merged: true,
+        title: "  fix: handle race condition  ",
+        body: "",
+        base: { ref: "dev", repo: { full_name: "mnrendra/demo" } },
+        head: {
+          ref: "fix/handle-race-condition",
+          repo: { full_name: "mnrendra/demo", fork: false },
+        },
+        user: { login: "mnrendra", type: "User" },
+      },
+    },
+    cfg
+  );
+  assert.deepEqual(closedIssues, [
+    {
+      path: "/repos/mnrendra/demo/issues/77",
+      body: { state: "closed", state_reason: "completed" },
+    },
+  ]);
+  assert.deepEqual(deletedRefs, ["/repos/mnrendra/demo/git/refs/heads/fix/handle-race-condition"]);
+
+  // 2. 422/404 on remote branch deletion is ignored non-fatally
+  await runPrCloseMode(
+    gh,
+    {
+      action: "closed",
+      pull_request: {
+        number: 81,
+        merged: true,
+        title: "feat: already deleted",
+        body: "",
+        base: { ref: "dev", repo: { full_name: "mnrendra/demo" } },
+        head: {
+          ref: "feat/already-deleted",
+          repo: { full_name: "mnrendra/demo", fork: false },
+        },
+        user: { login: "mnrendra", type: "User" },
+      },
+    },
+    cfg
+  );
+  assert.equal(
+    deletedRefs.includes("/repos/mnrendra/demo/git/refs/heads/feat/already-deleted"),
+    true
+  );
+
+  // 3. Standing & staging branches (main, dev, chore/dependabot, release/v0.2.0, hotfix/v0.2.1) and fork PRs are NEVER deleted by runPrCloseMode
+  const beforeProtectedCount = deletedRefs.length;
+  for (const protectedHead of [
+    "main",
+    "dev",
+    "chore/dependabot",
+    "release/v0.2.0",
+    "hotfix/v0.2.1",
+  ]) {
+    await runPrCloseMode(
+      gh,
+      {
+        action: "closed",
+        pull_request: {
+          number: 82,
+          merged: true,
+          title: protectedHead === "chore/dependabot" ? "chore: dependabot" : "chore: sync main",
+          body: "",
+          base: { ref: "dev", repo: { full_name: "mnrendra/demo" } },
+          head: {
+            ref: protectedHead,
+            repo: { full_name: "mnrendra/demo", fork: false },
+          },
+          user: { login: "mnrendra", type: "User" },
+        },
+      },
+      cfg
+    );
+  }
+  await runPrCloseMode(
+    gh,
+    {
+      action: "closed",
+      pull_request: {
+        number: 83,
+        merged: true,
+        title: "fix: fork contribution",
+        body: "",
+        base: { ref: "dev", repo: { full_name: "mnrendra/demo" } },
+        head: {
+          ref: "fix/fork-contribution",
+          repo: { full_name: "forker/demo", fork: true },
+        },
+        user: { login: "forker", type: "User" },
+      },
+    },
+    cfg
+  );
+  assert.equal(
+    deletedRefs.length,
+    beforeProtectedCount,
+    "runPrCloseMode must never delete main, dev, chore/dependabot, release/*, hotfix/*, or fork branches"
+  );
 });

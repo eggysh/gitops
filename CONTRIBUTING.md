@@ -25,7 +25,8 @@ This repository follows Eggy's automated GitFlow branch and release workflow enf
    ```
 3. **Open a Pull Request** ([.github/PULL_REQUEST_TEMPLATE.md](./.github/PULL_REQUEST_TEMPLATE.md)):
    - **1 Issue = 1 Branch = 1 PR** with identical title (individual commits inside a task branch may use distinct Conventional Commit messages via `eggy commit`; `issues:` and `commits:` are populated automatically by `eggysh/gitops`, and merging closes the linked Issue and deletes the branch).
-   - **Work branch → `dev`**: Squash & Merge (`eggy push`).
+   - **Work branch → `dev`**: Squash & Merge (`eggy push`). All non-`fix` tasks (`feat`, `docs`, `refactor`, `perf`, `test`, `chore`, `ci`, `build`, `style`, `revert`, or breaking `!`) MUST branch from `dev` via `eggy task <type> "<summary>"` (never manual `git checkout -b`).
+   - **Staging (`release/v*`) & Hotfix (`hotfix/v*`) are strictly `fix/*`-ONLY**: Use `eggy task fix "<bug>" --release` (or `eggy hotfix "<bug>"` for production hotfixes); non-`fix` tasks auto-route to `dev`.
    - **`dev` → `release/v<version>` → `main`**: Cut staging branch `release/v<version>` via `eggy release`, verify CI & reviews, and promote via `eggy production` (or `/production`) so Eggy merges as a GitHub-Verified Merge Commit, mints cloud-signed annotated SemVer + floating (`v0`, `v0.1`) tags via `@eggyshbot`, publishes the SLSA-attested GitHub Release archive, and outputs the 1-click Marketplace version-picker link.
 
 ## Maintainer
