@@ -14,7 +14,7 @@ MANDATORY ISSUE RULES:
      Examples: `chore: update md files`, `feat: add rate limit check`, `fix: handle timeout error`
    - Release issue: `release: v<major>.<minor>.<patch>` (must be strictly higher than existing latest release)
      Examples: `release: v0.2.0`, `release: v1.0.0`
-2. Creating a regular issue automatically creates a dedicated branch checked out from `dev`.
+2. Creating a regular issue automatically creates a dedicated branch checked out from `dev` (every `release/*` and `hotfix/v*` branch strictly accepts ONLY non-breaking `fix: <summary>` -> `fix/*` tasks via `eggy task fix "<bug>" --release` or `eggy hotfix "<bug>"`; all non-`fix` and breaking `!` tasks always branch from `dev`).
 3. Security vulnerabilities: DO NOT open a public issue — report privately via SECURITY.md.
 -->
 
