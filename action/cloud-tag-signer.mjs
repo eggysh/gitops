@@ -14,7 +14,18 @@ const OPENSSH_MAGIC = Buffer.from("openssh-key-v1\0", "ascii");
 const REPO_NAME_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const COMMIT_SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 const TAG_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/;
-const EMAIL_RE = /^[^\s<>@]+@[^\s<>@]+\.[^\s<>@]+$/;
+
+function isValidSignerEmail(raw) {
+  if (!raw || raw.length > 254) return false;
+  const atIdx = raw.indexOf("@");
+  if (atIdx <= 0 || atIdx !== raw.lastIndexOf("@") || atIdx === raw.length - 1) return false;
+  const local = raw.slice(0, atIdx);
+  const domain = raw.slice(atIdx + 1);
+  if (/[\s<>]/.test(local) || /[\s<>]/.test(domain)) return false;
+  const dotIdx = domain.indexOf(".");
+  if (dotIdx <= 0 || domain.endsWith(".") || domain.includes("..")) return false;
+  return true;
+}
 
 function sshWireString(value) {
   const buf = Buffer.isBuffer(value) ? value : Buffer.from(String(value), "utf8");
@@ -150,7 +161,7 @@ export function resolveTagSignerConfig({ sshSigningKey = "", taggerName = "", ta
   }
   const signerName = rawName.replace(/[\r\n<>]+/g, " ").trim();
   const signerEmail = rawEmail.replace(/[\r\n\s<>]+/g, "").trim();
-  if (!signerName || !EMAIL_RE.test(signerEmail)) {
+  if (!signerName || !isValidSignerEmail(signerEmail)) {
     throw new ActionRuntimeError("Invalid tagger-name or tagger-email.");
   }
   return {
