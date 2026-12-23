@@ -80,8 +80,11 @@ async function withMockServer(handler, fn) {
 test("action.yml complies with GitHub Marketplace constraints and wires main + post node24 entrypoints", () => {
   const actionYml = readFileSync(join(ROOT_DIR, "action.yml"), "utf8");
   const nameMatch = actionYml.match(/^name:\s*"([^"]+)"/m);
+  const authorMatch = actionYml.match(/^author:\s*"([^"]+)"/m);
   const descMatch = actionYml.match(/^description:\s*"([^"]+)"/m);
   assert.equal(nameMatch?.[1], "Eggysh GitOps");
+  assert.equal(authorMatch?.[1], "Eggy");
+  assert.match(actionYml, /^branding:\s*\r?\n\s+icon:\s*"send"\r?\n\s+color:\s*"red"/m);
   assert.ok(descMatch?.[1] && descMatch[1].length > 10 && descMatch[1].length < 125);
   assert.match(actionYml, /using:\s*"node24"/);
   assert.match(actionYml, /main:\s*"action\/main\.mjs"/);
@@ -2661,7 +2664,7 @@ test("gitops action supports pure Node 24 SSHSIG Smart-HTTP tag push, floating t
   ).toString("base64");
   const tagSigner = resolveTagSignerConfig({
     sshSigningKey: pkcs8B64,
-    taggerName: "Eggysh Bot",
+    taggerName: "Eggy Bot",
     taggerEmail: "12345+eggyshbot@users.noreply.github.com",
   });
   assert.ok(tagSigner);

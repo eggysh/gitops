@@ -154,7 +154,7 @@ export function parseEd25519SigningPrivateKey(rawInput, comment = "eggyshbot@egg
 export function resolveTagSignerConfig({ sshSigningKey = "", taggerName = "", taggerEmail = "", env = process.env } = {}) {
   const rawKey = String(sshSigningKey || env.EGGY_TAG_SIGNING_PRIVATE_KEY || "").trim();
   const rawEmail = String(taggerEmail || env.EGGY_TAG_SIGNER_EMAIL || "").trim();
-  const rawName = String(taggerName || env.EGGY_TAG_SIGNER_NAME || "Eggysh Bot").trim() || "Eggysh Bot";
+  const rawName = String(taggerName || env.EGGY_TAG_SIGNER_NAME || "Eggy Bot").trim() || "Eggy Bot";
   if (!rawKey && !rawEmail) return null;
   if (!rawKey || !rawEmail) {
     throw new ActionRuntimeError("Both 'ssh-signing-key' and 'tagger-email' must be set together for direct SSH tag signing.");
