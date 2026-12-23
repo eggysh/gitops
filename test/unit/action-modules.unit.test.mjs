@@ -911,4 +911,80 @@ describe("action/main.mjs and action/post.mjs unit tests", () => {
       false
     );
   });
+
+  it("keeps README.md aligned with action.yml inputs, outputs, modes, and Documentation & Support bullet order", () => {
+    const repoRoot = new URL("../../", import.meta.url);
+    const actionYml = readFileSync(new URL("action.yml", repoRoot), "utf8");
+    const readme = readFileSync(new URL("README.md", repoRoot), "utf8");
+
+    const extractYamlSectionKeys = (yamlText, sectionName) => {
+      const lines = yamlText.split(/\r?\n/);
+      const keys = [];
+      let inSection = false;
+      for (const line of lines) {
+        if (!inSection) {
+          if (line.trim() === `${sectionName}:`) {
+            inSection = true;
+          }
+          continue;
+        }
+        if (/^[A-Za-z0-9_-]+:/.test(line)) {
+          break;
+        }
+        const keyMatch = /^ {2}([a-z][a-z0-9-]*):\s*$/.exec(line);
+        if (keyMatch) {
+          keys.push(keyMatch[1]);
+        }
+      }
+      return keys;
+    };
+
+    const actionInputs = extractYamlSectionKeys(actionYml, "inputs");
+    const actionOutputs = extractYamlSectionKeys(actionYml, "outputs");
+    assert.equal(actionInputs.length, 26, "action.yml should declare 26 inputs");
+    assert.equal(actionOutputs.length, 13, "action.yml should declare 13 outputs");
+
+    for (const inputName of actionInputs) {
+      assert.ok(
+        readme.includes(`**\`${inputName}\`**`),
+        `README.md must document action.yml input '${inputName}'`
+      );
+    }
+    for (const outputName of actionOutputs) {
+      assert.ok(
+        readme.includes(`**\`${outputName}\`**`),
+        `README.md must document action.yml output '${outputName}'`
+      );
+    }
+    for (const modeName of ["auto", "token", "issue", "pr-validate", "pr-merge", "pr-close", "release"]) {
+      assert.ok(
+        readme.includes(`**\`${modeName}\`**`),
+        `README.md must document execution mode '${modeName}'`
+      );
+    }
+
+    const lines = readme.split(/\r?\n/);
+    const sectionStart = lines.findIndex((line) => line.trim() === "## Documentation & Support");
+    assert.ok(sectionStart >= 0, "README.md must contain a '## Documentation & Support' section");
+    const sectionBullets = [];
+    for (let i = sectionStart + 1; i < lines.length; i += 1) {
+      const line = lines[i];
+      if (line.startsWith("## ")) break;
+      if (line.startsWith("- ")) {
+        sectionBullets.push(line.trim());
+      }
+    }
+
+    assert.ok(sectionBullets.length >= 2, "Documentation & Support must list at least 2 bullet items");
+    assert.match(
+      sectionBullets.at(-2) ?? "",
+      /^- \[Full Documentation \(`docs\.eggy\.sh`\)\]\(https:\/\/docs\.eggy\.sh\)$/,
+      "Full Documentation (docs.eggy.sh) must be its own bullet immediately above Eggy Studio (eggy.sh)"
+    );
+    assert.match(
+      sectionBullets.at(-1) ?? "",
+      /^- \[Eggy Studio \(`eggy\.sh`\)\]\(https:\/\/eggy\.sh\)$/,
+      "Eggy Studio (eggy.sh) must be the final bullet point in Documentation & Support"
+    );
+  });
 });
