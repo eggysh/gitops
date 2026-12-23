@@ -1,7 +1,7 @@
 {
   "name": "@eggysh/gitops",
-  "version": "0.0.1",
-  "description": "Zero-dependency Node 24 GitOps & GitFlow automation action for Eggy — Verified SemVer releases, 3-Tier Zero-Sync-Commit branch sync, and Zero-PAT OIDC GitHub App tokens.",
+  "version": "0.0.0-development",
+  "description": "Eggy GitHub Action to automate workflows, branch rules, software releases, and repository security.",
   "type": "module",
   "license": "MIT",
   "author": {
