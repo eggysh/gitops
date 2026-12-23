@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import { logWarning, parseTimeout, sanitizeMessage } from "./github.mjs";
 import { OIDC_USER_AGENT, isValidInstallationToken, normalizeApiUrl } from "./oidc.mjs";
 

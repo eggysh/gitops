@@ -1,6 +1,9 @@
+# Copyright (c) 2026 Eggy
+# Author: Muhammad Rendra (https://github.com/mnrendra)
+
 name: "Eggysh GitOps"
 description: "Eggy GitHub Action to automate workflows, branch rules, software releases, and repository security."
-author: "Eggysh"
+author: "Muhammad Rendra"
 branding:
   icon: "shield"
   color: "green"

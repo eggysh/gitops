@@ -87,4 +87,4 @@ For the complete input and output specification, visit [`docs.eggy.sh/guides/git
 
 ## License
 
-MIT
+Copyright (c) 2026 Eggy. Author: [Muhammad Rendra](https://github.com/mnrendra). Licensed under the [MIT License](./LICENSE).

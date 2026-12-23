@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -2662,7 +2667,7 @@ test("gitops action supports pure Node 24 SSHSIG Smart-HTTP tag push, floating t
   const tagSigner = resolveTagSignerConfig({
     sshSigningKey: pkcs8B64,
     taggerName: "Eggysh Bot",
-    taggerEmail: "12345+eggyshbot@users.noreply.github.com",
+    taggerEmail: "tagger@eggy.example",
   });
   assert.ok(tagSigner);
 

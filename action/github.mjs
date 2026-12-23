@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import { appendFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { pushSignedAnnotatedTagViaSmartHttp } from "./cloud-tag-signer.mjs";

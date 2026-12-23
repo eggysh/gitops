@@ -6,4 +6,4 @@ Security updates are applied to the latest stable release (`main`). Always pin `
 
 ## Reporting a Vulnerability
 
-Please report security vulnerabilities privately via [GitHub Private Vulnerability Reporting](https://github.com/eggysh/gitops/security/advisories/new) or email `security@eggy.sh`. Do not open public issues for undisclosed vulnerabilities.
+Please report security vulnerabilities privately via [GitHub Private Vulnerability Reporting](https://github.com/eggysh/gitops/security/advisories/new) or the [Eggy Support Security Portal](https://support.eggy.sh/?tab=ticket&category=security). Do not open public issues for undisclosed vulnerabilities.
