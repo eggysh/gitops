@@ -3,11 +3,25 @@
  * @author Muhammad Rendra <https://github.com/mnrendra>
  * @license MIT
  */
+import { realpathSync } from "node:fs";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { logWarning, parseTimeout, sanitizeMessage } from "./github.mjs";
 import { OIDC_USER_AGENT, isValidInstallationToken, normalizeApiUrl } from "./oidc.mjs";
 
-async function run() {
-  const token = process.env.STATE_token;
+export function isDirectExecution(metaUrl = import.meta.url, argv1 = process.argv[1]) {
+  if (!argv1) return false;
+  const selfPath = fileURLToPath(metaUrl);
+  if (resolve(argv1) === resolve(selfPath)) return true;
+  try {
+    return realpathSync(argv1) === realpathSync(selfPath);
+  } catch {
+    return false;
+  }
+}
+
+export async function run(env = process.env) {
+  const token = env.STATE_token;
   if (!token) return;
 
   if (!isValidInstallationToken(token)) {
@@ -19,15 +33,15 @@ async function run() {
 
   let baseUrl;
   try {
-    baseUrl = normalizeApiUrl(process.env.GITHUB_API_URL || "https://api.github.com", "GITHUB_API_URL", {
-      trustedApiHost: process.env.STATE_trusted_api_host || "",
+    baseUrl = normalizeApiUrl(env.GITHUB_API_URL || "https://api.github.com", "GITHUB_API_URL", {
+      trustedApiHost: env.STATE_trusted_api_host || "",
     });
   } catch (err) {
     logWarning(`Skipping token revocation: ${sanitizeMessage(err?.message || String(err))}`);
     return;
   }
 
-  const timeoutMs = parseTimeout(process.env.STATE_timeout_ms, 10000);
+  const timeoutMs = parseTimeout(env.STATE_timeout_ms, 10000);
 
   try {
     const res = await fetch(`${baseUrl}/installation/token`, {
@@ -54,4 +68,6 @@ async function run() {
   }
 }
 
-run();
+if (isDirectExecution()) {
+  run();
+}

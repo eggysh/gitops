@@ -392,7 +392,7 @@ export function createGitHubClient({
     }
 
     const text = await readBoundedResponseText(res);
-    let data = null;
+    let data;
     try {
       data = text ? JSON.parse(text) : null;
     } catch {
@@ -425,7 +425,7 @@ export function createGitHubClient({
     } catch (err) {
       return { status: res.status, ok: false, data: null, errors: [{ message: String(err?.message || err) }] };
     }
-    let json = {};
+    let json;
     try {
       json = text ? JSON.parse(text) : {};
     } catch {

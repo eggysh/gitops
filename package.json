@@ -43,11 +43,21 @@
     "node": ">=24.0.0"
   },
   "scripts": {
-    "check": "node --check action/cloud-tag-signer.mjs action/gitops.mjs action/github.mjs action/oidc.mjs action/handlers.mjs action/main.mjs action/post.mjs test/action.test.mjs scripts/verify-production-readiness.mjs",
+    "check": "node --check action/cloud-tag-signer.mjs action/gitops.mjs action/github.mjs action/oidc.mjs action/handlers.mjs action/main.mjs action/post.mjs test/action.test.mjs test/unit/action-modules.unit.test.mjs test/integration/gitops-modes.integration.test.mjs test/e2e/action-subprocess.e2e.test.mjs scripts/verify-security.mjs scripts/verify-production-readiness.mjs eslint.config.mjs",
     "check:production": "node scripts/verify-production-readiness.mjs",
-    "test": "node --test test/action.test.mjs",
-    "test:watch": "node --test --watch test/action.test.mjs",
-    "verify": "pnpm check:production && pnpm check && pnpm test"
+    "check:security": "node scripts/verify-security.mjs && node scripts/verify-production-readiness.mjs",
+    "lint": "eslint --max-warnings=0 \"action/**/*.mjs\" \"test/**/*.mjs\" \"scripts/**/*.mjs\" eslint.config.mjs",
+    "test:unit": "node --test \"test/unit/*.test.mjs\"",
+    "test:integration": "node --test \"test/integration/*.test.mjs\"",
+    "test:e2e": "node --test \"test/e2e/*.test.mjs\"",
+    "test": "node --test test/action.test.mjs \"test/unit/*.test.mjs\" \"test/integration/*.test.mjs\" \"test/e2e/*.test.mjs\"",
+    "test:watch": "node --test --watch test/action.test.mjs \"test/unit/*.test.mjs\" \"test/integration/*.test.mjs\" \"test/e2e/*.test.mjs\"",
+    "verify": "pnpm check:security && pnpm check && pnpm lint && pnpm test"
   },
-  "packageManager": "pnpm@12.30.1"
+  "packageManager": "pnpm@12.30.1",
+  "devDependencies": {
+    "@eslint/js": "^10",
+    "eslint": "^10.17.0",
+    "globals": "^17.14.0"
+  }
 }

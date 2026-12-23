@@ -72,7 +72,6 @@ const FORBIDDEN_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"])
 const SEMVER_PART = "(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-(alpha|beta|rc)\\.(0|[1-9]\\d*))?";
 const SEMVER_RE = new RegExp(`^v?${SEMVER_PART}$`);
 const RELEASE_TITLE_RE = new RegExp(`^release: v(${SEMVER_PART})$`);
-const RELEASE_BRANCH_RE = new RegExp(`^release/v(${SEMVER_PART})$`);
 const RELEASE_COMMIT_SUBJECT_RE = new RegExp(`^release: v(${SEMVER_PART})(?:\\s*\\(#\\d+\\))?$`);
 
 export class GitOpsError extends Error {}

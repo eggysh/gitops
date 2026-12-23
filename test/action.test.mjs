@@ -16,7 +16,6 @@ const ROOT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const MAIN_ENTRY = join(ROOT_DIR, "action", "main.mjs");
 const POST_ENTRY = join(ROOT_DIR, "action", "post.mjs");
 const HEAD_SHA = "1".repeat(40);
-const TAG_SHA = "2".repeat(40);
 const FAKE_JWT = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJyZXBvOm1ucmVuZHJhL2RlbW8ifQ.c2lnbmF0dXJl";
 const MINTED_TOKEN = "ghs_unifiedActionToken0123456789abcdef";
 
@@ -1150,7 +1149,7 @@ function makeQueueMockGh({ openPrs, queuedPrNumbers = [], queuedBehind = {}, ful
             "<!-- eggy-pr-guard -->",
             "🔒 **Pull Request Queued — Target Branch `dev` Is Currently Locked**",
             "",
-            `- Target branch 'dev' is currently locked while Pull Request #${queuedBehind[prNumber]} (\"feat: owner\") is still being processed.`,
+            `- Target branch 'dev' is currently locked while Pull Request #${queuedBehind[prNumber]} ("feat: owner") is still being processed.`,
           ].join("\n"),
         };
       }
@@ -3650,4 +3649,22 @@ test("security hardening: maskSecretLines masks every line of multiline SSH keys
     linkedIssues: [{ number: 6, title: "chore: dependabot", state: "open", isPullRequest: false }],
   });
   assert.equal(customPoolRes.ok, true, customPoolRes.errors.join("; "));
+});
+
+test("templates/ISSUE_TEMPLATE.md and templates/PULL_REQUEST_TEMPLATE.md enforce Eggy's 5 Strict Mandatory Task Rules", async () => {
+  const { readFileSync } = await import("node:fs");
+  const issueTpl = readFileSync(new URL("../templates/ISSUE_TEMPLATE.md", import.meta.url), "utf8");
+  const prTpl = readFileSync(new URL("../templates/PULL_REQUEST_TEMPLATE.md", import.meta.url), "utf8");
+  for (const [label, content] of [
+    ["ISSUE_TEMPLATE.md", issueTpl],
+    ["PULL_REQUEST_TEMPLATE.md", prTpl],
+  ]) {
+    assert.match(content, /unit tests/i, `${label} must require unit tests`);
+    assert.match(content, /integration/i, `${label} must reference integration tests`);
+    assert.match(content, /component/i, `${label} must reference component tests`);
+    assert.match(content, /E2E/i, `${label} must reference E2E tests`);
+    assert.match(content, /README\.md/, `${label} must require README.md updates when relevant`);
+    assert.match(content, /eslint/i, `${label} must require ESLint default lint check`);
+    assert.match(content, /security/i, `${label} must require security checks`);
+  }
 });

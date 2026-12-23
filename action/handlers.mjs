@@ -23,9 +23,7 @@ import {
   isDependabotSecurityPrTargetingMain,
   isHotfixStagingBranch,
   isReleaseStagingBranch,
-  isSystemMainToDevSyncPr,
   isTrustedBotPullRequest,
-  matchTrustedBotRule,
   parseIssueOrPrTitle,
   parseReleaseBranchVersion,
   parseReleaseCommitSubject,
@@ -1160,7 +1158,7 @@ export async function runIssueMode(gh, event, config) {
       false
     );
     if (!rawCandidate) return { matched: null, incompatible: null };
-    let candidate = "";
+    let candidate;
     try {
       candidate = validateBranchName(rawCandidate, "eggy-existing-branch");
     } catch {
@@ -3053,6 +3051,7 @@ export async function runReleaseMode(
         message: `Release ${target.tag}`,
         floatingTags: desiredFloatingTags,
         timeoutMs: config.timeoutMs || 20_000,
+        ...(oidcTagSign.env ? { env: oidcTagSign.env } : {}),
         logWarning,
       });
     }
@@ -3132,6 +3131,7 @@ export async function runReleaseMode(
           message: `Release ${target.tag}`,
           floatingTags: [majorTag, minorTag],
           timeoutMs: config.timeoutMs || 20_000,
+          ...(oidcTagSign.env ? { env: oidcTagSign.env } : {}),
           logWarning,
         });
       }
@@ -3489,7 +3489,7 @@ export async function promoteSyncBranchLinearlyOntoDev({
   const headTreeSha = headSha === mainSha ? mainTreeSha : await readCommitTreeSha(headSha);
   const headCommits = Array.isArray(cmpMainToHead.data?.commits) ? cmpMainToHead.data.commits : [];
 
-  let verifiedSyncTipSha = mainSha;
+  let verifiedSyncTipSha;
   let replayedCount = 0;
 
   if (headSha === mainSha || (mainTreeSha && headTreeSha && mainTreeSha === headTreeSha)) {
