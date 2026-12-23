@@ -851,4 +851,28 @@ describe("action/main.mjs and action/post.mjs unit tests", () => {
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it("enforces first-party eggysh latest-version template parity and Dependabot cooldown exclusions", () => {
+    const repoRoot = new URL("../../", import.meta.url);
+    const pinTargets = [
+      "README.md",
+      "templates/workflows/issue.yml",
+      "templates/workflows/pr.yml",
+      "templates/workflows/release.yml",
+    ];
+    const observed = new Set();
+    for (const rel of pinTargets) {
+      const content = readFileSync(new URL(rel, repoRoot), "utf8");
+      const matches = [...content.matchAll(/uses:\s*(eggysh\/gitops@[0-9a-f]{40}\s*#\s*v[^\r\n]+)/g)];
+      assert.ok(matches.length > 0, `${rel} must contain an immutable 40-char SHA eggysh/gitops pin`);
+      for (const m of matches) {
+        observed.add(m[1].trim());
+      }
+    }
+    assert.equal(observed.size, 1, `All template/README eggysh/gitops pins must match; got ${[...observed].join(", ")}`);
+
+    const dependabotYml = readFileSync(new URL(".github/dependabot.yml", repoRoot), "utf8");
+    assert.match(dependabotYml, /cooldown:\n\s+default-days: 7\n\s+exclude:\n\s+- "eggysh\/\*"/);
+    assert.match(dependabotYml, /cooldown:\n\s+default-days: 7\n\s+exclude:\n\s+- "@eggysh\/\*"/);
+  });
 });

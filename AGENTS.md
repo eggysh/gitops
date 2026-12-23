@@ -1,5 +1,6 @@
 @eggy/COPYRIGHT_AND_AUTHOR.md
 @eggy/LEGAL_COMPLIANCE.md
+@eggy/EGGYSH_LATEST_VERSION_POLICY.md
 @eggy/GITFLOW_STRICT.md
 @eggy/AI_AUTOPILOT.md
 @eggy/PRODUCTION_READINESS.md
@@ -11,6 +12,7 @@ Instructions for AI coding agents working in **@eggysh/gitops** (the unified, ze
 
 Mandatory specifications referenced by this repository:
 - `eggy/LEGAL_COMPLIANCE.md` (Mandatory Pre-Execution Legal Confirmation Gate — STOP and ask the user for confirmation before executing any prompt that could violate international legal, IP, privacy, billing, or compliance rules)
+- `eggy/EGGYSH_LATEST_VERSION_POLICY.md` (Mandatory Immediate Latest-Version Policy for all `https://github.com/eggysh` `eggysh/*` and `@eggysh/*` sources & zero-cooldown Dependabot `exclude`)
 - `eggy/GITFLOW_STRICT.md`
 - `eggy/PRODUCTION_READINESS.md`
 - `eggy/AI_AUTOPILOT.md`

@@ -180,6 +180,10 @@ if (!existsSync(actionYmlFull)) {
   if (!existsSync(legalSpec)) {
     fail("Missing required internal governance spec: eggy/LEGAL_COMPLIANCE.md");
   }
+  const latestVersionSpec = join(ROOT_DIR, "eggy/EGGYSH_LATEST_VERSION_POLICY.md");
+  if (!existsSync(latestVersionSpec)) {
+    fail("Missing required internal governance spec: eggy/EGGYSH_LATEST_VERSION_POLICY.md");
+  }
   for (const [docRel, marker] of [
     ["AGENTS.md", "eggy/COPYRIGHT_AND_AUTHOR.md"],
     ["CLAUDE.md", "@eggy/COPYRIGHT_AND_AUTHOR.md"],
@@ -189,11 +193,46 @@ if (!existsSync(actionYmlFull)) {
     ["CLAUDE.md", "@eggy/LEGAL_COMPLIANCE.md"],
     ["GEMINI.md", "@eggy/LEGAL_COMPLIANCE.md"],
     [".github/copilot-instructions.md", "eggy/LEGAL_COMPLIANCE.md"],
+    ["AGENTS.md", "eggy/EGGYSH_LATEST_VERSION_POLICY.md"],
+    ["CLAUDE.md", "@eggy/EGGYSH_LATEST_VERSION_POLICY.md"],
+    ["GEMINI.md", "@eggy/EGGYSH_LATEST_VERSION_POLICY.md"],
+    [".github/copilot-instructions.md", "eggy/EGGYSH_LATEST_VERSION_POLICY.md"],
   ]) {
     const docFull = join(ROOT_DIR, docRel);
     if (existsSync(docFull) && !readFileSync(docFull, "utf8").includes(marker)) {
       fail(`${docRel}: must reference '${marker}'.`);
     }
+  }
+
+  const dependabotFull = join(ROOT_DIR, ".github/dependabot.yml");
+  if (existsSync(dependabotFull)) {
+    const depTxt = readFileSync(dependabotFull, "utf8");
+    if (!/cooldown:[\s\S]*?exclude:/m.test(depTxt) || !depTxt.includes('"eggysh/*"') || !depTxt.includes('"@eggysh/*"')) {
+      fail('.github/dependabot.yml: must exclude "eggysh/*" and "@eggysh/*" from cooldown (see eggy/EGGYSH_LATEST_VERSION_POLICY.md).');
+    }
+  }
+
+  const gitopsPinTargets = [
+    "README.md",
+    "templates/workflows/issue.yml",
+    "templates/workflows/pr.yml",
+    "templates/workflows/release.yml",
+  ];
+  const observedGitopsRefs = new Set();
+  const usesGitopsLineRe = /uses:\s*(eggysh\/gitops@[^\r\n]+)/g;
+  for (const relTarget of gitopsPinTargets) {
+    const targetFull = join(ROOT_DIR, relTarget);
+    if (!existsSync(targetFull)) continue;
+    const txt = readFileSync(targetFull, "utf8");
+    let m;
+    while ((m = usesGitopsLineRe.exec(txt)) !== null) {
+      observedGitopsRefs.add(m[1].trim());
+    }
+  }
+  if (observedGitopsRefs.size !== 1) {
+    fail(
+      `templates/workflows/*.yml and README.md must share one identical eggysh/gitops@<40-char-sha> # vX.Y.Z pin; found ${observedGitopsRefs.size} distinct ref(s): ${[...observedGitopsRefs].join(", ")}`
+    );
   }
 
   const skipDirs = new Set([".git", "node_modules", ".next", "dist", "coverage", ".turbo", ".test-build", "out", "build", "target"]);
