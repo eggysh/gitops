@@ -134,6 +134,11 @@ export function buildOidcRequestUrl(requestUrl, audience) {
   if (url.protocol !== "https:" && !(url.protocol === "http:" && isLoopback)) {
     throw new ActionRuntimeError("ACTIONS_ID_TOKEN_REQUEST_URL must use HTTPS.");
   }
+  if (!isLoopback && isDisallowedNonLoopbackHost(url.hostname)) {
+    throw new ActionRuntimeError(
+      "ACTIONS_ID_TOKEN_REQUEST_URL points to a disallowed private or rebinding host."
+    );
+  }
   url.searchParams.set("audience", audience);
   return url.toString();
 }

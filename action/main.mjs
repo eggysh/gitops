@@ -16,6 +16,7 @@ import {
   getInput,
   logError,
   logWarning,
+  maskSecretLines,
   normalizeTrustedHost,
   parseBoolean,
   parseTimeout,
@@ -101,7 +102,7 @@ async function run() {
 
   const rawSshSigningKey = getInput("ssh-signing-key", "");
   if (rawSshSigningKey) {
-    console.log(`::add-mask::${rawSshSigningKey}`);
+    maskSecretLines(rawSshSigningKey);
   }
   const tagSigner = resolveTagSignerConfig({
     sshSigningKey: rawSshSigningKey,
@@ -138,14 +139,14 @@ async function run() {
         logWarning(
           `OIDC token minting unavailable (${err?.message || err}); falling back to explicit github-token.`
         );
-        console.log(`::add-mask::${explicitToken}`);
+        maskSecretLines(explicitToken);
         token = explicitToken;
       } else {
         throw err;
       }
     }
   } else if (token) {
-    console.log(`::add-mask::${token}`);
+    maskSecretLines(token);
   }
 
   if (mode === "token") {

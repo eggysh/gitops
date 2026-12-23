@@ -134,6 +134,10 @@ outputs:
     description: "HTML URL of the created GitHub Release (in 'release' mode)."
   merged-sha:
     description: "Merge commit SHA created on main-branch (in 'pr-merge' mode)."
+  skipped:
+    description: "Set to 'true' when the event was intentionally skipped without performing mutations."
+  dev-sync-status:
+    description: "Result status of the 3-Tier Zero-Sync-Commit main -> dev synchronization."
 
 runs:
   using: "node24"

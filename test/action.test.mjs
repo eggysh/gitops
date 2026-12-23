@@ -3573,3 +3573,76 @@ test("Tier-3 Zero-Sync-Commit in @eggysh/gitops: bot sync validation, idempotent
   assert.equal(c3.res.devSha, MAIN_SHA);
   assert.equal(c3.mintedMsgs.length, 0);
 });
+
+test("security hardening: maskSecretLines masks every line of multiline SSH keys, buildOidcRequestUrl blocks private/rebinding hosts, and fork dependabot pool PRs fail closed", async () => {
+  const { maskSecretLines, isDisallowedNonLoopbackHost } = await import("../action/github.mjs");
+  const { buildOidcRequestUrl } = await import("../action/oidc.mjs");
+  const { validatePullRequest } = await import("../action/gitops.mjs");
+
+  // 1. Multiline Ed25519 key emits ::add-mask:: for every line
+  const maskedLines = [];
+  const headerLine = ["-----BEGIN", "OPENSSH", "PRIVATE", "KEY-----"].join(" ");
+  const footerLine = ["-----END", "OPENSSH", "PRIVATE", "KEY-----"].join(" ");
+  const fakeKey = [
+    headerLine,
+    "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW",
+    "QyNTUxOQAAACBfakekeypayloadline2",
+    footerLine,
+  ].join("\n");
+  maskSecretLines(fakeKey, (line) => maskedLines.push(line));
+  assert.ok(maskedLines.includes(`::add-mask::${headerLine}`));
+  assert.ok(
+    maskedLines.includes(
+      "::add-mask::b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW"
+    )
+  );
+  assert.ok(maskedLines.includes("::add-mask::QyNTUxOQAAACBfakekeypayloadline2"));
+  assert.ok(maskedLines.includes(`::add-mask::${footerLine}`));
+
+  // 2. SSRF guards in buildOidcRequestUrl & isDisallowedNonLoopbackHost
+  assert.equal(isDisallowedNonLoopbackHost("localhost."), true);
+  assert.equal(isDisallowedNonLoopbackHost("sub.localhost"), true);
+  assert.equal(isDisallowedNonLoopbackHost("7f000001.nip.io"), true);
+  assert.equal(isDisallowedNonLoopbackHost("a9fea9fe.sslip.io"), true);
+  assert.throws(
+    () => buildOidcRequestUrl("https://169.254.169.254/latest/meta-data", "https://api.eggy.sh"),
+    /disallowed private or rebinding host/
+  );
+  assert.throws(
+    () => buildOidcRequestUrl("https://7f000001.nip.io/token", "https://api.eggy.sh"),
+    /disallowed private or rebinding host/
+  );
+  assert.throws(
+    () => buildOidcRequestUrl("https://sub.localhost/token", "https://api.eggy.sh"),
+    /disallowed private or rebinding host/
+  );
+  assert.ok(
+    buildOidcRequestUrl("https://pipelines.actions.githubusercontent.com/id", "https://api.eggy.sh").includes(
+      "audience=https%3A%2F%2Fapi.eggy.sh"
+    )
+  );
+
+  // 3. Dependabot pool promotion rejects forks and accepts custom dependabotPoolBranch on same repo
+  const forkPoolRes = validatePullRequest({
+    prTitle: "chore: dependabot",
+    prBody: "issues:\n- chore: dependabot (#5)",
+    baseRef: "dev",
+    headRef: "chore/dependabot",
+    dependabotPoolBranch: "chore/dependabot",
+    isSameRepo: false,
+    linkedIssues: [{ number: 5, title: "chore: dependabot", state: "open", isPullRequest: false }],
+  });
+  assert.equal(forkPoolRes.ok, false);
+  assert.ok(forkPoolRes.errors.some((e) => e.includes("must originate from the same repository")));
+
+  const customPoolRes = validatePullRequest({
+    prTitle: "chore: dependabot",
+    prBody: "issues:\n- chore: dependabot (#6)",
+    baseRef: "dev",
+    headRef: "chore/deps-pool",
+    dependabotPoolBranch: "chore/deps-pool",
+    isSameRepo: true,
+    linkedIssues: [{ number: 6, title: "chore: dependabot", state: "open", isPullRequest: false }],
+  });
+  assert.equal(customPoolRes.ok, true, customPoolRes.errors.join("; "));
+});

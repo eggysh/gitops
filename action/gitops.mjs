@@ -1391,6 +1391,7 @@ export function validatePullRequest({
   devBranch = "dev",
   releaseBranch = "release/v*",
   hotfixBranch = "hotfix",
+  dependabotPoolBranch = null,
   allowedTypes = DEFAULT_COMMIT_TYPES,
   branchMatrix = null,
   isSameRepo = true,
@@ -1409,6 +1410,7 @@ export function validatePullRequest({
       devBranch,
       releaseBranch,
       hotfixBranch,
+      dependabotPoolBranch,
       allowedTypes,
     });
   const releaseStem =
@@ -1475,6 +1477,19 @@ export function validatePullRequest({
     };
   }
 
+  const isPoolPromotionTarget =
+    Boolean(matrix.dependabotPoolBranch) &&
+    headRef === matrix.dependabotPoolBranch &&
+    matrix.devCandidates.includes(baseRef);
+  if (isPoolPromotionTarget && !isSameRepo) {
+    errors.push(
+      `Pull Requests from '${headRef}' into '${baseRef}' must originate from the same repository, not a fork.`
+    );
+    return { ok: false, errors, parsedTitle: null };
+  }
+  const isValidDependabotPoolPromotion =
+    isPoolPromotionTarget && isSameRepo && title === DEFAULT_DEPENDABOT_POOL_ISSUE_TITLE;
+
   const isTrustedSystemSyncBot =
     isSystemMainToDevSyncPr({
       headRef,
@@ -1525,7 +1540,8 @@ export function validatePullRequest({
   }
 
   const sourceMatched =
-    targetRule.allowedSources.includes(headRef) && (!targetRule.sameRepoForSources || isSameRepo);
+    (targetRule.allowedSources.includes(headRef) || isValidDependabotPoolPromotion) &&
+    (!targetRule.sameRepoForSources || isSameRepo);
   const prefixMatched =
     matchesAnyPrefix(headRef, targetRule.allowedPrefixes) &&
     (!targetRule.sameRepoForSources ||
