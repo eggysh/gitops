@@ -874,5 +874,41 @@ describe("action/main.mjs and action/post.mjs unit tests", () => {
     const dependabotYml = readFileSync(new URL(".github/dependabot.yml", repoRoot), "utf8");
     assert.match(dependabotYml, /cooldown:\n\s+default-days: 7\n\s+exclude:\n\s+- "eggysh\/\*"/);
     assert.match(dependabotYml, /cooldown:\n\s+default-days: 7\n\s+exclude:\n\s+- "@eggysh\/\*"/);
+    assert.match(dependabotYml, /groups:\n\s+eggysh:\n\s+patterns:\n\s+- "eggysh\/\*"/);
+    assert.match(dependabotYml, /groups:\n\s+eggysh:\n\s+patterns:\n\s+- "@eggysh\/\*"/);
+
+    // Official Eggy first-party stable Dependabot classifier (0.x minor & major allowed; mixed/3rd-party/pre-release rejected)
+    assert.equal(
+      gitopsMod.isOfficialEggyFirstPartyDependabotUpdate({
+        title: "chore(deps): bump eggysh/gitops from 0.1.2 to 0.3.0",
+      }),
+      true
+    );
+    assert.equal(
+      gitopsMod.isOfficialEggyFirstPartyDependabotUpdate({
+        title: "chore(deps): bump the eggysh group across 1 directory with 2 updates",
+        body: "Updates `@eggysh/core` from 0.2.0 to 0.3.0\nUpdates `@eggysh/cli` from 0.2.0 to 0.3.0",
+      }),
+      true
+    );
+    assert.equal(
+      gitopsMod.isOfficialEggyFirstPartyDependabotUpdate({
+        title: "chore(deps): bump @eggysh/cli from 0.3.0 to 0.4.0-rc.1",
+      }),
+      false
+    );
+    assert.equal(
+      gitopsMod.isOfficialEggyFirstPartyDependabotUpdate({
+        title: "chore(deps): bump the eggysh group with 2 updates",
+        body: "Updates `@eggysh/core` from 0.2.0 to 0.3.0\nUpdates `lodash` from 4.17.20 to 4.17.21",
+      }),
+      false
+    );
+    assert.equal(
+      gitopsMod.isOfficialEggyFirstPartyDependabotUpdate({
+        title: "chore(deps): bump hono from 0.1.0 to 0.2.0",
+      }),
+      false
+    );
   });
 });

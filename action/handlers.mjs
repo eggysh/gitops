@@ -20,6 +20,7 @@ import {
   hasBreakingChangeMarker,
   hasBreakingCommit,
   isDependabotPrSafeMinorOrPatch,
+  isOfficialEggyFirstPartyDependabotUpdate,
   isDependabotSecurityPrTargetingMain,
   isHotfixStagingBranch,
   isReleaseStagingBranch,
@@ -1668,10 +1669,16 @@ export async function runPrValidateMode(gh, event, config) {
     if (retargetRes.ok) {
       effectiveBaseRef = retargetBase;
       retargetedSecurityPr = true;
+      const isEggyFirstPartySecurityPr = isOfficialEggyFirstPartyDependabotUpdate({
+        title: prTitle,
+        headRef,
+        body: effectivePrBody,
+      });
       const safeMinorPatchInPool =
-        effectiveConfig.dependabotMode === "branch-pool" &&
-        effectiveBaseRef === effectiveConfig.dependabotPoolBranch &&
-        isDependabotPrSafeMinorOrPatch({ title: prTitle, headRef, body: effectivePrBody });
+        isEggyFirstPartySecurityPr ||
+        (effectiveConfig.dependabotMode === "branch-pool" &&
+          effectiveBaseRef === effectiveConfig.dependabotPoolBranch &&
+          isDependabotPrSafeMinorOrPatch({ title: prTitle, headRef, body: effectivePrBody }));
       if (effectiveConfig.dependabotMode !== "auto-merge" && !safeMinorPatchInPool && !effectiveDraft) {
         await parkPullRequestAsDraftOrThrow(gh, {
           prNumber,
@@ -1728,15 +1735,23 @@ export async function runPrValidateMode(gh, event, config) {
   // Auto-park trusted-bot PRs as Draft ("Virtual Draft Pool") when `dependabotMode !== 'auto-merge'`.
   // Non-draft major/unclassified updates also retry parking on `synchronize`/`reopened` so a
   // transient GraphQL failure on `opened` cannot leave a major update unparked.
-  const isSafeMinorOrPatch = isDependabotPrSafeMinorOrPatch({
+  const isEggyFirstParty = isOfficialEggyFirstPartyDependabotUpdate({
     title: prTitle,
     headRef,
     body: effectivePrBody,
   });
+  const isSafeMinorOrPatch =
+    isEggyFirstParty ||
+    isDependabotPrSafeMinorOrPatch({
+      title: prTitle,
+      headRef,
+      body: effectivePrBody,
+    });
   const isMinorPatchIntoBranchPool =
-    effectiveConfig.dependabotMode === "branch-pool" &&
-    effectiveBaseRef === effectiveConfig.dependabotPoolBranch &&
-    isSafeMinorOrPatch;
+    isEggyFirstParty ||
+    (effectiveConfig.dependabotMode === "branch-pool" &&
+      effectiveBaseRef === effectiveConfig.dependabotPoolBranch &&
+      isSafeMinorOrPatch);
   const isRetryEvent = eventAction === "synchronize" || eventAction === "reopened";
   let shouldRetryDraftPark = false;
   if (

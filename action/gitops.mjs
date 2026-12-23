@@ -445,6 +445,94 @@ export function isDependabotPrSafeMinorOrPatch({ title = "", headRef: _headRef =
   return true;
 }
 
+const STABLE_SEMVER_VERSION_RE =
+  /^v?([0-9]{1,8})\.([0-9]{1,8})(?:\.([0-9]{1,8}))?$/i;
+const OFFICIAL_EGGY_SINGLE_BUMP_RE =
+  /\bbump[ \t]{1,8}`?(eggysh\/[a-z0-9._-]+|@eggysh\/[a-z0-9._-]+)`?[ \t]{1,8}from[ \t]{1,8}([^\s,;()]{1,64})[ \t]{1,8}to[ \t]{1,8}([^\s,;()]{1,64})/i;
+const OFFICIAL_EGGY_GROUP_TITLE_RE =
+  /\bbump[ \t]{1,8}the[ \t]{1,8}`?eggysh`?[ \t]{1,8}group\b/i;
+const OFFICIAL_EGGY_UPDATES_LINE_RE =
+  /^(?:[-*][ \t]{1,4})?updates[ \t]{1,4}`?(eggysh\/[a-z0-9._-]+|@eggysh\/[a-z0-9._-]+)`?[ \t]{1,8}from[ \t]{1,8}([^\s,;()]{1,64})[ \t]{1,8}to[ \t]{1,8}([^\s,;()]{1,64})/i;
+
+function isStableNonDowngradeEggySemverPair(rawFrom, rawTo) {
+  const cleanFrom = trimVersionTokenEdgePunctuation(rawFrom);
+  const cleanTo = trimVersionTokenEdgePunctuation(rawTo);
+  const parsedFrom = STRICT_SEMVER_VERSION_RE.exec(cleanFrom);
+  const parsedTo = STABLE_SEMVER_VERSION_RE.exec(cleanTo);
+  if (!parsedFrom || !parsedTo) return false;
+  const fromMajor = Number(parsedFrom[1]);
+  const fromMinor = Number(parsedFrom[2]);
+  const fromPatch = Number(parsedFrom[3] ?? "0");
+  const toMajor = Number(parsedTo[1]);
+  const toMinor = Number(parsedTo[2]);
+  const toPatch = Number(parsedTo[3] ?? "0");
+  if (
+    !Number.isSafeInteger(fromMajor) ||
+    !Number.isSafeInteger(fromMinor) ||
+    !Number.isSafeInteger(fromPatch) ||
+    !Number.isSafeInteger(toMajor) ||
+    !Number.isSafeInteger(toMinor) ||
+    !Number.isSafeInteger(toPatch)
+  ) {
+    return false;
+  }
+  if (toMajor !== fromMajor) return toMajor > fromMajor;
+  if (toMinor !== fromMinor) return toMinor > fromMinor;
+  return toPatch >= fromPatch;
+}
+
+export function isOfficialEggyFirstPartyDependabotUpdate({ title = "", headRef: _headRef = "", body = "" } = {}) {
+  const cleanTitle = String(title ?? "").trim();
+  const cleanBody = String(body ?? "").trim();
+  if (!cleanTitle) return false;
+
+  const combined = `${cleanTitle}\n${cleanBody}`;
+  if (
+    /\bbreaking\b/i.test(cleanTitle) ||
+    /^[a-z][a-z0-9-]*(?:\([^)]+\))?!:/m.test(combined) ||
+    /\bBREAKING CHANGE\b/.test(combined)
+  ) {
+    return false;
+  }
+
+  const updateLines = [];
+  if (cleanBody) {
+    for (const rawLine of cleanBody.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (DEPENDABOT_UPDATE_LINE_RE.test(line) && !DEPENDABOT_GROUP_UPDATE_LINE_RE.test(line)) {
+        updateLines.push(line);
+      }
+    }
+  }
+
+  const singleMatch = OFFICIAL_EGGY_SINGLE_BUMP_RE.exec(cleanTitle);
+  if (singleMatch) {
+    if (!isStableNonDowngradeEggySemverPair(singleMatch[2] ?? "", singleMatch[3] ?? "")) {
+      return false;
+    }
+    for (const line of updateLines) {
+      const lineMatch = OFFICIAL_EGGY_UPDATES_LINE_RE.exec(line);
+      if (!lineMatch || !isStableNonDowngradeEggySemverPair(lineMatch[2] ?? "", lineMatch[3] ?? "")) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  if (OFFICIAL_EGGY_GROUP_TITLE_RE.test(cleanTitle)) {
+    if (updateLines.length === 0) return false;
+    for (const line of updateLines) {
+      const lineMatch = OFFICIAL_EGGY_UPDATES_LINE_RE.exec(line);
+      if (!lineMatch || !isStableNonDowngradeEggySemverPair(lineMatch[2] ?? "", lineMatch[3] ?? "")) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  return false;
+}
+
 /**
  * Build the complete target-branch governance matrix from configurable inputs
  * (with sensible defaults) plus optional `branch-matrix` JSON overrides.
