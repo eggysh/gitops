@@ -124,7 +124,7 @@ export async function run(env = process.env) {
   }
   const tagSigner = resolveTagSignerConfig({
     sshSigningKey: rawSshSigningKey,
-    taggerName: getInput("tagger-name", "Eggysh Bot", env),
+    taggerName: getInput("tagger-name", "Eggy Bot", env),
     taggerEmail: getInput("tagger-email", "", env),
     env,
   });

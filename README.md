@@ -1,4 +1,4 @@
-# Eggysh GitOps (`@eggysh/gitops`)
+# Eggy GitOps (`@eggysh/gitops`)
 
 Eggy GitHub Action to automate workflows, branch rules, software releases, and repository security.
 

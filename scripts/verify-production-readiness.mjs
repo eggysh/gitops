@@ -161,8 +161,11 @@ if (!existsSync(actionYmlFull)) {
   if (!/^name:\s*["']?Eggysh GitOps["']?\s*$/m.test(actionTxt)) {
     fail('action.yml must declare name: "Eggysh GitOps".');
   }
-  if (!/^author:\s*["']?Muhammad Rendra["']?\s*$/m.test(actionTxt)) {
-    fail('action.yml must declare author: "Muhammad Rendra".');
+  if (!/^author:\s*["']?Eggy["']?\s*$/m.test(actionTxt)) {
+    fail('action.yml must declare author: "Eggy".');
+  }
+  if (!/^branding:\s*\r?\n\s+icon:\s*["']?send["']?\s*\r?\n\s+color:\s*["']?red["']?\s*$/m.test(actionTxt)) {
+    fail('action.yml must declare standardized Eggy branding (icon: "send", color: "red").');
   }
   if (!/^\s+using:\s*["']?node24["']?\s*$/m.test(actionTxt)) {
     fail('action.yml runs.using must target "node24".');
