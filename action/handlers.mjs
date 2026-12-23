@@ -1228,12 +1228,18 @@ async function findOpenIssuesByExactTitle(
   gh,
   targetTitle,
   headRef,
-  { trustedAssociations = null, requireTrusted = false } = {}
+  {
+    trustedAssociations = null,
+    requireTrusted = false,
+    disambiguateByHeadSuffix = true,
+    returnSearchMeta = false,
+  } = {}
 ) {
   const wanted = String(targetTitle ?? "").trim();
-  if (!wanted) return [];
+  if (!wanted) return returnSearchMeta ? { matches: [], incomplete: false } : [];
 
   let matches = [];
+  let incomplete = false;
   for (let page = 1; page <= 10; page += 1) {
     const res = await gh.rest(`/repos/${gh.repository}/issues?state=open&per_page=100&page=${page}`);
     if (!res.ok || !Array.isArray(res.data)) {
@@ -1263,6 +1269,7 @@ async function findOpenIssuesByExactTitle(
       }
     }
     if (res.data.length < 100) break;
+    if (page === 10) incomplete = true;
   }
 
   if (requireTrusted && trustedAssociations && !trustedAssociations.has("*")) {
@@ -1271,11 +1278,14 @@ async function findOpenIssuesByExactTitle(
     );
   }
 
-  if (matches.length > 1 && headRef) {
+  if (disambiguateByHeadSuffix && matches.length > 1 && headRef) {
     const suffixMatch = String(headRef).match(/-(\d+)$/);
     if (suffixMatch) {
       const bySuffix = matches.find((m) => m.number === Number(suffixMatch[1]));
-      if (bySuffix) return [bySuffix];
+      if (bySuffix) {
+        const resolved = [bySuffix];
+        return returnSearchMeta ? { matches: resolved, incomplete } : resolved;
+      }
     }
   }
 
@@ -1283,10 +1293,12 @@ async function findOpenIssuesByExactTitle(
     const trustedOnly = matches.filter(
       (m) => !m.authorAssociation || isTrustedAuthorAssociation(m.authorAssociation, trustedAssociations)
     );
-    if (trustedOnly.length === 1) return trustedOnly;
+    if (trustedOnly.length === 1) {
+      return returnSearchMeta ? { matches: trustedOnly, incomplete } : trustedOnly;
+    }
   }
 
-  return matches;
+  return returnSearchMeta ? { matches, incomplete } : matches;
 }
 
 async function findConflictingOpenPrs(gh, { currentPrNumber, issueNumber, issueTitle }) {
@@ -2161,6 +2173,26 @@ function isEphemeralTaskWorkBranch(rawHeadRef, config = null) {
     poolBranch,
     ...devCandidates,
   ]);
+  for (const extraSource of [
+    ...(Array.isArray(config?.devAllowedSources) ? config.devAllowedSources : []),
+    ...(Array.isArray(config?.mainAllowedSources) ? config.mainAllowedSources : []),
+  ]) {
+    const name = String(extraSource || "").trim();
+    if (name) protectedExact.add(name);
+  }
+  const matrixTargets = config?.branchMatrix?.targets;
+  if (matrixTargets && typeof matrixTargets.entries === "function") {
+    for (const [targetName, rule] of matrixTargets.entries()) {
+      const normalizedTarget = String(targetName || "").trim();
+      if (normalizedTarget) protectedExact.add(normalizedTarget);
+      if (Array.isArray(rule?.allowedSources)) {
+        for (const src of rule.allowedSources) {
+          const normalizedSrc = String(src || "").trim();
+          if (normalizedSrc) protectedExact.add(normalizedSrc);
+        }
+      }
+    }
+  }
   if (protectedExact.has(headRef)) return false;
 
   const releaseStem = getReleaseStem(config);
@@ -2227,6 +2259,38 @@ export async function runPrCloseMode(gh, event, config = null) {
       return;
     }
     try {
+      const owner = String(gh.repository || "").split("/")[0] || "";
+      const expectedHeadSha = String(pr.head?.sha || "").trim();
+      if (expectedHeadSha) {
+        const refRes = await gh.rest(
+          `/repos/${gh.repository}/git/ref/heads/${encodeRef(headRef)}`
+        );
+        if (refRes?.status === 404) {
+          return;
+        }
+        const liveSha = String(refRes?.data?.object?.sha || "").trim();
+        if (!refRes?.ok || !liveSha || liveSha !== expectedHeadSha) {
+          return;
+        }
+      }
+      const [openHeadRes, openBaseRes] = await Promise.all([
+        gh.rest(
+          `/repos/${gh.repository}/pulls?state=open&head=${encodeURIComponent(`${owner}:${headRef}`)}&per_page=5`
+        ),
+        gh.rest(
+          `/repos/${gh.repository}/pulls?state=open&base=${encodeURIComponent(headRef)}&per_page=5`
+        ),
+      ]);
+      if (
+        !openHeadRes?.ok ||
+        !Array.isArray(openHeadRes.data) ||
+        openHeadRes.data.length > 0 ||
+        !openBaseRes?.ok ||
+        !Array.isArray(openBaseRes.data) ||
+        openBaseRes.data.length > 0
+      ) {
+        return;
+      }
       const delRes = await gh.rest(
         `/repos/${gh.repository}/git/refs/heads/${encodeRef(headRef)}`,
         { method: "DELETE" }
@@ -2247,9 +2311,24 @@ export async function runPrCloseMode(gh, event, config = null) {
   if (issueNumbers.length === 0) {
     if (isWorkBranch && prTitle) {
       try {
-        const matched = await findOpenIssuesByExactTitle(gh, prTitle, headRef, {
-          trustedAssociations: config?.branchAuthorAssociations || null,
-        });
+        const { matches: matched, incomplete } = await findOpenIssuesByExactTitle(
+          gh,
+          prTitle,
+          headRef,
+          {
+            trustedAssociations: config?.branchAuthorAssociations || null,
+            disambiguateByHeadSuffix: false,
+            returnSearchMeta: true,
+          }
+        );
+        if (incomplete) {
+          logWarning(
+            `Open issue search reached pagination limit while matching merged PR #${pr.number} ("${prTitle}"); skipping exact-title auto-close to avoid ambiguity.`
+          );
+          await cleanupMergedTaskWorkBranchIfNeeded();
+          await unlockNextIfNeeded();
+          return;
+        }
         if (matched.length === 1) {
           const fallbackNum = matched[0].number;
           const closeFallbackRes = await gh.rest(`/repos/${gh.repository}/issues/${fallbackNum}`, {
