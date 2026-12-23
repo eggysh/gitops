@@ -26,3 +26,11 @@ MANDATORY ISSUE RULES:
 ## Acceptance Criteria
 
 - [ ]
+
+## Mandatory Eggy Task Checklist (Strict Definition of Done)
+
+- [ ] **1. 100% Unit Test Coverage + Integration, UI Component, & E2E Tests:** Add/update unit tests for 100% unit test coverage (zero untested code), plus integration tests, UI component tests (when UI surfaces exist), and E2E tests for this task.
+- [ ] **2. `README.md` Synchronized:** Update `README.md` whenever this task relates to documented behavior or affects repository users/readers.
+- [ ] **3. All Test Suites Executed (100% Pass):** Run unit (`pnpm test:unit`), integration (`pnpm test:integration`), UI component, and E2E (`pnpm test:e2e`) test suites (`pnpm test`) with 100% pass.
+- [ ] **4. ESLint Code Lint Executed (`--max-warnings=0`):** Run `pnpm lint` (`eslint --max-warnings=0`) with zero errors and zero warnings.
+- [ ] **5. Zero-Risk Security Check Executed (`pnpm check:security`):** Run `pnpm check:security` (secret/private-key, Trojan Source BiDi `CVE-2021-42574`, tracked-file, zero-runtime-dependency, and production-readiness verifiers) with zero findings.

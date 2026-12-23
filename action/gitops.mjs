@@ -1,4 +1,9 @@
 /**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
+/**
  * Pure, zero-dependency GitOps validation, configurable branch topology matrix,
  * trusted GitHub Bot rules, SemVer 2.0, and Conventional Commits changelog generator.
  */
@@ -67,7 +72,6 @@ const FORBIDDEN_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"])
 const SEMVER_PART = "(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-(alpha|beta|rc)\\.(0|[1-9]\\d*))?";
 const SEMVER_RE = new RegExp(`^v?${SEMVER_PART}$`);
 const RELEASE_TITLE_RE = new RegExp(`^release: v(${SEMVER_PART})$`);
-const RELEASE_BRANCH_RE = new RegExp(`^release/v(${SEMVER_PART})$`);
 const RELEASE_COMMIT_SUBJECT_RE = new RegExp(`^release: v(${SEMVER_PART})(?:\\s*\\(#\\d+\\))?$`);
 
 export class GitOpsError extends Error {}
@@ -439,6 +443,94 @@ export function isDependabotPrSafeMinorOrPatch({ title = "", headRef: _headRef =
   }
 
   return true;
+}
+
+const STABLE_SEMVER_VERSION_RE =
+  /^v?([0-9]{1,8})\.([0-9]{1,8})(?:\.([0-9]{1,8}))?$/i;
+const OFFICIAL_EGGY_SINGLE_BUMP_RE =
+  /\bbump[ \t]{1,8}`?(eggysh\/[a-z0-9._-]+|@eggysh\/[a-z0-9._-]+)`?[ \t]{1,8}from[ \t]{1,8}([^\s,;()]{1,64})[ \t]{1,8}to[ \t]{1,8}([^\s,;()]{1,64})/i;
+const OFFICIAL_EGGY_GROUP_TITLE_RE =
+  /\bbump[ \t]{1,8}the[ \t]{1,8}`?eggysh`?[ \t]{1,8}group\b/i;
+const OFFICIAL_EGGY_UPDATES_LINE_RE =
+  /^(?:[-*][ \t]{1,4})?updates[ \t]{1,4}`?(eggysh\/[a-z0-9._-]+|@eggysh\/[a-z0-9._-]+)`?[ \t]{1,8}from[ \t]{1,8}([^\s,;()]{1,64})[ \t]{1,8}to[ \t]{1,8}([^\s,;()]{1,64})/i;
+
+function isStableNonDowngradeEggySemverPair(rawFrom, rawTo) {
+  const cleanFrom = trimVersionTokenEdgePunctuation(rawFrom);
+  const cleanTo = trimVersionTokenEdgePunctuation(rawTo);
+  const parsedFrom = STRICT_SEMVER_VERSION_RE.exec(cleanFrom);
+  const parsedTo = STABLE_SEMVER_VERSION_RE.exec(cleanTo);
+  if (!parsedFrom || !parsedTo) return false;
+  const fromMajor = Number(parsedFrom[1]);
+  const fromMinor = Number(parsedFrom[2]);
+  const fromPatch = Number(parsedFrom[3] ?? "0");
+  const toMajor = Number(parsedTo[1]);
+  const toMinor = Number(parsedTo[2]);
+  const toPatch = Number(parsedTo[3] ?? "0");
+  if (
+    !Number.isSafeInteger(fromMajor) ||
+    !Number.isSafeInteger(fromMinor) ||
+    !Number.isSafeInteger(fromPatch) ||
+    !Number.isSafeInteger(toMajor) ||
+    !Number.isSafeInteger(toMinor) ||
+    !Number.isSafeInteger(toPatch)
+  ) {
+    return false;
+  }
+  if (toMajor !== fromMajor) return toMajor > fromMajor;
+  if (toMinor !== fromMinor) return toMinor > fromMinor;
+  return toPatch >= fromPatch;
+}
+
+export function isOfficialEggyFirstPartyDependabotUpdate({ title = "", headRef: _headRef = "", body = "" } = {}) {
+  const cleanTitle = String(title ?? "").trim();
+  const cleanBody = String(body ?? "").trim();
+  if (!cleanTitle) return false;
+
+  const combined = `${cleanTitle}\n${cleanBody}`;
+  if (
+    /\bbreaking\b/i.test(cleanTitle) ||
+    /^[a-z][a-z0-9-]*(?:\([^)]+\))?!:/m.test(combined) ||
+    /\bBREAKING CHANGE\b/.test(combined)
+  ) {
+    return false;
+  }
+
+  const updateLines = [];
+  if (cleanBody) {
+    for (const rawLine of cleanBody.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (DEPENDABOT_UPDATE_LINE_RE.test(line) && !DEPENDABOT_GROUP_UPDATE_LINE_RE.test(line)) {
+        updateLines.push(line);
+      }
+    }
+  }
+
+  const singleMatch = OFFICIAL_EGGY_SINGLE_BUMP_RE.exec(cleanTitle);
+  if (singleMatch) {
+    if (!isStableNonDowngradeEggySemverPair(singleMatch[2] ?? "", singleMatch[3] ?? "")) {
+      return false;
+    }
+    for (const line of updateLines) {
+      const lineMatch = OFFICIAL_EGGY_UPDATES_LINE_RE.exec(line);
+      if (!lineMatch || !isStableNonDowngradeEggySemverPair(lineMatch[2] ?? "", lineMatch[3] ?? "")) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  if (OFFICIAL_EGGY_GROUP_TITLE_RE.test(cleanTitle)) {
+    if (updateLines.length === 0) return false;
+    for (const line of updateLines) {
+      const lineMatch = OFFICIAL_EGGY_UPDATES_LINE_RE.exec(line);
+      if (!lineMatch || !isStableNonDowngradeEggySemverPair(lineMatch[2] ?? "", lineMatch[3] ?? "")) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  return false;
 }
 
 /**
@@ -1391,6 +1483,7 @@ export function validatePullRequest({
   devBranch = "dev",
   releaseBranch = "release/v*",
   hotfixBranch = "hotfix",
+  dependabotPoolBranch = null,
   allowedTypes = DEFAULT_COMMIT_TYPES,
   branchMatrix = null,
   isSameRepo = true,
@@ -1409,6 +1502,7 @@ export function validatePullRequest({
       devBranch,
       releaseBranch,
       hotfixBranch,
+      dependabotPoolBranch,
       allowedTypes,
     });
   const releaseStem =
@@ -1475,6 +1569,19 @@ export function validatePullRequest({
     };
   }
 
+  const isPoolPromotionTarget =
+    Boolean(matrix.dependabotPoolBranch) &&
+    headRef === matrix.dependabotPoolBranch &&
+    matrix.devCandidates.includes(baseRef);
+  if (isPoolPromotionTarget && !isSameRepo) {
+    errors.push(
+      `Pull Requests from '${headRef}' into '${baseRef}' must originate from the same repository, not a fork.`
+    );
+    return { ok: false, errors, parsedTitle: null };
+  }
+  const isValidDependabotPoolPromotion =
+    isPoolPromotionTarget && isSameRepo && title === DEFAULT_DEPENDABOT_POOL_ISSUE_TITLE;
+
   const isTrustedSystemSyncBot =
     isSystemMainToDevSyncPr({
       headRef,
@@ -1525,7 +1632,8 @@ export function validatePullRequest({
   }
 
   const sourceMatched =
-    targetRule.allowedSources.includes(headRef) && (!targetRule.sameRepoForSources || isSameRepo);
+    (targetRule.allowedSources.includes(headRef) || isValidDependabotPoolPromotion) &&
+    (!targetRule.sameRepoForSources || isSameRepo);
   const prefixMatched =
     matchesAnyPrefix(headRef, targetRule.allowedPrefixes) &&
     (!targetRule.sameRepoForSources ||

@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import { appendFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { pushSignedAnnotatedTagViaSmartHttp } from "./cloud-tag-signer.mjs";
@@ -29,6 +34,25 @@ export function logError(message) {
 
 export function logWarning(message) {
   console.log(`::warning::${sanitizeMessage(message)}`);
+}
+
+export function maskSecretLines(secret, write = console.log) {
+  const raw = String(secret ?? "");
+  if (!raw) return;
+  const seen = new Set();
+  const emit = (val) => {
+    if (!val || seen.has(val)) return;
+    seen.add(val);
+    write(`::add-mask::${val}`);
+  };
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (trimmed) emit(trimmed);
+    if (rawLine && rawLine !== trimmed) emit(rawLine);
+  }
+  if (/[\r\n]/.test(raw)) {
+    emit(escapeData(raw));
+  }
 }
 
 export function getInput(name, fallback = "", env = process.env) {
@@ -157,7 +181,15 @@ export function isDisallowedNonLoopbackHost(rawHost) {
     .toLowerCase()
     .replace(/^\[|\]$/g, "")
     .replace(/\.+$/, "");
-  if (!host || host.endsWith(".internal") || host.endsWith(".local") || REBIND_WILDCARD_DOMAIN_RE.test(host)) {
+  if (
+    !host ||
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".local") ||
+    host.endsWith(".localdomain") ||
+    REBIND_WILDCARD_DOMAIN_RE.test(host)
+  ) {
     return true;
   }
   const ipv4 = parseIpv4Octets(host);
@@ -360,7 +392,7 @@ export function createGitHubClient({
     }
 
     const text = await readBoundedResponseText(res);
-    let data = null;
+    let data;
     try {
       data = text ? JSON.parse(text) : null;
     } catch {
@@ -393,7 +425,7 @@ export function createGitHubClient({
     } catch (err) {
       return { status: res.status, ok: false, data: null, errors: [{ message: String(err?.message || err) }] };
     }
-    let json = {};
+    let json;
     try {
       json = text ? JSON.parse(text) : {};
     } catch {

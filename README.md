@@ -19,7 +19,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - id: gitops
-        uses: eggysh/gitops@d6aee6d0685a8ccdcab0341c18b7a8a81c4d5752 # v0.1.2
+        uses: eggysh/gitops@587828086e617cb3d7e6e7f704deca8ca405d4ab # v0.3.0
         with:
           mode: "auto"
           use-oidc: "auto"
@@ -78,6 +78,22 @@ For the complete input and output specification, visit [`docs.eggy.sh/guides/git
 | **`tag`** | Published Git tag name (e.g. `v1.2.0`), plus **`major-tag`** (`v1`) and **`minor-tag`** (`v1.2`). |
 | **`release-url`** | URL of the published GitHub Release. |
 
+## Verification & Quality Gates
+
+`@eggysh/gitops` ships with **zero npm runtime dependencies** on Node.js 24+ and enforces strict automated quality and security verification before every commit and Pull Request:
+
+```sh
+pnpm install
+pnpm verify
+```
+
+`pnpm verify` executes every mandatory gate with zero tolerance for warnings or untested modules:
+
+- **`pnpm check:security`**: Runs `scripts/verify-security.mjs` and `scripts/verify-production-readiness.mjs` (zero hardcoded secrets/keys, zero Trojan Source BiDi `CVE-2021-42574`, zero tracked credential files, zero `eval`/`new Function`/`shell: true`, zero runtime `"dependencies"`, and 40-char SHA-pinned GitHub Actions).
+- **`pnpm check`**: Node 24 ESM syntax check across all `action/*.mjs`, `scripts/*.mjs`, `test/**/*.mjs`, and `eslint.config.mjs` files.
+- **`pnpm lint`**: ESLint v10 static analysis with `--max-warnings=0`.
+- **`pnpm test`**: Executes 100% `action/*.mjs` module unit tests (`pnpm test:unit` — asserting zero untested `action/*.mjs` files), cross-module loopback HTTP integration tests (`pnpm test:integration`), real Node 24 subprocess E2E tests (`pnpm test:e2e`), and full GitOps regression scenarios (`test/action.test.mjs`).
+
 ## Documentation & Support
 
 - [Eggy GitOps Action Guide (`docs.eggy.sh/guides/gitops`)](https://docs.eggy.sh/guides/gitops)
@@ -85,6 +101,8 @@ For the complete input and output specification, visit [`docs.eggy.sh/guides/git
 - [Zero-PAT OIDC & Cloud Tag Signing (`docs.eggy.sh/guides/security-oidc`)](https://docs.eggy.sh/guides/security-oidc)
 - [Eggy Studio (`eggy.sh`)](https://eggy.sh) · [Full Documentation (`docs.eggy.sh`)](https://docs.eggy.sh)
 
-## License
+## License & Trademarks
 
-MIT
+Copyright (c) 2026 Eggy. Author: [Muhammad Rendra](https://github.com/mnrendra). Licensed under the [MIT License](./LICENSE). See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).
+
+GitHub, GitHub Actions, GitHub Marketplace, npm, and all other third-party product names referenced are trademarks of their respective owners. Eggy is an independent platform and is not affiliated with, sponsored by, or endorsed by GitHub, Inc. or any third-party provider.

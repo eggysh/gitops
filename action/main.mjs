@@ -1,4 +1,11 @@
-import { readFileSync } from "node:fs";
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
+import { readFileSync, realpathSync } from "node:fs";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   DEFAULT_COMMIT_TYPES,
   GitOpsError,
@@ -16,6 +23,7 @@ import {
   getInput,
   logError,
   logWarning,
+  maskSecretLines,
   normalizeTrustedHost,
   parseBoolean,
   parseTimeout,
@@ -45,7 +53,7 @@ const DEFAULT_DEV_PREFIXES_CSV = DEFAULT_COMMIT_TYPES.flatMap((t) => [
   `${t}-breaking/`,
 ]).join(",");
 
-function resolveMode(requestedMode, eventName, event) {
+export function resolveMode(requestedMode, eventName, event) {
   if (requestedMode !== "auto") return requestedMode;
 
   if (eventName === "issues") return "issue";
@@ -63,7 +71,7 @@ function resolveMode(requestedMode, eventName, event) {
   );
 }
 
-function resolveUseOidc(rawUseOidc, explicitToken, mode, env = process.env) {
+export function resolveUseOidc(rawUseOidc, explicitToken, mode, env = process.env) {
   const normalized = String(rawUseOidc || "auto").trim().toLowerCase();
   if (mode === "token") return true;
   if (["true", "1", "yes"].includes(normalized)) return true;
@@ -75,8 +83,8 @@ function resolveUseOidc(rawUseOidc, explicitToken, mode, env = process.env) {
   return Boolean(env.ACTIONS_ID_TOKEN_REQUEST_URL && env.ACTIONS_ID_TOKEN_REQUEST_TOKEN);
 }
 
-function loadEventPayload() {
-  const eventPath = process.env.GITHUB_EVENT_PATH;
+export function loadEventPayload(env = process.env) {
+  const eventPath = env.GITHUB_EVENT_PATH;
   if (!eventPath) return {};
   try {
     return JSON.parse(readFileSync(eventPath, "utf8"));
@@ -85,40 +93,51 @@ function loadEventPayload() {
   }
 }
 
-async function run() {
-  const rawMode = getInput("mode", "auto").toLowerCase();
+export function isDirectExecution(metaUrl = import.meta.url, argv1 = process.argv[1]) {
+  if (!argv1) return false;
+  const selfPath = fileURLToPath(metaUrl);
+  if (resolve(argv1) === resolve(selfPath)) return true;
+  try {
+    return realpathSync(argv1) === realpathSync(selfPath);
+  } catch {
+    return false;
+  }
+}
+
+export async function run(env = process.env) {
+  const rawMode = getInput("mode", "auto", env).toLowerCase();
   if (!VALID_MODES.has(rawMode)) {
     throw new ActionRuntimeError(`Invalid mode '${rawMode}'.`);
   }
 
-  const timeoutMs = parseTimeout(getInput("timeout-ms", "15000"));
-  const shouldRevoke = parseBoolean("revoke", getInput("revoke", "true"));
-  const trustedApiHost = normalizeTrustedHost(getInput("trusted-api-host", ""));
-  const explicitToken = getInput("github-token", "");
-  const event = rawMode === "token" ? {} : loadEventPayload();
-  const mode = resolveMode(rawMode, process.env.GITHUB_EVENT_NAME || "", event);
-  setOutput("mode", mode);
+  const timeoutMs = parseTimeout(getInput("timeout-ms", "15000", env));
+  const shouldRevoke = parseBoolean("revoke", getInput("revoke", "true", env));
+  const trustedApiHost = normalizeTrustedHost(getInput("trusted-api-host", "", env));
+  const explicitToken = getInput("github-token", "", env);
+  const event = rawMode === "token" ? {} : loadEventPayload(env);
+  const mode = resolveMode(rawMode, env.GITHUB_EVENT_NAME || "", event);
+  setOutput("mode", mode, env);
 
-  const rawSshSigningKey = getInput("ssh-signing-key", "");
+  const rawSshSigningKey = getInput("ssh-signing-key", "", env);
   if (rawSshSigningKey) {
-    console.log(`::add-mask::${rawSshSigningKey}`);
+    maskSecretLines(rawSshSigningKey);
   }
   const tagSigner = resolveTagSignerConfig({
     sshSigningKey: rawSshSigningKey,
-    taggerName: getInput("tagger-name", "Eggy Bot"),
-    taggerEmail: getInput("tagger-email", ""),
-    env: process.env,
+    taggerName: getInput("tagger-name", "Eggy Bot", env),
+    taggerEmail: getInput("tagger-email", "", env),
+    env,
   });
 
-  const brokerUrlInput = getInput("broker-url", DEFAULT_BROKER_URL);
-  const audienceInput = getInput("audience", "");
-  const rawUseOidcInput = getInput("use-oidc", "auto");
-  const shouldUseOidc = resolveUseOidc(rawUseOidcInput, explicitToken, mode);
+  const brokerUrlInput = getInput("broker-url", DEFAULT_BROKER_URL, env);
+  const audienceInput = getInput("audience", "", env);
+  const rawUseOidcInput = getInput("use-oidc", "auto", env);
+  const shouldUseOidc = resolveUseOidc(rawUseOidcInput, explicitToken, mode, env);
 
-  let token = explicitToken || process.env.GITHUB_TOKEN || "";
+  let token = explicitToken || env.GITHUB_TOKEN || "";
   if (shouldUseOidc) {
     // Validate GITHUB_API_URL before minting so an un-revocable token is never issued for a disallowed host.
-    normalizeApiUrl(process.env.GITHUB_API_URL || "https://api.github.com", "GITHUB_API_URL", {
+    normalizeApiUrl(env.GITHUB_API_URL || "https://api.github.com", "GITHUB_API_URL", {
       trustedApiHost,
     });
     try {
@@ -128,7 +147,7 @@ async function run() {
         shouldRevoke,
         trustedApiHost,
         timeoutMs,
-        env: process.env,
+        env,
         logWarning,
         sanitizeMessage,
       });
@@ -138,14 +157,14 @@ async function run() {
         logWarning(
           `OIDC token minting unavailable (${err?.message || err}); falling back to explicit github-token.`
         );
-        console.log(`::add-mask::${explicitToken}`);
+        maskSecretLines(explicitToken);
         token = explicitToken;
       } else {
         throw err;
       }
     }
   } else if (token) {
-    console.log(`::add-mask::${token}`);
+    maskSecretLines(token);
   }
 
   if (mode === "token") {
@@ -154,10 +173,10 @@ async function run() {
 
   const gh = createGitHubClient({
     token,
-    repository: process.env.GITHUB_REPOSITORY || "",
-    apiUrl: process.env.GITHUB_API_URL,
-    graphqlUrl: process.env.GITHUB_GRAPHQL_URL,
-    serverUrl: process.env.GITHUB_SERVER_URL,
+    repository: env.GITHUB_REPOSITORY || "",
+    apiUrl: env.GITHUB_API_URL,
+    graphqlUrl: env.GITHUB_GRAPHQL_URL,
+    serverUrl: env.GITHUB_SERVER_URL,
     trustedApiHost,
     timeoutMs,
     tagSigner,
@@ -212,24 +231,24 @@ async function run() {
     console.log(
       "Repository '.github/eggy.json' sets gitopsMode='app'; skipping duplicate GitHub Action execution."
     );
-    setOutput("skipped", "gitops-mode-app");
+    setOutput("skipped", "gitops-mode-app", env);
     return;
   }
 
-  const rawAllowedTypes = getInput("allowed-types", "");
+  const rawAllowedTypes = getInput("allowed-types", "", env);
   const allowedTypes = rawAllowedTypes
     ? parseAllowedTypes(rawAllowedTypes)
     : repoConfig?.allowedTypes || parseAllowedTypes("");
-  const rawDevPrefixes = getInput("dev-allowed-prefixes", "");
+  const rawDevPrefixes = getInput("dev-allowed-prefixes", "", env);
   const effectiveDevPrefixes =
     !rawDevPrefixes || (rawAllowedTypes && rawDevPrefixes === DEFAULT_DEV_PREFIXES_CSV)
       ? ""
       : rawDevPrefixes;
 
-  const inputMain = getInput("main-branch", "");
-  const inputDev = getInput("dev-branch", "");
-  const inputRelease = getInput("release-branch", "");
-  const inputHotfix = getInput("hotfix-branch", "");
+  const inputMain = getInput("main-branch", "", env);
+  const inputDev = getInput("dev-branch", "", env);
+  const inputRelease = getInput("release-branch", "", env);
+  const inputHotfix = getInput("hotfix-branch", "", env);
   const resolvedMain = inputMain || repoConfig?.mainBranch || "main";
   const resolvedDev = inputDev || repoConfig?.devBranch || "dev";
   const resolvedRelease = inputRelease || repoConfig?.releaseBranch || "release/v*";
@@ -246,13 +265,13 @@ async function run() {
       : extractVersionedBranchStem(resolvedHotfix, "hotfix-branch");
 
   const hasCustomMatrixInputs = Boolean(
-    getInput("main-allowed-sources", "") ||
-      getInput("main-allowed-prefixes", "") ||
-      getInput("dev-allowed-sources", "") ||
+    getInput("main-allowed-sources", "", env) ||
+      getInput("main-allowed-prefixes", "", env) ||
+      getInput("dev-allowed-sources", "", env) ||
       effectiveDevPrefixes ||
-      getInput("hotfix-allowed-prefixes", "") ||
-      getInput("dev-allowed-bots", "") ||
-      getInput("branch-matrix", "")
+      getInput("hotfix-allowed-prefixes", "", env) ||
+      getInput("dev-allowed-bots", "", env) ||
+      getInput("branch-matrix", "", env)
   );
 
   const branchMatrix =
@@ -270,19 +289,19 @@ async function run() {
           hotfixBranch: resolvedHotfix,
           dependabotPoolBranch:
             repoConfig?.dependabotMode === "branch-pool" ? repoConfig.dependabotPoolBranch ?? null : null,
-          mainAllowedSources: getInput("main-allowed-sources", ""),
-          mainAllowedPrefixes: getInput("main-allowed-prefixes", ""),
-          devAllowedSources: getInput("dev-allowed-sources", ""),
+          mainAllowedSources: getInput("main-allowed-sources", "", env),
+          mainAllowedPrefixes: getInput("main-allowed-prefixes", "", env),
+          devAllowedSources: getInput("dev-allowed-sources", "", env),
           devAllowedPrefixes: effectiveDevPrefixes,
-          hotfixAllowedPrefixes: getInput("hotfix-allowed-prefixes", ""),
-          devAllowedBots: getInput("dev-allowed-bots", ""),
-          branchMatrixJson: getInput("branch-matrix", ""),
+          hotfixAllowedPrefixes: getInput("hotfix-allowed-prefixes", "", env),
+          devAllowedBots: getInput("dev-allowed-bots", "", env),
+          branchMatrixJson: getInput("branch-matrix", "", env),
           allowedTypes,
         });
 
-  const rawSyncFloating = getInput("sync-floating-tags", "");
-  const rawAssoc = getInput("branch-author-associations", "");
-  const rawReqChecks = getInput("required-checks", "");
+  const rawSyncFloating = getInput("sync-floating-tags", "", env);
+  const rawAssoc = getInput("branch-author-associations", "", env);
+  const rawReqChecks = getInput("required-checks", "", env);
 
   const config = {
     mainBranch: branchMatrix.mainBranch,
@@ -326,23 +345,26 @@ async function run() {
     const allowOidcTagSign =
       !tagSigner &&
       String(rawUseOidcInput || "auto").trim().toLowerCase() !== "false" &&
-      Boolean(process.env.ACTIONS_ID_TOKEN_REQUEST_URL && process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN);
+      Boolean(env.ACTIONS_ID_TOKEN_REQUEST_URL && env.ACTIONS_ID_TOKEN_REQUEST_TOKEN);
     await runReleaseMode(gh, config, {
-      headSha: process.env.GITHUB_SHA || "",
-      gitRef: process.env.GITHUB_REF || "",
+      headSha: env.GITHUB_SHA || "",
+      gitRef: env.GITHUB_REF || "",
       event,
       oidcTagSign: allowOidcTagSign
         ? {
             brokerUrl: brokerUrlInput,
             audience: audienceInput,
+            env,
           }
         : null,
     });
   }
 }
 
-run().catch((err) => {
-  const known = err instanceof ActionRuntimeError || err instanceof GitOpsError;
-  logError(known ? err.message : `Unexpected error: ${err?.message || err}`);
-  process.exitCode = 1;
-});
+if (isDirectExecution()) {
+  run().catch((err) => {
+    const known = err instanceof ActionRuntimeError || err instanceof GitOpsError;
+    logError(known ? err.message : `Unexpected error: ${err?.message || err}`);
+    process.exitCode = 1;
+  });
+}

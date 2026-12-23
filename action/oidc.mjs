@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import {
   ActionRuntimeError,
   isDisallowedNonLoopbackHost,
@@ -133,6 +138,11 @@ export function buildOidcRequestUrl(requestUrl, audience) {
   const isLoopback = LOOPBACK_HOSTS.has(url.hostname);
   if (url.protocol !== "https:" && !(url.protocol === "http:" && isLoopback)) {
     throw new ActionRuntimeError("ACTIONS_ID_TOKEN_REQUEST_URL must use HTTPS.");
+  }
+  if (!isLoopback && isDisallowedNonLoopbackHost(url.hostname)) {
+    throw new ActionRuntimeError(
+      "ACTIONS_ID_TOKEN_REQUEST_URL points to a disallowed private or rebinding host."
+    );
   }
   url.searchParams.set("audience", audience);
   return url.toString();

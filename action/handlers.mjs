@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import {
   buildBranchMatrix,
   buildPrDescription,
@@ -15,12 +20,11 @@ import {
   hasBreakingChangeMarker,
   hasBreakingCommit,
   isDependabotPrSafeMinorOrPatch,
+  isOfficialEggyFirstPartyDependabotUpdate,
   isDependabotSecurityPrTargetingMain,
   isHotfixStagingBranch,
   isReleaseStagingBranch,
-  isSystemMainToDevSyncPr,
   isTrustedBotPullRequest,
-  matchTrustedBotRule,
   parseIssueOrPrTitle,
   parseReleaseBranchVersion,
   parseReleaseCommitSubject,
@@ -1155,7 +1159,7 @@ export async function runIssueMode(gh, event, config) {
       false
     );
     if (!rawCandidate) return { matched: null, incompatible: null };
-    let candidate = "";
+    let candidate;
     try {
       candidate = validateBranchName(rawCandidate, "eggy-existing-branch");
     } catch {
@@ -1665,10 +1669,16 @@ export async function runPrValidateMode(gh, event, config) {
     if (retargetRes.ok) {
       effectiveBaseRef = retargetBase;
       retargetedSecurityPr = true;
+      const isEggyFirstPartySecurityPr = isOfficialEggyFirstPartyDependabotUpdate({
+        title: prTitle,
+        headRef,
+        body: effectivePrBody,
+      });
       const safeMinorPatchInPool =
-        effectiveConfig.dependabotMode === "branch-pool" &&
-        effectiveBaseRef === effectiveConfig.dependabotPoolBranch &&
-        isDependabotPrSafeMinorOrPatch({ title: prTitle, headRef, body: effectivePrBody });
+        isEggyFirstPartySecurityPr ||
+        (effectiveConfig.dependabotMode === "branch-pool" &&
+          effectiveBaseRef === effectiveConfig.dependabotPoolBranch &&
+          isDependabotPrSafeMinorOrPatch({ title: prTitle, headRef, body: effectivePrBody }));
       if (effectiveConfig.dependabotMode !== "auto-merge" && !safeMinorPatchInPool && !effectiveDraft) {
         await parkPullRequestAsDraftOrThrow(gh, {
           prNumber,
@@ -1725,15 +1735,23 @@ export async function runPrValidateMode(gh, event, config) {
   // Auto-park trusted-bot PRs as Draft ("Virtual Draft Pool") when `dependabotMode !== 'auto-merge'`.
   // Non-draft major/unclassified updates also retry parking on `synchronize`/`reopened` so a
   // transient GraphQL failure on `opened` cannot leave a major update unparked.
-  const isSafeMinorOrPatch = isDependabotPrSafeMinorOrPatch({
+  const isEggyFirstParty = isOfficialEggyFirstPartyDependabotUpdate({
     title: prTitle,
     headRef,
     body: effectivePrBody,
   });
+  const isSafeMinorOrPatch =
+    isEggyFirstParty ||
+    isDependabotPrSafeMinorOrPatch({
+      title: prTitle,
+      headRef,
+      body: effectivePrBody,
+    });
   const isMinorPatchIntoBranchPool =
-    effectiveConfig.dependabotMode === "branch-pool" &&
-    effectiveBaseRef === effectiveConfig.dependabotPoolBranch &&
-    isSafeMinorOrPatch;
+    isEggyFirstParty ||
+    (effectiveConfig.dependabotMode === "branch-pool" &&
+      effectiveBaseRef === effectiveConfig.dependabotPoolBranch &&
+      isSafeMinorOrPatch);
   const isRetryEvent = eventAction === "synchronize" || eventAction === "reopened";
   let shouldRetryDraftPark = false;
   if (
@@ -3048,6 +3066,7 @@ export async function runReleaseMode(
         message: `Release ${target.tag}`,
         floatingTags: desiredFloatingTags,
         timeoutMs: config.timeoutMs || 20_000,
+        ...(oidcTagSign.env ? { env: oidcTagSign.env } : {}),
         logWarning,
       });
     }
@@ -3127,6 +3146,7 @@ export async function runReleaseMode(
           message: `Release ${target.tag}`,
           floatingTags: [majorTag, minorTag],
           timeoutMs: config.timeoutMs || 20_000,
+          ...(oidcTagSign.env ? { env: oidcTagSign.env } : {}),
           logWarning,
         });
       }
@@ -3484,7 +3504,7 @@ export async function promoteSyncBranchLinearlyOntoDev({
   const headTreeSha = headSha === mainSha ? mainTreeSha : await readCommitTreeSha(headSha);
   const headCommits = Array.isArray(cmpMainToHead.data?.commits) ? cmpMainToHead.data.commits : [];
 
-  let verifiedSyncTipSha = mainSha;
+  let verifiedSyncTipSha;
   let replayedCount = 0;
 
   if (headSha === mainSha || (mainTreeSha && headTreeSha && mainTreeSha === headTreeSha)) {
