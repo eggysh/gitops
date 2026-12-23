@@ -1,9 +1,9 @@
 name: "Eggysh GitOps"
 description: "Eggy GitHub Action to automate workflows, branch rules, software releases, and repository security."
-author: "Eggysh"
+author: "Eggy"
 branding:
-  icon: "shield"
-  color: "green"
+  icon: "send"
+  color: "red"
 
 inputs:
   mode:
@@ -103,9 +103,9 @@ inputs:
     required: false
     default: ""
   tagger-name:
-    description: "Optional Git tagger display name when using ssh-signing-key (defaults to 'Eggysh Bot')."
+    description: "Optional Git tagger display name when using ssh-signing-key (defaults to 'Eggy Bot')."
     required: false
-    default: "Eggysh Bot"
+    default: "Eggy Bot"
   tagger-email:
     description: "Optional verified GitHub email matching the SSH signing key account when using ssh-signing-key."
     required: false

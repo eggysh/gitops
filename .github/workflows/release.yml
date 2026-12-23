@@ -74,7 +74,7 @@ jobs:
         run: |
           gh release upload "$RELEASE_TAG" "$ARCHIVE" SHA256SUMS.txt --clobber
           {
-            echo "### Eggysh GitOps Release ${RELEASE_TAG}"
+            echo "### Eggy GitOps Release ${RELEASE_TAG}"
             echo ""
             echo "- **Verified Release Tag:** \`${RELEASE_TAG}\` (\`${COMMIT_SHA}\`)"
             echo "- **Floating Tags:** \`${MAJOR_TAG}\`, \`${MINOR_TAG}\`"
