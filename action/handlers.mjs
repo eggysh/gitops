@@ -1465,7 +1465,10 @@ const PR_QUEUED_NOTICE = "🔒 **Pull Request Queued";
 const PR_QUEUED_BLOCKER_RE = /is currently locked while Pull Request #(\d+)\b/;
 const PR_DRAFT_PARK_FAILED_NOTICE = "⛔ **Failed to Park Dependabot PR as Draft";
 
-async function parkPullRequestAsDraftOrThrow(gh, { prNumber, prNodeId, baseRef, reason }) {
+async function parkPullRequestAsDraftOrThrow(
+  gh,
+  { prNumber, prNodeId, baseRef, reason, allowTokenRestrictionFallback = false }
+) {
   if (!prNodeId) {
     const msg = `Failed to park PR #${prNumber} as Draft (${reason}): missing pull_request.node_id.`;
     await gh.upsertBotComment(
@@ -1503,6 +1506,24 @@ async function parkPullRequestAsDraftOrThrow(gh, { prNumber, prNodeId, baseRef, 
           `⚠️ **Draft PR Unavailable on Current GitHub Plan (\`${baseRef}\`)**`,
           "",
           `- ${sanitizeCommentText(planWarn)}`,
+        ].join("\n")
+      );
+      return false;
+    }
+    if (
+      allowTokenRestrictionFallback &&
+      /resource not accessible by integration|forbidden/i.test(detail)
+    ) {
+      const tokenWarn = `GitHub Actions GITHUB_TOKEN cannot convert Dependabot PR #${prNumber} to Draft (${detail}). Proceeding with validation because '${baseRef}' is an isolated Dependabot branch pool that does not lock the integration branch.`;
+      logWarning(tokenWarn);
+      await gh.upsertBotComment(
+        prNumber,
+        PR_GUARD_MARKER,
+        [
+          `ℹ️ **Dependabot Pool PR Validated Without Draft Parking (\`${baseRef}\`)**`,
+          "",
+          `- ${sanitizeCommentText(tokenWarn)}`,
+          `- Run \`eggy deps pool --all\`, \`eggy deps check\`, and \`eggy deps promote --pool\` when ready to promote updates to \`dev\`.`,
         ].join("\n")
       );
       return false;
@@ -1696,14 +1717,19 @@ export async function runPrValidateMode(gh, event, config) {
           effectiveBaseRef === effectiveConfig.dependabotPoolBranch &&
           isDependabotPrSafeMinorOrPatch({ title: prTitle, headRef, body: effectivePrBody }));
       if (effectiveConfig.dependabotMode !== "auto-merge" && !safeMinorPatchInPool && !effectiveDraft) {
-        await parkPullRequestAsDraftOrThrow(gh, {
+        const parkedSecurity = await parkPullRequestAsDraftOrThrow(gh, {
           prNumber,
           prNodeId,
           baseRef: effectiveBaseRef,
           reason: `security update retargeted to '${effectiveBaseRef}'`,
+          allowTokenRestrictionFallback:
+            effectiveConfig.dependabotMode === "branch-pool" &&
+            effectiveBaseRef === effectiveConfig.dependabotPoolBranch,
         });
-        effectiveDraft = true;
-        parkedThisRun = true;
+        if (parkedSecurity) {
+          effectiveDraft = true;
+          parkedThisRun = true;
+        }
       }
       await gh
         .rest(`/repos/${gh.repository}/issues/${prNumber}/labels`, {
@@ -1794,35 +1820,42 @@ export async function runPrValidateMode(gh, event, config) {
     !effectiveDraft &&
     (eventAction === "opened" || shouldRetryDraftPark);
   if (needsAutoPark) {
-    await parkPullRequestAsDraftOrThrow(gh, {
+    const parkedBotPr = await parkPullRequestAsDraftOrThrow(gh, {
       prNumber,
       prNodeId,
       baseRef: effectiveBaseRef,
       reason: `trusted bot PR targeting '${effectiveBaseRef}'`,
+      allowTokenRestrictionFallback:
+        effectiveConfig.dependabotMode === "branch-pool" &&
+        effectiveBaseRef === effectiveConfig.dependabotPoolBranch,
     });
-    effectiveDraft = true;
-    parkedThisRun = true;
+    if (parkedBotPr) {
+      effectiveDraft = true;
+      parkedThisRun = true;
+    }
     await gh
       .rest(`/repos/${gh.repository}/issues/${prNumber}/labels`, {
         method: "POST",
         body: { labels: ["dependencies"] },
       })
       .catch(() => undefined);
-    await gh
-      .upsertBotComment(
-        prNumber,
-        PR_GUARD_MARKER,
-        [
-          `📦 **Parked in Eggy Virtual Draft Pool (\`${effectiveBaseRef}\`)**`,
-          "",
-          `- Dependabot PRs are parked as Draft so they **never block \`eggy push\`** and **keep CodeRabbit quiet** until promotion.`,
-          `- Dependabot will continue auto-rebasing this Draft PR as \`${effectiveBaseRef}\` advances.`,
-          `- Run \`eggy deps\` (or \`eggy dependabot\`) — or click **Ready for review** — when you are ready to promote and merge.`,
-        ].join("\n")
-      )
-      .catch((err) => {
-        logWarning(`Failed to post Draft pool comment on PR #${prNumber}: ${err?.message || err}`);
-      });
+    if (parkedBotPr) {
+      await gh
+        .upsertBotComment(
+          prNumber,
+          PR_GUARD_MARKER,
+          [
+            `📦 **Parked in Eggy Virtual Draft Pool (\`${effectiveBaseRef}\`)**`,
+            "",
+            `- Dependabot PRs are parked as Draft so they **never block \`eggy push\`** and **keep CodeRabbit quiet** until promotion.`,
+            `- Dependabot will continue auto-rebasing this Draft PR as \`${effectiveBaseRef}\` advances.`,
+            `- Run \`eggy deps\` (or \`eggy dependabot\`) — or click **Ready for review** — when you are ready to promote and merge.`,
+          ].join("\n")
+        )
+        .catch((err) => {
+          logWarning(`Failed to post Draft pool comment on PR #${prNumber}: ${err?.message || err}`);
+        });
+    }
   }
 
   const isLockedQueueTarget = isLockedIntegrationOrHotfixTarget(effectiveBaseRef, effectiveConfig, matrix);
