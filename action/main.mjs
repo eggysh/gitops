@@ -331,6 +331,7 @@ export async function run(env = process.env) {
           .filter(Boolean)
       : repoConfig?.requiredChecks || [],
     timeoutMs,
+    env,
   };
 
   if (mode === "issue") {
@@ -350,6 +351,7 @@ export async function run(env = process.env) {
       headSha: env.GITHUB_SHA || "",
       gitRef: env.GITHUB_REF || "",
       event,
+      env,
       oidcTagSign: allowOidcTagSign
         ? {
             brokerUrl: brokerUrlInput,

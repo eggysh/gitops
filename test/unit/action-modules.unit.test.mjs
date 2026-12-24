@@ -987,4 +987,113 @@ describe("action/main.mjs and action/post.mjs unit tests", () => {
       "Eggy Studio (eggy.sh) must be the final bullet point in Documentation & Support"
     );
   });
+
+  it("writes dispatched handler outputs exclusively to custom env.GITHUB_OUTPUT", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "eggy-gitops-custom-env-"));
+    const customOut = join(tmp, "custom.out");
+    const processOut = join(tmp, "process.out");
+    const eventFile = join(tmp, "issue-event.json");
+    writeFileSync(customOut, "", "utf8");
+    writeFileSync(processOut, "", "utf8");
+    writeFileSync(
+      eventFile,
+      JSON.stringify({
+        action: "opened",
+        issue: {
+          number: 77,
+          node_id: "I_kwDO77",
+          title: "fix: custom env output propagation",
+          body: "Verify handler output env isolation.",
+          author_association: "OWNER",
+          user: { login: "mnrendra" },
+        },
+        repository: { node_id: "R_kwDO1" },
+      }),
+      "utf8"
+    );
+    const prevProcessOut = process.env.GITHUB_OUTPUT;
+    process.env.GITHUB_OUTPUT = processOut;
+    try {
+      await withLoopbackServer(
+        async (req, res) => {
+          const url = new URL(req.url, "http://127.0.0.1");
+          if (url.pathname.endsWith("/contents/.github/eggy.json")) {
+            res.writeHead(404, { "content-type": "application/json" });
+            res.end(JSON.stringify({ message: "Not Found" }));
+            return;
+          }
+          if (url.pathname.endsWith("/tags")) {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify([{ name: "v0.3.0" }]));
+            return;
+          }
+          if (url.pathname.endsWith("/issues/77/comments") && req.method === "GET") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify([]));
+            return;
+          }
+          if (url.pathname.endsWith("/issues/77/comments") && req.method === "POST") {
+            res.writeHead(201, { "content-type": "application/json" });
+            res.end(JSON.stringify({ id: 9001 }));
+            return;
+          }
+          if (url.pathname.endsWith("/git/ref/heads/dev")) {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ object: { sha: SHA_A } }));
+            return;
+          }
+          if (url.pathname.includes("/git/ref/heads/fix/")) {
+            res.writeHead(404, { "content-type": "application/json" });
+            res.end(JSON.stringify({ message: "Not Found" }));
+            return;
+          }
+          if (url.pathname.endsWith("/git/refs") && req.method === "POST") {
+            res.writeHead(201, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ref: "refs/heads/fix/custom-env-output-propagation" }));
+            return;
+          }
+          if (url.pathname.endsWith("/graphql")) {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                data: {
+                  createLinkedBranch: {
+                    linkedBranch: { ref: { name: "fix/custom-env-output-propagation" } },
+                  },
+                },
+              })
+            );
+            return;
+          }
+          res.writeHead(404, { "content-type": "application/json" });
+          res.end(JSON.stringify({ message: `Unhandled ${req.method} ${url.pathname}` }));
+        },
+        async (origin) => {
+          await mainMod.run({
+            INPUT_MODE: "issue",
+            "INPUT_USE-OIDC": "false",
+            "INPUT_GITHUB-TOKEN": FAKE_TOKEN,
+            GITHUB_EVENT_NAME: "issues",
+            GITHUB_EVENT_PATH: eventFile,
+            GITHUB_REPOSITORY: "eggysh/gitops",
+            GITHUB_API_URL: origin,
+            GITHUB_GRAPHQL_URL: `${origin}/graphql`,
+            GITHUB_OUTPUT: customOut,
+          });
+        }
+      );
+      const customContent = readFileSync(customOut, "utf8");
+      const processContent = readFileSync(processOut, "utf8");
+      assert.match(customContent, /mode<<[\s\S]*?\nissue\n/);
+      assert.match(customContent, /branch<<[\s\S]*?\nfix\/custom-env-output-propagation\n/);
+      assert.equal(processContent, "");
+    } finally {
+      if (prevProcessOut === undefined) {
+        delete process.env.GITHUB_OUTPUT;
+      } else {
+        process.env.GITHUB_OUTPUT = prevProcessOut;
+      }
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

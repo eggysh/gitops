@@ -57,13 +57,12 @@ const TROJAN_BIDI_RE = /[\u202A-\u202E\u2066-\u2069]/;
 const UNSAFE_EVAL_RE = /\b(?:eval\s*\(|new\s+Function\s*\()/;
 const UNSAFE_SHELL_TRUE_RE = /\bshell\s*:\s*true\b/;
 
-function isTestOrVerifierPath(rel) {
-  return (
-    rel.startsWith("test/") ||
-    rel.includes("/test/") ||
-    rel.startsWith("scripts/verify-") ||
-    /\.(?:test|spec)\.[a-z0-9]+$/i.test(rel)
-  );
+const ALLOWLISTED_FIXTURES = new Map();
+
+function isAllowlistedFixture(rel, text) {
+  const allowedTokens = ALLOWLISTED_FIXTURES.get(rel);
+  if (!allowedTokens || allowedTokens.length === 0) return false;
+  return allowedTokens.every((token) => text.includes(token));
 }
 
 try {
@@ -111,13 +110,13 @@ function walk(dir, prefix = "") {
     if (buf.length > 5 * 1024 * 1024 || buf.includes(0)) continue;
     const text = buf.toString("utf8");
 
-    if (TROJAN_BIDI_RE.test(text) && !isTestOrVerifierPath(rel)) {
+    if (TROJAN_BIDI_RE.test(text) && !isAllowlistedFixture(rel, text)) {
       fail(`${rel}: bidirectional Unicode control character (Trojan Source CVE-2021-42574) detected.`);
     }
-    if (!isTestOrVerifierPath(rel) && HARDCODED_SECRET_RE.test(text)) {
+    if (HARDCODED_SECRET_RE.test(text) && !isAllowlistedFixture(rel, text)) {
       fail(`${rel}: potential hardcoded secret, private key, or API token detected.`);
     }
-    if (CODE_EXTS.has(ext) && !isTestOrVerifierPath(rel) && !rel.startsWith("eggy/scaffolding/")) {
+    if (CODE_EXTS.has(ext) && rel !== "scripts/verify-security.mjs" && !rel.startsWith("eggy/scaffolding/")) {
       if (UNSAFE_EVAL_RE.test(text)) {
         fail(`${rel}: forbidden dynamic code execution ('eval' or 'new Function') detected.`);
       }

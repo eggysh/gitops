@@ -231,9 +231,9 @@ if (!existsSync(actionYmlFull)) {
         for (const [depName, depVer] of Object.entries(map)) {
           if (!depName.startsWith("@eggysh/")) continue;
           const verStr = String(depVer ?? "").trim();
-          if (verStr === "workspace:*" || verStr === "latest") continue;
-          if (/^[~^>=<\s]*0\.[0-2]\./.test(verStr) || /-/.test(verStr)) {
-            fail(`package.json (${section}.${depName}): '${verStr}' is stale or pre-release; official @eggysh/* dependencies must track the latest stable version.`);
+          if (verStr === "workspace:*") continue;
+          if (!/^\^?\d+\.\d+\.\d+$/.test(verStr) || /^\^?0\.[0-2]\./.test(verStr)) {
+            fail(`package.json (${section}.${depName}): '${verStr}' is invalid, mutable, stale, or pre-release; official @eggysh/* dependencies must target a stable SemVer range (^X.Y.Z).`);
           }
         }
       }
@@ -250,13 +250,28 @@ if (!existsSync(actionYmlFull)) {
   ];
   const observedGitopsRefs = new Set();
   const usesGitopsLineRe = /uses:\s*(eggysh\/gitops@[^\r\n]+)/g;
+  const strictGitopsPinRe = /^eggysh\/gitops@(?!0{40})[0-9a-f]{40}\s+#\s+v\d+\.\d+\.\d+$/;
   for (const relTarget of gitopsPinTargets) {
     const targetFull = join(ROOT_DIR, relTarget);
-    if (!existsSync(targetFull)) continue;
+    if (!existsSync(targetFull)) {
+      fail(`Missing required gitops action pin target file: ${relTarget}`);
+      continue;
+    }
     const txt = readFileSync(targetFull, "utf8");
     let m;
+    let matchedInFile = 0;
     while ((m = usesGitopsLineRe.exec(txt)) !== null) {
-      observedGitopsRefs.add(m[1].trim());
+      matchedInFile += 1;
+      const observed = m[1].trim();
+      if (!strictGitopsPinRe.test(observed)) {
+        fail(
+          `${relTarget}: invalid eggysh/gitops pin '${observed}'; must use an immutable 40-char commit SHA with '# vX.Y.Z' comment.`
+        );
+      }
+      observedGitopsRefs.add(observed);
+    }
+    if (matchedInFile === 0) {
+      fail(`${relTarget}: missing expected 'uses: eggysh/gitops@<40-char-sha> # vX.Y.Z' reference.`);
     }
   }
   if (observedGitopsRefs.size !== 1) {
