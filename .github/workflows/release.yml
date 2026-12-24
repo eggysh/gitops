@@ -61,7 +61,8 @@ jobs:
           sha256sum "$ARCHIVE" > SHA256SUMS.txt
           echo "archive=$ARCHIVE" >> "$GITHUB_OUTPUT"
       - name: Attest GitHub Action release provenance (SLSA)
-        if: steps.gitops.outputs.tag != ''
+        id: attest
+        if: steps.gitops.outputs.tag != '' && (github.event.repository.private == false || vars.ENABLE_ATTESTATIONS == 'true')
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: ${{ steps.archive.outputs.archive }}
@@ -74,15 +75,63 @@ jobs:
           MAJOR_TAG: ${{ steps.gitops.outputs.major-tag }}
           MINOR_TAG: ${{ steps.gitops.outputs.minor-tag }}
           ARCHIVE: ${{ steps.archive.outputs.archive }}
+          ATTEST_OUTCOME: ${{ steps.attest.outcome }}
           COMMIT_SHA: ${{ github.sha }}
         run: |
           gh release upload "$RELEASE_TAG" "$ARCHIVE" SHA256SUMS.txt --clobber
+          ARCHIVE_LABEL="Release Archive (SLSA attestation skipped)"
+          if [ "${ATTEST_OUTCOME}" = "success" ]; then
+            ARCHIVE_LABEL="Attested Archive"
+          fi
           {
             echo "### Eggy GitOps Release ${RELEASE_TAG}"
             echo ""
             echo "- **Verified Release Tag:** \`${RELEASE_TAG}\` (\`${COMMIT_SHA}\`)"
             echo "- **Floating Tags:** \`${MAJOR_TAG}\`, \`${MINOR_TAG}\`"
-            echo "- **Attested Archive:** \`${ARCHIVE}\` + \`SHA256SUMS.txt\`"
+            echo "- **${ARCHIVE_LABEL}:** \`${ARCHIVE}\` + \`SHA256SUMS.txt\`"
             echo "- **Marketplace Listing:** https://github.com/marketplace/actions/eggysh-gitops"
             echo "- **1-Click Marketplace Version Picker Sync (GitHub Web UI):** https://github.com/eggysh/gitops/releases/edit/${RELEASE_TAG}"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  notify-slack:
+    if: always() && (needs.verify.result == 'failure' || needs.release.result == 'failure' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/heads/hotfix/'))
+    needs: [verify, release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      contents: read
+    steps:
+      - name: Notify Eggy Slack (#eggy-releases)
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_MAP_JSON: ${{ secrets.SLACK_CHANNEL_MAP_JSON }}
+          JOB_RESULTS: ${{ toJSON(needs) }}
+        run: |
+          node -e '
+            const token = (process.env.SLACK_BOT_TOKEN || "").trim();
+            if (!token) process.exit(0);
+            let channel = "#eggy-releases";
+            try {
+              const map = JSON.parse(process.env.SLACK_CHANNEL_MAP_JSON || "{}");
+              if (map["releases"]) channel = map["releases"];
+            } catch {}
+            const needs = JSON.parse(process.env.JOB_RESULTS || "{}");
+            const values = Object.values(needs);
+            if (values.length > 0 && values.every((v) => v.result === "skipped")) process.exit(0);
+            const results = Object.entries(needs).map(([k, v]) => k + "=" + v.result);
+            const failed = values.some((v) => v.result === "failure");
+            const cancelled = values.some((v) => v.result === "cancelled");
+            const status = failed ? "[CRITICAL] FAILED" : cancelled ? "[WARN] CANCELLED" : "[OK] PASSED";
+            const text = status + " — Release (" + process.env.GITHUB_REPOSITORY + " @ " + process.env.GITHUB_REF_NAME + ")\nJobs: " + results.join(", ") + "\nRun: " + process.env.GITHUB_SERVER_URL + "/" + process.env.GITHUB_REPOSITORY + "/actions/runs/" + process.env.GITHUB_RUN_ID;
+            (async () => {
+              try {
+                await fetch("https://slack.com/api/chat.postMessage", {
+              method: "POST",
+              headers: { authorization: "Bearer " + token, "content-type": "application/json; charset=utf-8" },
+              body: JSON.stringify({ channel, text, unfurl_links: false, unfurl_media: false }),
+              redirect: "error",
+              signal: AbortSignal.timeout(8000),
+                });
+              } catch {}
+            })();
+          '

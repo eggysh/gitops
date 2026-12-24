@@ -21,6 +21,7 @@ import {
   ActionRuntimeError,
   createGitHubClient,
   getInput,
+  inspectRepoBranchProtectionWarning,
   logError,
   logWarning,
   maskSecretLines,
@@ -153,12 +154,13 @@ export async function run(env = process.env) {
       });
       token = minted.token;
     } catch (err) {
-      if (mode !== "token" && explicitToken) {
+      const fallbackToken = explicitToken || String(env.GITHUB_TOKEN || "").trim();
+      if (mode !== "token" && mode !== "pr-merge" && fallbackToken) {
         logWarning(
-          `OIDC token minting unavailable (${err?.message || err}); falling back to explicit github-token.`
+          `OIDC token minting unavailable (${err?.message || err}); falling back to ${explicitToken ? "explicit github-token" : "runner GITHUB_TOKEN"}.`
         );
-        maskSecretLines(explicitToken);
-        token = explicitToken;
+        maskSecretLines(fallbackToken);
+        token = fallbackToken;
       } else {
         throw err;
       }
@@ -333,6 +335,13 @@ export async function run(env = process.env) {
     timeoutMs,
     env,
   };
+
+  if (mode === "pr-validate" || mode === "pr-merge" || mode === "release") {
+    const protection = await inspectRepoBranchProtectionWarning(gh, config, event, env);
+    if (protection?.warning) {
+      config.protectionWarning = protection.warning;
+    }
+  }
 
   if (mode === "issue") {
     await runIssueMode(gh, event, config);

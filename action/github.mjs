@@ -36,6 +36,115 @@ export function logWarning(message) {
   console.log(`::warning::${sanitizeMessage(message)}`);
 }
 
+export function appendStepSummary(markdown, env = process.env) {
+  const filePath = env?.GITHUB_STEP_SUMMARY;
+  if (!filePath || !markdown) return;
+  try {
+    appendFileSync(filePath, `${String(markdown).trimEnd()}\n\n`, "utf8");
+  } catch {
+    // Non-fatal if runner step summary file is not writable
+  }
+}
+
+export function isGitHubPlanRestrictionError(status, message) {
+  if (status !== 403) return false;
+  const text = String(message ?? "");
+  return /upgrade to github|make this repository public|rulesets?\b.*not (?:available|supported)|not (?:available|supported).*(?:current )?plan|enable this feature/i.test(
+    text
+  );
+}
+
+export function isGitHubDraftPrPlanRestrictionError(status, message) {
+  if (status !== 403 && status !== 422 && status !== 200) return false;
+  const text = String(message ?? "");
+  return /draft pull requests?\b.*not (?:supported|available)|not supported.*current plan|upgrade to github|make this repository public/i.test(
+    text
+  );
+}
+
+export function formatUnprotectedRepositoryWarning({
+  repository,
+  mode = "personal",
+  mainBranch = "main",
+  devBranch = "dev",
+  isPrivate = true,
+  unprotectedBranches = [],
+  planRestricted = false,
+}) {
+  const owner = String(repository || "").split("/")[0] || String(repository || "");
+  const branches = (unprotectedBranches.length > 0 ? unprotectedBranches : [mainBranch, devBranch])
+    .filter(Boolean)
+    .map((b) => `'${b}'`)
+    .join(", ");
+  if (isPrivate !== false || planRestricted) {
+    const upgradeTarget =
+      mode === "organization"
+        ? `Upgrade organization '${owner}' to GitHub Team/Enterprise`
+        : `Upgrade '${owner}' to GitHub Pro`;
+    return `UNPROTECTED PRIVATE REPOSITORY WARNING: '${repository}' is proceeding without GitHub Branch & Tag Rulesets on ${branches} (GitHub Free blocks Rulesets on private repositories). Eggy software GitFlow guards & local .githooks remain active and auto-delete-branch-on-merge is disabled to protect '${devBranch}', but server-side GitHub branch protection is NOT active. ${upgradeTarget} (or make '${repository}' public) and run 'eggy init' (or comment '/eggy setup') to lock zero-bypass protection.`;
+  }
+  return `UNPROTECTED REPOSITORY WARNING: '${repository}' is proceeding while required branch(es) (${branches}) are unprotected on GitHub. GitHub Branch & Tag Rulesets are 100% free ($0) on public repositories — run 'eggy init' (or comment '/eggy setup') to lock zero-bypass branch & tag protection.`;
+}
+
+export async function inspectRepoBranchProtectionWarning(gh, config, event = {}, env = process.env) {
+  if (!gh?.repository || typeof gh.rest !== "function") {
+    return { unprotectedBranches: [], isPrivate: false, warning: null };
+  }
+  const mainBranch = config?.mainBranch || "main";
+  const devBranch = config?.devBranch || "dev";
+  const branchesToCheck = [...new Set([mainBranch, devBranch].filter(Boolean))];
+  const unprotectedBranches = [];
+  let isPrivate = event?.repository?.private === true;
+  let ownerMode =
+    config?.accountType ||
+    (String(event?.repository?.owner?.type || "").toLowerCase() === "organization"
+      ? "organization"
+      : "personal");
+
+  try {
+    for (const br of branchesToCheck) {
+      const encoded = br.split("/").map(encodeURIComponent).join("/");
+      try {
+        const brRes = await gh.rest(`/repos/${gh.repository}/branches/${encoded}`);
+        if (brRes?.ok && brRes.data && typeof brRes.data === "object" && brRes.data.protected === false) {
+          unprotectedBranches.push(br);
+        }
+      } catch {
+        // Keep previously confirmed unprotected branches even if a later lookup fails
+      }
+    }
+    if (unprotectedBranches.length === 0) {
+      return { unprotectedBranches: [], isPrivate, warning: null };
+    }
+    if (event?.repository?.private === undefined) {
+      try {
+        const repoRes = await gh.rest(`/repos/${gh.repository}`);
+        if (repoRes?.ok && repoRes.data && typeof repoRes.data === "object") {
+          isPrivate = repoRes.data.private === true;
+          if (!config?.accountType && String(repoRes.data.owner?.type || "").toLowerCase() === "organization") {
+            ownerMode = "organization";
+          }
+        }
+      } catch {
+        // Non-fatal metadata lookup failure; proceed with confirmed warning
+      }
+    }
+    const warning = formatUnprotectedRepositoryWarning({
+      repository: gh.repository,
+      mode: ownerMode,
+      mainBranch,
+      devBranch,
+      isPrivate,
+      unprotectedBranches,
+    });
+    logWarning(warning);
+    appendStepSummary(`> [!WARNING]\n> **Unprotected GitHub Repository Warning**\n> ${warning}`, env);
+    return { unprotectedBranches, isPrivate, warning };
+  } catch {
+    return { unprotectedBranches: [], isPrivate, warning: null };
+  }
+}
+
 export function maskSecretLines(secret, write = console.log) {
   const raw = String(secret ?? "");
   if (!raw) return;
