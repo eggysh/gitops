@@ -42,6 +42,7 @@ import {
   ActionRuntimeError,
   extractLeadingBotMarkers,
   formatInlineCode,
+  isGitHubDraftPrPlanRestrictionError,
   logWarning,
   sanitizeCommentText,
   setOutput,
@@ -1492,6 +1493,20 @@ async function parkPullRequestAsDraftOrThrow(gh, { prNumber, prNodeId, baseRef, 
     const detail =
       draftRes?.errors?.map((e) => e?.message).filter(Boolean).join("; ") ||
       `HTTP ${draftRes?.status || 0}`;
+    if (isGitHubDraftPrPlanRestrictionError(draftRes?.status ?? 200, detail)) {
+      const planWarn = `GitHub Free blocks Draft Pull Requests on private organization repositories (${detail}). Proceeding with non-Draft PR #${prNumber} under Eggy software CI/review gates — upgrade to GitHub Team/Enterprise to enable Draft PR parking.`;
+      logWarning(planWarn);
+      await gh.upsertBotComment(
+        prNumber,
+        PR_GUARD_MARKER,
+        [
+          `⚠️ **Draft PR Unavailable on Current GitHub Plan (\`${baseRef}\`)**`,
+          "",
+          `- ${sanitizeCommentText(planWarn)}`,
+        ].join("\n")
+      );
+      return false;
+    }
     const msg = `Failed to park PR #${prNumber} as Draft (${reason}): ${detail}.`;
     await gh.upsertBotComment(
       prNumber,
@@ -2869,10 +2884,13 @@ export async function runPrMergeMode(gh, event, config) {
     }
   }
 
+  const protectionNote = config.protectionWarning
+    ? `\n\n> [!WARNING]\n> ${sanitizeCommentText(config.protectionWarning)}`
+    : "";
   await gh.upsertBotComment(
     prNumber,
     PR_GUARD_MARKER,
-    `🚀 **Merged ${formatInlineCode(commitTitle)} into ${formatInlineCode(config.mainBranch)}** (${formatInlineCode(mergedSha.slice(0, 7))}) — release workflow triggered.`
+    `🚀 **Merged ${formatInlineCode(commitTitle)} into ${formatInlineCode(config.mainBranch)}** (${formatInlineCode(mergedSha.slice(0, 7))}) — release workflow triggered.${protectionNote}`
   );
   console.log(`Merged Release PR #${prNumber} into '${config.mainBranch}' -> ${mergedSha}`);
 }
@@ -3418,6 +3436,30 @@ export async function ensureTier3SyncBranchIssueAndPr({
     });
     if (createdPr.ok && typeof createdPr.data?.number === "number") {
       prNumber = createdPr.data.number;
+    } else if (
+      isGitHubDraftPrPlanRestrictionError(
+        createdPr.status,
+        typeof createdPr.data?.message === "string"
+          ? createdPr.data.message
+          : JSON.stringify(createdPr.data ?? "")
+      )
+    ) {
+      logWarning(
+        `GitHub Free blocks Draft Pull Requests on private organization repositories; retrying Tier-3 sync PR '${syncTitle}' as a non-Draft PR.`
+      );
+      const nonDraftPr = await rest(`${repoBase}/pulls`, {
+        method: "POST",
+        body: {
+          title: syncTitle,
+          head: effectiveHead,
+          base: devBranch,
+          draft: false,
+          body: prBody,
+        },
+      });
+      if (nonDraftPr.ok && typeof nonDraftPr.data?.number === "number") {
+        prNumber = nonDraftPr.data.number;
+      }
     } else if (createdPr.status === 422) {
       const retryOpen = await rest(
         `${repoBase}/pulls?state=open&head=${encodeURIComponent(`${rawOwner}:${effectiveHead}`)}&base=${encodeURIComponent(devBranch)}&per_page=5`
