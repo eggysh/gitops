@@ -104,21 +104,29 @@ export async function inspectRepoBranchProtectionWarning(gh, config, event = {},
   try {
     for (const br of branchesToCheck) {
       const encoded = br.split("/").map(encodeURIComponent).join("/");
-      const brRes = await gh.rest(`/repos/${gh.repository}/branches/${encoded}`);
-      if (brRes?.ok && brRes.data && typeof brRes.data === "object" && brRes.data.protected === false) {
-        unprotectedBranches.push(br);
+      try {
+        const brRes = await gh.rest(`/repos/${gh.repository}/branches/${encoded}`);
+        if (brRes?.ok && brRes.data && typeof brRes.data === "object" && brRes.data.protected === false) {
+          unprotectedBranches.push(br);
+        }
+      } catch {
+        // Keep previously confirmed unprotected branches even if a later lookup fails
       }
     }
     if (unprotectedBranches.length === 0) {
       return { unprotectedBranches: [], isPrivate, warning: null };
     }
     if (event?.repository?.private === undefined) {
-      const repoRes = await gh.rest(`/repos/${gh.repository}`);
-      if (repoRes?.ok && repoRes.data && typeof repoRes.data === "object") {
-        isPrivate = repoRes.data.private === true;
-        if (!config?.accountType && String(repoRes.data.owner?.type || "").toLowerCase() === "organization") {
-          ownerMode = "organization";
+      try {
+        const repoRes = await gh.rest(`/repos/${gh.repository}`);
+        if (repoRes?.ok && repoRes.data && typeof repoRes.data === "object") {
+          isPrivate = repoRes.data.private === true;
+          if (!config?.accountType && String(repoRes.data.owner?.type || "").toLowerCase() === "organization") {
+            ownerMode = "organization";
+          }
         }
+      } catch {
+        // Non-fatal metadata lookup failure; proceed with confirmed warning
       }
     }
     const warning = formatUnprotectedRepositoryWarning({

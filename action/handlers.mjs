@@ -1512,7 +1512,7 @@ async function parkPullRequestAsDraftOrThrow(
     }
     if (
       allowTokenRestrictionFallback &&
-      /resource not accessible by integration|forbidden/i.test(detail)
+      /resource not accessible by integration/i.test(detail)
     ) {
       const tokenWarn = `GitHub Actions GITHUB_TOKEN cannot convert Dependabot PR #${prNumber} to Draft (${detail}). Proceeding with validation because '${baseRef}' is an isolated Dependabot branch pool that does not lock the integration branch.`;
       logWarning(tokenWarn);
@@ -2041,6 +2041,24 @@ export async function runPrValidateMode(gh, event, config) {
       ].join("\n")
     );
     throw new ActionRuntimeError(result.errors.join(" | "));
+  }
+
+  const PROTECTION_WARNING_MARKER = "<!-- eggy-protection-warning -->";
+  if (config?.protectionWarning) {
+    await gh.upsertBotComment(
+      prNumber,
+      PROTECTION_WARNING_MARKER,
+      `> [!WARNING]\n> **Unprotected GitHub Repository Warning**\n>\n> ${sanitizeCommentText(config.protectionWarning)}`
+    );
+  } else {
+    const priorProtWarn = await gh.findCommentWithMarker(prNumber, PROTECTION_WARNING_MARKER);
+    if (priorProtWarn && priorProtWarn.body.includes("[!WARNING]")) {
+      await gh.upsertBotComment(
+        prNumber,
+        PROTECTION_WARNING_MARKER,
+        "✅ **GitHub Branch & Tag Protection is now active.**"
+      );
+    }
   }
 
   if (!retargetedSecurityPr && !parkedThisRun) {
