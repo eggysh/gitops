@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import {
   buildBranchMatrix,
   buildPrDescription,
@@ -15,12 +20,11 @@ import {
   hasBreakingChangeMarker,
   hasBreakingCommit,
   isDependabotPrSafeMinorOrPatch,
+  isOfficialEggyFirstPartyDependabotUpdate,
   isDependabotSecurityPrTargetingMain,
   isHotfixStagingBranch,
   isReleaseStagingBranch,
-  isSystemMainToDevSyncPr,
   isTrustedBotPullRequest,
-  matchTrustedBotRule,
   parseIssueOrPrTitle,
   parseReleaseBranchVersion,
   parseReleaseCommitSubject,
@@ -975,6 +979,7 @@ async function createBranchFromDev(
 }
 
 export async function runIssueMode(gh, event, config) {
+  const outputEnv = config?.env || process.env;
   if (event?.action && !["opened", "edited", "reopened"].includes(event.action)) {
     console.log(`Skipping issues action '${event.action}'.`);
     return;
@@ -1051,7 +1056,7 @@ export async function runIssueMode(gh, event, config) {
       /\bhotfix\s*->\s*main\b/i.test(rawIssueBody);
 
     if (isHotfixReleaseIssue) {
-      setOutput("branch", config.hotfixBranch || "hotfix");
+      setOutput("branch", config.hotfixBranch || "hotfix", outputEnv);
       await gh.upsertBotComment(
         issueNumber,
         ISSUE_GUARD_MARKER,
@@ -1076,7 +1081,7 @@ export async function runIssueMode(gh, event, config) {
         desiredBranch: desiredReleaseBranch,
         allowNumericSuffix: false,
       });
-    setOutput("branch", releaseBranchName);
+    setOutput("branch", releaseBranchName, outputEnv);
     const compareUrl = `${gh.repoWebUrl}/compare/${encodeURIComponent(config.mainBranch)}...${encodeURIComponent(releaseBranchName)}?expand=1&title=${encodeURIComponent(parsed.title)}`;
     await gh.upsertBotComment(
       issueNumber,
@@ -1130,7 +1135,7 @@ export async function runIssueMode(gh, event, config) {
   let incompatibleExistingBranch = null;
   if (existingBranch) {
     if (isDependabotPoolIssue || doesWorkBranchMatchParsedTitle(existingBranch, parsed, issueNumber)) {
-      setOutput("branch", existingBranch);
+      setOutput("branch", existingBranch, outputEnv);
       await gh.upsertBotComment(
         issueNumber,
         ISSUE_GUARD_MARKER,
@@ -1155,7 +1160,7 @@ export async function runIssueMode(gh, event, config) {
       false
     );
     if (!rawCandidate) return { matched: null, incompatible: null };
-    let candidate = "";
+    let candidate;
     try {
       candidate = validateBranchName(rawCandidate, "eggy-existing-branch");
     } catch {
@@ -1211,7 +1216,7 @@ export async function runIssueMode(gh, event, config) {
     explicitBaseBranch: requestedTaskBase,
   });
 
-  setOutput("branch", branchName);
+  setOutput("branch", branchName, outputEnv);
   const baseBranchComment = renderIssueBranchComment({
     branchName,
     devBranch: resolvedDev,
@@ -1665,10 +1670,16 @@ export async function runPrValidateMode(gh, event, config) {
     if (retargetRes.ok) {
       effectiveBaseRef = retargetBase;
       retargetedSecurityPr = true;
+      const isEggyFirstPartySecurityPr = isOfficialEggyFirstPartyDependabotUpdate({
+        title: prTitle,
+        headRef,
+        body: effectivePrBody,
+      });
       const safeMinorPatchInPool =
-        effectiveConfig.dependabotMode === "branch-pool" &&
-        effectiveBaseRef === effectiveConfig.dependabotPoolBranch &&
-        isDependabotPrSafeMinorOrPatch({ title: prTitle, headRef, body: effectivePrBody });
+        isEggyFirstPartySecurityPr ||
+        (effectiveConfig.dependabotMode === "branch-pool" &&
+          effectiveBaseRef === effectiveConfig.dependabotPoolBranch &&
+          isDependabotPrSafeMinorOrPatch({ title: prTitle, headRef, body: effectivePrBody }));
       if (effectiveConfig.dependabotMode !== "auto-merge" && !safeMinorPatchInPool && !effectiveDraft) {
         await parkPullRequestAsDraftOrThrow(gh, {
           prNumber,
@@ -1725,15 +1736,23 @@ export async function runPrValidateMode(gh, event, config) {
   // Auto-park trusted-bot PRs as Draft ("Virtual Draft Pool") when `dependabotMode !== 'auto-merge'`.
   // Non-draft major/unclassified updates also retry parking on `synchronize`/`reopened` so a
   // transient GraphQL failure on `opened` cannot leave a major update unparked.
-  const isSafeMinorOrPatch = isDependabotPrSafeMinorOrPatch({
+  const isEggyFirstParty = isOfficialEggyFirstPartyDependabotUpdate({
     title: prTitle,
     headRef,
     body: effectivePrBody,
   });
+  const isSafeMinorOrPatch =
+    isEggyFirstParty ||
+    isDependabotPrSafeMinorOrPatch({
+      title: prTitle,
+      headRef,
+      body: effectivePrBody,
+    });
   const isMinorPatchIntoBranchPool =
-    effectiveConfig.dependabotMode === "branch-pool" &&
-    effectiveBaseRef === effectiveConfig.dependabotPoolBranch &&
-    isSafeMinorOrPatch;
+    isEggyFirstParty ||
+    (effectiveConfig.dependabotMode === "branch-pool" &&
+      effectiveBaseRef === effectiveConfig.dependabotPoolBranch &&
+      isSafeMinorOrPatch);
   const isRetryEvent = eventAction === "synchronize" || eventAction === "reopened";
   let shouldRetryDraftPark = false;
   if (
@@ -2486,6 +2505,7 @@ async function verifyReleaseHeadChecks(gh, prNumber, headSha, requiredChecks = [
 }
 
 export async function runPrMergeMode(gh, event, config) {
+  const outputEnv = config?.env || process.env;
   if (event?.action && event.action !== "created") {
     console.log(`Skipping issue_comment action '${event.action}'.`);
     return;
@@ -2596,8 +2616,8 @@ export async function runPrMergeMode(gh, event, config) {
           `Zero-sync-commit linear promotion of '${headRef}' into '${config.devBranch}' could not complete (${promoted.reason || promoted.status}).`
         );
       }
-      setOutput("merged-sha", promoted.devSha);
-      setOutput("dev-sync-status", promoted.replayedCount === 0 ? "fast-forwarded" : "linear-replayed");
+      setOutput("merged-sha", promoted.devSha, outputEnv);
+      setOutput("dev-sync-status", promoted.replayedCount === 0 ? "fast-forwarded" : "linear-replayed", outputEnv);
       return;
     }
 
@@ -2656,8 +2676,8 @@ export async function runPrMergeMode(gh, event, config) {
     }
 
     const syncedSha = String(syncRes.sha || syncSourceSha);
-    setOutput("merged-sha", syncedSha);
-    setOutput("dev-sync-status", syncRes.status);
+    setOutput("merged-sha", syncedSha, outputEnv);
+    setOutput("dev-sync-status", syncRes.status, outputEnv);
     await gh.upsertBotComment(
       prNumber,
       PR_GUARD_MARKER,
@@ -2820,9 +2840,9 @@ export async function runPrMergeMode(gh, event, config) {
   }
 
   const mergedSha = String(mergeRes.data.sha || "");
-  setOutput("merged-sha", mergedSha);
-  setOutput("version", validation.parsedTitle.version);
-  setOutput("tag", validation.parsedTitle.tag);
+  setOutput("merged-sha", mergedSha, outputEnv);
+  setOutput("version", validation.parsedTitle.version, outputEnv);
+  setOutput("tag", validation.parsedTitle.tag, outputEnv);
 
   const releaseStem = getReleaseStem(config);
   const isEphemeralReleaseOrHotfix =
@@ -2901,8 +2921,9 @@ async function fetchCommitsForRelease(gh, previousTag, headSha) {
 export async function runReleaseMode(
   gh,
   config,
-  { headSha, gitRef = "", event = {}, oidcTagSign = null }
+  { headSha, gitRef = "", event = {}, oidcTagSign = null, env }
 ) {
+  const outputEnv = env || config?.env || process.env;
   if (event?.deleted || /^0+$/.test(String(headSha || ""))) {
     console.log("Ref deletion event detected; skipping release.");
     return;
@@ -3048,6 +3069,7 @@ export async function runReleaseMode(
         message: `Release ${target.tag}`,
         floatingTags: desiredFloatingTags,
         timeoutMs: config.timeoutMs || 20_000,
+        ...(oidcTagSign.env ? { env: oidcTagSign.env } : {}),
         logWarning,
       });
     }
@@ -3106,9 +3128,9 @@ export async function runReleaseMode(
     releaseUrl = releaseRes.data?.html_url || "";
   }
 
-  setOutput("version", target.version);
-  setOutput("tag", target.tag);
-  setOutput("release-url", releaseUrl);
+  setOutput("version", target.version, outputEnv);
+  setOutput("tag", target.tag, outputEnv);
+  setOutput("release-url", releaseUrl, outputEnv);
   console.log(
     `Published ${tagVerified ? "GitHub-verified " : ""}Git tag and GitHub Release ${target.tag} -> ${headSha}`
   );
@@ -3127,6 +3149,7 @@ export async function runReleaseMode(
           message: `Release ${target.tag}`,
           floatingTags: [majorTag, minorTag],
           timeoutMs: config.timeoutMs || 20_000,
+          ...(oidcTagSign.env ? { env: oidcTagSign.env } : {}),
           logWarning,
         });
       }
@@ -3135,8 +3158,8 @@ export async function runReleaseMode(
         await gh.syncFloatingTag(minorTag, headSha, target.tag);
       }
     }
-    setOutput("major-tag", majorTag);
-    setOutput("minor-tag", minorTag);
+    setOutput("major-tag", majorTag, outputEnv);
+    setOutput("minor-tag", minorTag, outputEnv);
     console.log(`Synced signed floating tags ${majorTag} and ${minorTag} -> ${headSha}`);
   }
 
@@ -3149,6 +3172,7 @@ export async function runReleaseMode(
   await syncBranchesAfterReleaseInAction(gh, config, headSha, target.tag, {
     mergedPrNumber,
     mainParentShas: parentShas,
+    outputEnv,
   });
 }
 
@@ -3157,7 +3181,7 @@ async function syncBranchesAfterReleaseInAction(
   config,
   mainSha,
   tag,
-  { mergedPrNumber = null, mainParentShas = [] } = {}
+  { mergedPrNumber = null, mainParentShas = [], outputEnv = config?.env || process.env } = {}
 ) {
   const releaseStem = getReleaseStem(config);
 
@@ -3227,7 +3251,7 @@ async function syncBranchesAfterReleaseInAction(
       syncRes.status === "fast-forwarded" ||
       syncRes.status === "linear-replayed"
     ) {
-      setOutput("dev-sync-status", syncRes.status);
+      setOutput("dev-sync-status", syncRes.status, outputEnv);
       if (syncRes.status === "linear-replayed" && syncRes.sha) {
         await cascadeReplayOpenWorkBranchesOntoBase({
           repository: gh.repository,
@@ -3263,7 +3287,7 @@ async function syncBranchesAfterReleaseInAction(
         upsertBotComment: (num, marker, body) => gh.upsertBotComment(num, marker, body),
       });
       if (tier3.prNumber !== null) {
-        setOutput("dev-sync-status", "conflict-pr-opened");
+        setOutput("dev-sync-status", "conflict-pr-opened", outputEnv);
       }
     }
   } catch (err) {
@@ -3484,7 +3508,7 @@ export async function promoteSyncBranchLinearlyOntoDev({
   const headTreeSha = headSha === mainSha ? mainTreeSha : await readCommitTreeSha(headSha);
   const headCommits = Array.isArray(cmpMainToHead.data?.commits) ? cmpMainToHead.data.commits : [];
 
-  let verifiedSyncTipSha = mainSha;
+  let verifiedSyncTipSha;
   let replayedCount = 0;
 
   if (headSha === mainSha || (mainTreeSha && headTreeSha && mainTreeSha === headTreeSha)) {

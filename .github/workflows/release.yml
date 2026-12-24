@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Eggy
+# Author: Muhammad Rendra (https://github.com/mnrendra)
 name: Release
 
 on:
@@ -23,6 +25,8 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
       - run: pnpm verify
 
   release:
@@ -74,7 +78,7 @@ jobs:
         run: |
           gh release upload "$RELEASE_TAG" "$ARCHIVE" SHA256SUMS.txt --clobber
           {
-            echo "### Eggysh GitOps Release ${RELEASE_TAG}"
+            echo "### Eggy GitOps Release ${RELEASE_TAG}"
             echo ""
             echo "- **Verified Release Tag:** \`${RELEASE_TAG}\` (\`${COMMIT_SHA}\`)"
             echo "- **Floating Tags:** \`${MAJOR_TAG}\`, \`${MINOR_TAG}\`"

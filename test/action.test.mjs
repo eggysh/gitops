@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -11,7 +16,6 @@ const ROOT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const MAIN_ENTRY = join(ROOT_DIR, "action", "main.mjs");
 const POST_ENTRY = join(ROOT_DIR, "action", "post.mjs");
 const HEAD_SHA = "1".repeat(40);
-const TAG_SHA = "2".repeat(40);
 const FAKE_JWT = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJyZXBvOm1ucmVuZHJhL2RlbW8ifQ.c2lnbmF0dXJl";
 const MINTED_TOKEN = "ghs_unifiedActionToken0123456789abcdef";
 
@@ -80,8 +84,11 @@ async function withMockServer(handler, fn) {
 test("action.yml complies with GitHub Marketplace constraints and wires main + post node24 entrypoints", () => {
   const actionYml = readFileSync(join(ROOT_DIR, "action.yml"), "utf8");
   const nameMatch = actionYml.match(/^name:\s*"([^"]+)"/m);
+  const authorMatch = actionYml.match(/^author:\s*"([^"]+)"/m);
   const descMatch = actionYml.match(/^description:\s*"([^"]+)"/m);
   assert.equal(nameMatch?.[1], "Eggysh GitOps");
+  assert.equal(authorMatch?.[1], "Eggy");
+  assert.match(actionYml, /^branding:\s*\r?\n\s+icon:\s*"send"\r?\n\s+color:\s*"red"/m);
   assert.ok(descMatch?.[1] && descMatch[1].length > 10 && descMatch[1].length < 125);
   assert.match(actionYml, /using:\s*"node24"/);
   assert.match(actionYml, /main:\s*"action\/main\.mjs"/);
@@ -1145,7 +1152,7 @@ function makeQueueMockGh({ openPrs, queuedPrNumbers = [], queuedBehind = {}, ful
             "<!-- eggy-pr-guard -->",
             "🔒 **Pull Request Queued — Target Branch `dev` Is Currently Locked**",
             "",
-            `- Target branch 'dev' is currently locked while Pull Request #${queuedBehind[prNumber]} (\"feat: owner\") is still being processed.`,
+            `- Target branch 'dev' is currently locked while Pull Request #${queuedBehind[prNumber]} ("feat: owner") is still being processed.`,
           ].join("\n"),
         };
       }
@@ -2661,8 +2668,8 @@ test("gitops action supports pure Node 24 SSHSIG Smart-HTTP tag push, floating t
   ).toString("base64");
   const tagSigner = resolveTagSignerConfig({
     sshSigningKey: pkcs8B64,
-    taggerName: "Eggysh Bot",
-    taggerEmail: "12345+eggyshbot@users.noreply.github.com",
+    taggerName: "Eggy Bot",
+    taggerEmail: "tagger@eggy.example",
   });
   assert.ok(tagSigner);
 
@@ -3572,4 +3579,95 @@ test("Tier-3 Zero-Sync-Commit in @eggysh/gitops: bot sync validation, idempotent
   assert.equal(c3.res.status, "promoted");
   assert.equal(c3.res.devSha, MAIN_SHA);
   assert.equal(c3.mintedMsgs.length, 0);
+});
+
+test("security hardening: maskSecretLines masks every line of multiline SSH keys, buildOidcRequestUrl blocks private/rebinding hosts, and fork dependabot pool PRs fail closed", async () => {
+  const { maskSecretLines, isDisallowedNonLoopbackHost } = await import("../action/github.mjs");
+  const { buildOidcRequestUrl } = await import("../action/oidc.mjs");
+  const { validatePullRequest } = await import("../action/gitops.mjs");
+
+  // 1. Multiline Ed25519 key emits ::add-mask:: for every line
+  const maskedLines = [];
+  const headerLine = ["-----BEGIN", "OPENSSH", "PRIVATE", "KEY-----"].join(" ");
+  const footerLine = ["-----END", "OPENSSH", "PRIVATE", "KEY-----"].join(" ");
+  const fakeKey = [
+    headerLine,
+    "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW",
+    "QyNTUxOQAAACBfakekeypayloadline2",
+    footerLine,
+  ].join("\n");
+  maskSecretLines(fakeKey, (line) => maskedLines.push(line));
+  assert.ok(maskedLines.includes(`::add-mask::${headerLine}`));
+  assert.ok(
+    maskedLines.includes(
+      "::add-mask::b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW"
+    )
+  );
+  assert.ok(maskedLines.includes("::add-mask::QyNTUxOQAAACBfakekeypayloadline2"));
+  assert.ok(maskedLines.includes(`::add-mask::${footerLine}`));
+
+  // 2. SSRF guards in buildOidcRequestUrl & isDisallowedNonLoopbackHost
+  assert.equal(isDisallowedNonLoopbackHost("localhost."), true);
+  assert.equal(isDisallowedNonLoopbackHost("sub.localhost"), true);
+  assert.equal(isDisallowedNonLoopbackHost("7f000001.nip.io"), true);
+  assert.equal(isDisallowedNonLoopbackHost("a9fea9fe.sslip.io"), true);
+  assert.throws(
+    () => buildOidcRequestUrl("https://169.254.169.254/latest/meta-data", "https://api.eggy.sh"),
+    /disallowed private or rebinding host/
+  );
+  assert.throws(
+    () => buildOidcRequestUrl("https://7f000001.nip.io/token", "https://api.eggy.sh"),
+    /disallowed private or rebinding host/
+  );
+  assert.throws(
+    () => buildOidcRequestUrl("https://sub.localhost/token", "https://api.eggy.sh"),
+    /disallowed private or rebinding host/
+  );
+  assert.ok(
+    buildOidcRequestUrl("https://pipelines.actions.githubusercontent.com/id", "https://api.eggy.sh").includes(
+      "audience=https%3A%2F%2Fapi.eggy.sh"
+    )
+  );
+
+  // 3. Dependabot pool promotion rejects forks and accepts custom dependabotPoolBranch on same repo
+  const forkPoolRes = validatePullRequest({
+    prTitle: "chore: dependabot",
+    prBody: "issues:\n- chore: dependabot (#5)",
+    baseRef: "dev",
+    headRef: "chore/dependabot",
+    dependabotPoolBranch: "chore/dependabot",
+    isSameRepo: false,
+    linkedIssues: [{ number: 5, title: "chore: dependabot", state: "open", isPullRequest: false }],
+  });
+  assert.equal(forkPoolRes.ok, false);
+  assert.ok(forkPoolRes.errors.some((e) => e.includes("must originate from the same repository")));
+
+  const customPoolRes = validatePullRequest({
+    prTitle: "chore: dependabot",
+    prBody: "issues:\n- chore: dependabot (#6)",
+    baseRef: "dev",
+    headRef: "chore/deps-pool",
+    dependabotPoolBranch: "chore/deps-pool",
+    isSameRepo: true,
+    linkedIssues: [{ number: 6, title: "chore: dependabot", state: "open", isPullRequest: false }],
+  });
+  assert.equal(customPoolRes.ok, true, customPoolRes.errors.join("; "));
+});
+
+test("templates/ISSUE_TEMPLATE.md and templates/PULL_REQUEST_TEMPLATE.md enforce Eggy's 5 Strict Mandatory Task Rules", async () => {
+  const { readFileSync } = await import("node:fs");
+  const issueTpl = readFileSync(new URL("../templates/ISSUE_TEMPLATE.md", import.meta.url), "utf8");
+  const prTpl = readFileSync(new URL("../templates/PULL_REQUEST_TEMPLATE.md", import.meta.url), "utf8");
+  for (const [label, content] of [
+    ["ISSUE_TEMPLATE.md", issueTpl],
+    ["PULL_REQUEST_TEMPLATE.md", prTpl],
+  ]) {
+    assert.match(content, /unit tests/i, `${label} must require unit tests`);
+    assert.match(content, /integration/i, `${label} must reference integration tests`);
+    assert.match(content, /component/i, `${label} must reference component tests`);
+    assert.match(content, /E2E/i, `${label} must reference E2E tests`);
+    assert.match(content, /README\.md/, `${label} must require README.md updates when relevant`);
+    assert.match(content, /eslint/i, `${label} must require ESLint default lint check`);
+    assert.match(content, /security/i, `${label} must require security checks`);
+  }
 });

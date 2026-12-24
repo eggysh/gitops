@@ -15,7 +15,9 @@ This document defines the **immutable, zero-exception GitHub Supply-Chain, Repos
 4. **Automated SAST (`CodeQL`), Dependency Review, & Dependabot:**
    - Keep `.github/workflows/codeql.yml` (CodeQL static analysis), PR `dependency-review` in `.github/workflows/ci.yml`, and weekly `.github/dependabot.yml` updates active.
 5. **Repository Governance & Signed GitOps Discipline:**
-   - Protect critical paths (`/eggy/`, `/.github/`, `/.githooks/`, `/scripts/verify-production-readiness.mjs`) via `.github/CODEOWNERS`, maintain private vulnerability reporting instructions in `SECURITY.md`, enforce signed commits + branch/tag rulesets across `dev` and `main`, and run `.githooks/pre-commit` locally (`git config core.hooksPath .githooks`).
+   - Protect critical paths (`/eggy/`, `/.github/`, `/.githooks/`, `/scripts/verify-production-readiness.mjs`, `/scripts/verify-security.mjs`, `/eslint.config.mjs`) via `.github/CODEOWNERS`, maintain private vulnerability reporting instructions in `SECURITY.md`, enforce signed commits + branch/tag rulesets across `dev` and `main`, and run `.githooks/pre-commit` locally (`git config core.hooksPath .githooks`).
+6. **Mandatory 5 Quality & Zero-Risk Security Gates (`pnpm verify`):**
+   - Every task MUST pass `pnpm verify` (`pnpm check:security && pnpm check && pnpm lint && pnpm test`) before completion: (1) **100% unit test coverage (zero untested `action/*.mjs` modules)** + cross-module HTTP integration tests (`pnpm test:integration`) + Node 24 subprocess E2E tests (`pnpm test:e2e`) + UI component tests (when UI surfaces exist); (2) `README.md` synchronization on user-facing or documented changes; (3) 100% test suite pass; (4) ESLint v10 `--max-warnings=0` (`pnpm lint`); and (5) zero-risk security verification (`pnpm check:security` — zero hardcoded secrets/keys, zero Trojan Source BiDi `CVE-2021-42574`, zero tracked sensitive files, zero `eval`/`new Function`/`shell: true`, and zero runtime npm `"dependencies"`).
 
 ---
 

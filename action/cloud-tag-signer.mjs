@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
 import {
   createHash,
   createPrivateKey,
@@ -103,7 +108,7 @@ function parseOpensshEd25519PrivateKey(armored) {
   });
 }
 
-export function parseEd25519SigningPrivateKey(rawInput, comment = "eggyshbot@eggy.sh") {
+export function parseEd25519SigningPrivateKey(rawInput, comment = "eggyshbot") {
   let normalized = String(rawInput ?? "").trim();
   if (!normalized) {
     throw new ActionRuntimeError("SSH signing private key is empty.");
@@ -140,7 +145,7 @@ export function parseEd25519SigningPrivateKey(rawInput, comment = "eggyshbot@egg
     throw new ActionRuntimeError("Failed to derive Ed25519 public key.");
   }
   const pubWire = Buffer.concat([sshWireString("ssh-ed25519"), sshWireString(rawPublicKey)]);
-  const safeComment = String(comment || "eggyshbot@eggy.sh").replace(/[\r\n\s]+/g, "").trim();
+  const safeComment = String(comment || "eggyshbot").replace(/[\r\n\s]+/g, "").trim();
   return {
     privateKey,
     publicKey,
@@ -154,7 +159,7 @@ export function parseEd25519SigningPrivateKey(rawInput, comment = "eggyshbot@egg
 export function resolveTagSignerConfig({ sshSigningKey = "", taggerName = "", taggerEmail = "", env = process.env } = {}) {
   const rawKey = String(sshSigningKey || env.EGGY_TAG_SIGNING_PRIVATE_KEY || "").trim();
   const rawEmail = String(taggerEmail || env.EGGY_TAG_SIGNER_EMAIL || "").trim();
-  const rawName = String(taggerName || env.EGGY_TAG_SIGNER_NAME || "Eggysh Bot").trim() || "Eggysh Bot";
+  const rawName = String(taggerName || env.EGGY_TAG_SIGNER_NAME || "Eggy Bot").trim() || "Eggy Bot";
   if (!rawKey && !rawEmail) return null;
   if (!rawKey || !rawEmail) {
     throw new ActionRuntimeError("Both 'ssh-signing-key' and 'tagger-email' must be set together for direct SSH tag signing.");

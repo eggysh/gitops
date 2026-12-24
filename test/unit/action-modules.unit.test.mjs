@@ -1,0 +1,1099 @@
+/**
+ * Copyright (c) 2026 Eggy
+ * @author Muhammad Rendra <https://github.com/mnrendra>
+ * @license MIT
+ */
+import assert from "node:assert/strict";
+import { generateKeyPairSync } from "node:crypto";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import * as cloudTagSignerMod from "../../action/cloud-tag-signer.mjs";
+import * as githubMod from "../../action/github.mjs";
+import * as gitopsMod from "../../action/gitops.mjs";
+import * as handlersMod from "../../action/handlers.mjs";
+import * as mainMod from "../../action/main.mjs";
+import * as oidcMod from "../../action/oidc.mjs";
+import * as postMod from "../../action/post.mjs";
+
+const ROOT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
+const ACTION_DIR = join(ROOT_DIR, "action");
+
+const TESTED_ACTION_MODULES = new Map([
+  ["cloud-tag-signer.mjs", cloudTagSignerMod],
+  ["github.mjs", githubMod],
+  ["gitops.mjs", gitopsMod],
+  ["handlers.mjs", handlersMod],
+  ["main.mjs", mainMod],
+  ["oidc.mjs", oidcMod],
+  ["post.mjs", postMod],
+]);
+
+const SHA_A = "a".repeat(40);
+const SHA_B = "b".repeat(40);
+const SHA_C = "c".repeat(40);
+const FAKE_JWT = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJyZXBvOmVnZ3lzaC9naXRvcHMifQ.c2lnbmF0dXJl";
+const FAKE_TOKEN = "ghs_unitTestTokenValue0123456789abcdef";
+
+function sshWireStr(value) {
+  const buf = Buffer.isBuffer(value) ? value : Buffer.from(String(value), "utf8");
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(buf.length, 0);
+  return Buffer.concat([len, buf]);
+}
+
+function generateTestEd25519Keys() {
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const pkcs8Pem = privateKey.export({ format: "pem", type: "pkcs8" }).toString();
+  const privJwk = privateKey.export({ format: "jwk" });
+  const pubJwk = publicKey.export({ format: "jwk" });
+  const seed = Buffer.from(privJwk.d, "base64url");
+  const pubRaw = Buffer.from(pubJwk.x, "base64url");
+
+  const pubBlob = Buffer.concat([sshWireStr("ssh-ed25519"), sshWireStr(pubRaw)]);
+  const check = Buffer.alloc(8);
+  check.writeUInt32BE(0x41424344, 0);
+  check.writeUInt32BE(0x41424344, 4);
+  let privSection = Buffer.concat([
+    check,
+    sshWireStr("ssh-ed25519"),
+    sshWireStr(pubRaw),
+    sshWireStr(Buffer.concat([seed, pubRaw])),
+    sshWireStr("bot@eggy.example"),
+  ]);
+  const padNeeded = (8 - (privSection.length % 8)) % 8;
+  if (padNeeded > 0) {
+    const pad = Buffer.alloc(padNeeded);
+    for (let i = 0; i < padNeeded; i += 1) pad[i] = i + 1;
+    privSection = Buffer.concat([privSection, pad]);
+  }
+  const numKeys = Buffer.alloc(4);
+  numKeys.writeUInt32BE(1, 0);
+  const rawOpenssh = Buffer.concat([
+    Buffer.from("openssh-key-v1\0", "ascii"),
+    sshWireStr("none"),
+    sshWireStr("none"),
+    sshWireStr(Buffer.alloc(0)),
+    numKeys,
+    sshWireStr(pubBlob),
+    sshWireStr(privSection),
+  ]);
+  const header = ["-----BEGIN", "OPENSSH", "PRIVATE KEY-----"].join(" ");
+  const footer = ["-----END", "OPENSSH", "PRIVATE KEY-----"].join(" ");
+  const opensshPem = `${header}\n${rawOpenssh.toString("base64")}\n${footer}\n`;
+  return { pkcs8Pem, opensshPem, privateKey, publicKey };
+}
+
+function encodePkt(str) {
+  const buf = Buffer.from(str, "utf8");
+  return Buffer.concat([Buffer.from((buf.length + 4).toString(16).padStart(4, "0"), "ascii"), buf]);
+}
+
+async function withLoopbackServer(handler, fn) {
+  const server = createServer(handler);
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const { port } = server.address();
+  const origin = `http://127.0.0.1:${port}`;
+  try {
+    return await fn(origin);
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+}
+
+describe("100% action/*.mjs module coverage inventory", () => {
+  it("imports and unit-tests every action/*.mjs file on disk with zero untested modules", () => {
+    const diskFiles = readdirSync(ACTION_DIR)
+      .filter((name) => name.endsWith(".mjs"))
+      .sort();
+    const expectedFiles = [...TESTED_ACTION_MODULES.keys()].sort();
+    const untestedFiles = diskFiles.filter((name) => !TESTED_ACTION_MODULES.has(name));
+    assert.deepEqual(untestedFiles, [], `Untested action modules detected: ${untestedFiles.join(", ")}`);
+    assert.deepEqual(diskFiles, expectedFiles);
+    assert.equal(diskFiles.length, 7);
+    for (const [name, mod] of TESTED_ACTION_MODULES.entries()) {
+      assert.ok(Object.keys(mod).length > 0, `Module ${name} must export testable symbols`);
+    }
+  });
+});
+
+describe("action/cloud-tag-signer.mjs unit tests", () => {
+  const keys = generateTestEd25519Keys();
+
+  it("parses Ed25519 PKCS#8 PEM, base64-encoded PEM, and OpenSSH private keys and rejects invalid keys", () => {
+    const fromPem = cloudTagSignerMod.parseEd25519SigningPrivateKey(keys.pkcs8Pem, "bot@eggy.example");
+    const fromEscaped = cloudTagSignerMod.parseEd25519SigningPrivateKey(
+      keys.pkcs8Pem.replace(/\n/g, "\\n"),
+      "bot@eggy.example"
+    );
+    const fromB64 = cloudTagSignerMod.parseEd25519SigningPrivateKey(
+      Buffer.from(keys.pkcs8Pem, "utf8").toString("base64"),
+      "bot@eggy.example"
+    );
+    const fromOpenssh = cloudTagSignerMod.parseEd25519SigningPrivateKey(
+      keys.opensshPem,
+      "bot@eggy.example"
+    );
+
+    assert.equal(fromPem.rawPublicKey.length, 32);
+    assert.equal(fromPem.opensshPublicKey, fromEscaped.opensshPublicKey);
+    assert.equal(fromPem.opensshPublicKey, fromB64.opensshPublicKey);
+    assert.equal(fromPem.opensshPublicKey, fromOpenssh.opensshPublicKey);
+    assert.match(fromPem.opensshPublicKey, /^ssh-ed25519 [A-Za-z0-9+/=]+ bot@eggy\.example$/);
+
+    assert.throws(() => cloudTagSignerMod.parseEd25519SigningPrivateKey(""), /empty/);
+    assert.throws(() => cloudTagSignerMod.parseEd25519SigningPrivateKey("not-a-key"), /Ed25519/);
+
+    const rsaKey = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const rsaPem = rsaKey.privateKey.export({ format: "pem", type: "pkcs8" }).toString();
+    assert.throws(() => cloudTagSignerMod.parseEd25519SigningPrivateKey(rsaPem), /Ed25519/);
+  });
+
+  it("resolves tag signer configuration and fails closed on partial or invalid email inputs", () => {
+    assert.equal(cloudTagSignerMod.resolveTagSignerConfig({ env: {} }), null);
+    assert.throws(
+      () => cloudTagSignerMod.resolveTagSignerConfig({ sshSigningKey: keys.pkcs8Pem, env: {} }),
+      /set together/
+    );
+    assert.throws(
+      () =>
+        cloudTagSignerMod.resolveTagSignerConfig({
+          sshSigningKey: keys.pkcs8Pem,
+          taggerEmail: "invalid-email",
+          env: {},
+        }),
+      /Invalid tagger-name or tagger-email/
+    );
+
+    const resolved = cloudTagSignerMod.resolveTagSignerConfig({
+      sshSigningKey: keys.pkcs8Pem,
+      taggerName: "Eggysh Bot",
+      taggerEmail: "bot@eggy.example",
+      env: {},
+    });
+    assert.equal(resolved.signerName, "Eggysh Bot");
+    assert.equal(resolved.signerEmail, "bot@eggy.example");
+  });
+
+  it("builds SSHSIG-signed annotated Git tag objects and pushes them via Smart-HTTP", async () => {
+    const signer = cloudTagSignerMod.resolveTagSignerConfig({
+      sshSigningKey: keys.pkcs8Pem,
+      taggerName: "Eggysh Bot",
+      taggerEmail: "bot@eggy.example",
+      env: {},
+    });
+
+    const built = cloudTagSignerMod.buildSshSignedAnnotatedTagObject({
+      commitSha: SHA_A,
+      tagName: "v1.0.0",
+      message: "Release v1.0.0",
+      signer,
+      timestampSec: 1_750_000_000,
+    });
+    assert.match(built.tagObjectSha, /^[0-9a-f]{40}$/);
+    assert.match(built.armoredSignature, /^-----BEGIN SSH SIGNATURE-----/);
+    assert.equal(built.packBuffer.subarray(0, 4).toString("ascii"), "PACK");
+
+    assert.throws(
+      () =>
+        cloudTagSignerMod.buildSshSignedAnnotatedTagObject({
+          commitSha: "bad-sha",
+          tagName: "v1.0.0",
+          signer,
+        }),
+      /Invalid commit SHA/
+    );
+    assert.throws(
+      () =>
+        cloudTagSignerMod.buildSshSignedAnnotatedTagObject({
+          commitSha: SHA_A,
+          tagName: "v1..0.lock",
+          signer,
+        }),
+      /Invalid Git tag name/
+    );
+
+    await withLoopbackServer(
+      (req, res) => {
+        if (req.url?.includes("/info/refs?service=git-receive-pack")) {
+          const adv = Buffer.concat([
+            encodePkt("# service=git-receive-pack\n"),
+            Buffer.from("0000", "ascii"),
+            encodePkt(`${SHA_B} refs/heads/main\0report-status\n`),
+            Buffer.from("0000", "ascii"),
+          ]);
+          res.writeHead(200, { "Content-Type": "application/x-git-receive-pack-advertisement" });
+          res.end(adv);
+          return;
+        }
+        if (req.url?.endsWith("/git-receive-pack") && req.method === "POST") {
+          const reply = Buffer.concat([
+            encodePkt("unpack ok\n"),
+            encodePkt("ok refs/tags/v1.0.0\n"),
+            Buffer.from("0000", "ascii"),
+          ]);
+          res.writeHead(200, { "Content-Type": "application/x-git-receive-pack-result" });
+          res.end(reply);
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      },
+      async (origin) => {
+        const pushed = await cloudTagSignerMod.pushSignedAnnotatedTagViaSmartHttp({
+          serverUrl: origin,
+          repository: "eggysh/gitops",
+          token: FAKE_TOKEN,
+          tagName: "v1.0.0",
+          commitSha: SHA_A,
+          message: "Release v1.0.0",
+          signer,
+          timestampSec: 1_750_000_000,
+        });
+        assert.equal(pushed.tagSha, built.tagObjectSha);
+        assert.equal(pushed.created, true);
+      }
+    );
+  });
+});
+
+describe("action/github.mjs unit tests", () => {
+  it("escapes workflow data, masks multiline secrets, parses inputs, and writes runner files", () => {
+    assert.equal(githubMod.USER_AGENT, "eggy-app/1");
+    assert.equal(githubMod.escapeData("100%\r\ninjected"), "100%25%0D%0Ainjected");
+    assert.ok(githubMod.sanitizeMessage("x".repeat(2000)).length <= 1501);
+
+    const masked = [];
+    githubMod.maskSecretLines("  line1  \nline2\nline1", (line) => masked.push(line));
+    assert.ok(masked.includes("::add-mask::line1"));
+    assert.ok(masked.includes("::add-mask::line2"));
+
+    assert.equal(
+      githubMod.getInput("broker-url", "https://api.eggy.sh", { "INPUT_BROKER-URL": " https://custom.eggy.example " }),
+      "https://custom.eggy.example"
+    );
+    assert.equal(githubMod.getInput("missing", "fallback", {}), "fallback");
+    assert.equal(githubMod.parseBoolean("revoke", "true"), true);
+    assert.equal(githubMod.parseBoolean("revoke", "0"), false);
+    assert.throws(() => githubMod.parseBoolean("revoke", "maybe"), /must be 'true' or 'false'/);
+    assert.equal(githubMod.parseTimeout("500"), 1000);
+    assert.equal(githubMod.parseTimeout("999999"), 120_000);
+    assert.equal(githubMod.parseTimeout("invalid", 5000), 5000);
+
+    const tmp = mkdtempSync(join(tmpdir(), "eggy-gh-unit-"));
+    try {
+      const outPath = join(tmp, "output.txt");
+      writeFileSync(outPath, "");
+      githubMod.setOutput("tag", "v1.0.0", { GITHUB_OUTPUT: outPath });
+      const written = readFileSync(outPath, "utf8");
+      assert.match(written, /^tag<<ghadelim_[0-9a-f]{32}\nv1\.0\.0\nghadelim_[0-9a-f]{32}\n$/);
+      assert.throws(() => githubMod.setFileKeyValue("", "k", "v"), /not available/);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("validates hosts, IPv6 literals, markdown sanitizers, bot markers, and GitHub client operations", async () => {
+    assert.equal(githubMod.normalizeTrustedHost("ghes.corp.example."), "ghes.corp.example");
+    assert.equal(githubMod.normalizeTrustedHost("[2001:db8::1]"), "2001:db8::1");
+    assert.throws(() => githubMod.normalizeTrustedHost("*.example.com"), /single exact hostname/);
+    assert.throws(() => githubMod.validateEndpointUrl("API", "http://api.github.com"), /HTTPS/);
+    assert.throws(() => githubMod.validateEndpointUrl("API", "https://user:pw@api.github.com"), /credentials/);
+    assert.throws(() => githubMod.validateEndpointUrl("API", "https://api.github.com?x=1"), /query/);
+    assert.equal(
+      githubMod.validateEndpointUrl("API", "https://ghes.internal/api/v3/", {
+        trustedApiHost: "ghes.internal",
+      }),
+      "https://ghes.internal/api/v3"
+    );
+
+    assert.equal(githubMod.sanitizeCommentText("hello `@user` <script>"), "hello '&#64;user' &lt;script&gt;");
+    assert.equal(githubMod.formatInlineCode("a`b<!--c-->"), "`a'b< !--c-- >`");
+    assert.deepEqual(
+      githubMod.extractLeadingBotMarkers("<!-- eggy-gitops:pr-guard -->\n<!-- eggy-app:lock:1 -->\nHello"),
+      ["<!-- eggy-gitops:pr-guard -->", "<!-- eggy-app:lock:1 -->"]
+    );
+
+    await withLoopbackServer(
+      (req, res) => {
+        res.setHeader("Content-Type", "application/json");
+        if (req.url === "/repos/eggysh/gitops/tags?per_page=100&page=1") {
+          res.writeHead(200);
+          res.end(JSON.stringify([{ name: "v0.1.0", commit: { sha: SHA_A } }]));
+          return;
+        }
+        if (req.url === "/repos/eggysh/gitops/issues/3/comments?per_page=100" && req.method === "GET") {
+          res.writeHead(200);
+          res.end(
+            JSON.stringify([
+              { id: 10, user: { type: "User" }, body: "<!-- eggy-gitops:pr-guard -->\nspoof" },
+              { id: 20, user: { type: "Bot" }, body: "<!-- eggy-gitops:pr-guard -->\ntrusted" },
+            ])
+          );
+          return;
+        }
+        if (req.url === "/repos/eggysh/gitops/issues/comments/20" && req.method === "PATCH") {
+          res.writeHead(200);
+          res.end(JSON.stringify({ id: 20, updated: true }));
+          return;
+        }
+        if (req.url === "/graphql" && req.method === "POST") {
+          res.writeHead(200);
+          res.end(JSON.stringify({ data: { viewer: { login: "eggyshbot" } } }));
+          return;
+        }
+        res.writeHead(200);
+        res.end(JSON.stringify({ ok: true }));
+      },
+      async (origin) => {
+        const gh = githubMod.createGitHubClient({
+          token: FAKE_TOKEN,
+          repository: "eggysh/gitops",
+          apiUrl: origin,
+          graphqlUrl: `${origin}/graphql`,
+          serverUrl: origin,
+          timeoutMs: 5000,
+        });
+        const tags = await gh.listAllTags();
+        assert.deepEqual(tags, [{ name: "v0.1.0", sha: SHA_A }]);
+        const gql = await gh.graphql("query { viewer { login } }");
+        assert.equal(gql.ok, true);
+        const upserted = await gh.upsertBotComment(3, "<!-- eggy-gitops:pr-guard -->", "Updated");
+        assert.equal(upserted.id, 20);
+        await assert.rejects(() => gh.rest("//evil.example"), /Invalid GitHub API path/);
+      }
+    );
+  });
+});
+
+describe("action/gitops.mjs unit tests", () => {
+  it("validates branch topology, SemVer ordering, Conventional Commits, PR rules, and changelog/sync helpers", () => {
+    assert.equal(gitopsMod.validateBranchName("feat/clean-branch"), "feat/clean-branch");
+    assert.throws(() => gitopsMod.validateBranchName("../bad.lock"), /Invalid branch name/);
+    assert.equal(gitopsMod.validateBranchPrefix("feat"), "feat/");
+    assert.equal(gitopsMod.extractVersionedBranchStem("release/v*"), "release");
+    assert.equal(gitopsMod.formatVersionedBranchPattern("release/v*"), "release/v*");
+    assert.equal(gitopsMod.formatOptionalHotfixBranchPattern("none"), "none");
+    assert.deepEqual(gitopsMod.parseBranchList("main, dev"), ["main", "dev"]);
+    assert.deepEqual(gitopsMod.parsePrefixList("feat,fix/"), ["feat/", "fix/"]);
+
+    const botRules = gitopsMod.parseBotRules("dependabot[bot]:dependabot/");
+    assert.ok(
+      gitopsMod.matchTrustedBotRule({
+        headRef: "dependabot/npm/eslint-10",
+        authorLogin: "dependabot[bot]",
+        authorType: "Bot",
+        isSameRepo: true,
+        botRules,
+      })
+    );
+    assert.equal(
+      gitopsMod.isDependabotPrSafeMinorOrPatch({
+        title: "chore(deps): bump globals from 17.13.0 to 17.14.0",
+        body: "Updates `globals` from 17.13.0 to 17.14.0",
+      }),
+      true
+    );
+    assert.equal(
+      gitopsMod.isDependabotPrSafeMinorOrPatch({
+        title: "chore(deps): bump eslint from 9.0.0 to 10.17.0",
+        body: "Updates `eslint` from 9.0.0 to 10.17.0",
+      }),
+      false
+    );
+
+    const cfg = gitopsMod.resolveRepoEggyConfig(
+      JSON.stringify({
+        mainBranch: "main",
+        devBranch: "dev",
+        releaseBranch: "release/v*",
+        hotfixBranch: "hotfix/v*",
+        dependabotMode: "branch-pool",
+        accountType: "organization",
+      })
+    );
+    assert.equal(cfg.dependabotPoolBranch, "chore/dependabot");
+    assert.equal(gitopsMod.resolveDependabotTargetBranch(cfg), "chore/dependabot");
+    const clamped = gitopsMod.clampPreReleaseDevGitopsConfig(cfg);
+    assert.equal(clamped.branchAuthorAssociations.has("OWNER"), true);
+
+    assert.equal(gitopsMod.compareSemver("1.2.0", "1.2.0-rc.1"), 1);
+    assert.equal(gitopsMod.findLatestVersion(["v0.1.0", "v0.2.0-rc.1"], { stableOnly: true }).version, "0.1.0");
+    assert.equal(gitopsMod.suggestNextPatchVersion("0.2.3"), "0.2.4");
+    assert.equal(gitopsMod.toBranchSlug("Add OIDC & Tag Signer!"), "add-oidc-tag-signer");
+
+    const parsedWork = gitopsMod.parseIssueOrPrTitle("feat(auth)!: enforce passkey login");
+    assert.equal(parsedWork.kind, "work");
+    assert.equal(parsedWork.breaking, true);
+    assert.equal(parsedWork.branchName, "feat-breaking/auth/enforce-passkey-login");
+    assert.equal(gitopsMod.doesWorkBranchMatchParsedTitle(parsedWork.branchName, parsedWork, 8), true);
+
+    const parsedRel = gitopsMod.parseReleaseCommitSubject("release: v1.0.0 (#9)");
+    assert.equal(parsedRel.tag, "v1.0.0");
+
+    assert.deepEqual(gitopsMod.extractLinkedIssueNumbers("<!-- #99 -->\nissues:\n- feat: x (#12)"), [12]);
+    assert.deepEqual(gitopsMod.extractBreakingNotes("BREAKING CHANGE: drop legacy token"), ["drop legacy token"]);
+    assert.equal(gitopsMod.hasBreakingCommit([{ message: "feat!: breaking change" }]), true);
+
+    const prBody = gitopsMod.buildPrDescription({
+      issue: { number: 12, title: "feat: add security check" },
+      commits: [{ sha: SHA_A, message: "feat: add security check" }],
+      existingBody: "Context summary",
+    });
+    assert.match(prBody, /issues:\n- feat: add security check \(#12\)/);
+
+    const validPr = gitopsMod.validatePullRequest({
+      prTitle: "feat: add security check",
+      prBody,
+      baseRef: "dev",
+      headRef: "feat/add-security-check",
+      linkedIssues: [{ number: 12, title: "feat: add security check", state: "open", authorAssociation: "OWNER" }],
+    });
+    assert.equal(validPr.ok, true);
+
+    const blockedReleaseBranchFeat = gitopsMod.validatePullRequest({
+      prTitle: "feat: sneak feature into release",
+      prBody: "Closes #13",
+      baseRef: "release/v1.0.0",
+      headRef: "feat/sneak-feature-into-release",
+      linkedIssues: [{ number: 13, title: "feat: sneak feature into release", state: "open", authorAssociation: "OWNER" }],
+    });
+    assert.equal(blockedReleaseBranchFeat.ok, false);
+
+    const changelog = gitopsMod.generateChangelogMarkdown({
+      version: "1.0.0",
+      previousTag: "v0.9.0",
+      currentTag: "v1.0.0",
+      repoWebUrl: "https://github.com/eggysh/gitops",
+      dateIso: "2026-12-23",
+      commits: [{ sha: SHA_A, message: "feat(oidc)!: cloud signed tags (#12)" }],
+    });
+    assert.match(changelog, /### ⚠ BREAKING CHANGES/);
+    assert.match(changelog, /### Features/);
+
+    const encodedMeta = gitopsMod.encodeTier3SyncMetaComment({
+      mainSha: SHA_A,
+      prefixTipSha: SHA_B,
+      baseDevSha: SHA_C,
+      tag: "v1.0.0",
+    });
+    assert.deepEqual(gitopsMod.parseTier3SyncMetaComment(encodedMeta), {
+      mainSha: SHA_A,
+      prefixTipSha: SHA_B,
+      baseDevSha: SHA_C,
+      tag: "v1.0.0",
+    });
+    assert.equal(
+      gitopsMod.isSystemMainToDevSyncPr({
+        headRef: "chore/sync-main-v1-0-0",
+        baseRef: "dev",
+        isSameRepo: true,
+      }),
+      true
+    );
+    assert.equal(gitopsMod.sanitizeReplayedCommitBody("feat: clean\n\nCloses #12"), "feat: clean");
+    assert.equal(
+      gitopsMod.selectCanonicalWebUiResolvedCommitMessage([
+        { message: "chore: minor cleanup" },
+        { message: "feat: primary capability" },
+      ]).message,
+      "feat: primary capability\n\ncommits:\n- chore: minor cleanup"
+    );
+  });
+});
+
+describe("action/oidc.mjs unit tests", () => {
+  it("resolves Eggy docs URLs, validates OIDC broker parameters, and mints/signs via OIDC", async () => {
+    assert.equal(oidcMod.resolveEggyDocsOrigin("local"), "http://localhost:3002");
+    assert.equal(oidcMod.resolveEggyDocsOrigin("release/v1.0.0"), "https://docs-stg.eggy.sh");
+    assert.equal(oidcMod.resolveEggyDocsOrigin("hotfix/v1.0.1"), "https://docs-hot.eggy.sh");
+    assert.equal(oidcMod.resolveEggyDocsOrigin("dev"), "https://docs-dev.eggy.sh");
+    assert.equal(oidcMod.buildEggyDocsUrl("/guides/gitops", "https://api.eggy.sh"), "https://docs.eggy.sh/guides/gitops");
+
+    assert.equal(oidcMod.isValidInstallationToken(FAKE_TOKEN), true);
+    assert.equal(oidcMod.isValidInstallationToken("short"), false);
+    assert.equal(oidcMod.normalizeBrokerUrl("https://api.eggy.sh/"), "https://api.eggy.sh");
+    assert.throws(() => oidcMod.normalizeBrokerUrl("https://api.eggy.sh/extra"), /origin only/);
+    assert.equal(oidcMod.validateAudience("https://api.eggy.sh"), "https://api.eggy.sh");
+    assert.throws(() => oidcMod.validateAudience("bad audience"), /Invalid audience/);
+
+    const validated = oidcMod.validateBrokerResponse(
+      { token: FAKE_TOKEN, expires_at: "2026-12-23T12:00:00Z", repository: "eggysh/gitops" },
+      "eggysh/gitops"
+    );
+    assert.equal(validated.token, FAKE_TOKEN);
+    assert.throws(
+      () =>
+        oidcMod.validateBrokerResponse(
+          { token: FAKE_TOKEN, repository: "other/repo" },
+          "eggysh/gitops"
+        ),
+      /expected 'eggysh\/gitops'/
+    );
+
+    const tmp = mkdtempSync(join(tmpdir(), "eggy-oidc-unit-"));
+    try {
+      const outFile = join(tmp, "out.txt");
+      const stateFile = join(tmp, "state.txt");
+      writeFileSync(outFile, "");
+      writeFileSync(stateFile, "");
+
+      await withLoopbackServer(
+        (req, res) => {
+          res.setHeader("Content-Type", "application/json");
+          if (req.url?.startsWith("/oidc?")) {
+            res.writeHead(200);
+            res.end(JSON.stringify({ value: FAKE_JWT }));
+            return;
+          }
+          if (req.url === "/token" && req.method === "POST") {
+            res.writeHead(200);
+            res.end(
+              JSON.stringify({
+                token: FAKE_TOKEN,
+                expires_at: "2026-12-23T12:00:00Z",
+                repository: "eggysh/gitops",
+              })
+            );
+            return;
+          }
+          if (req.url === "/api/tag-sign" && req.method === "POST") {
+            res.writeHead(200);
+            res.end(
+              JSON.stringify({
+                tag_sha: SHA_B,
+                verified: true,
+                floating_tags: ["v1", "v1.0"],
+              })
+            );
+            return;
+          }
+          res.writeHead(404);
+          res.end();
+        },
+        async (origin) => {
+          const env = {
+            ACTIONS_ID_TOKEN_REQUEST_URL: `${origin}/oidc`,
+            ACTIONS_ID_TOKEN_REQUEST_TOKEN: "req_tok",
+            GITHUB_REPOSITORY: "eggysh/gitops",
+            GITHUB_OUTPUT: outFile,
+            GITHUB_STATE: stateFile,
+          };
+          const minted = await oidcMod.mintInstallationTokenViaOidc({
+            brokerUrl: origin,
+            audience: origin,
+            shouldRevoke: true,
+            timeoutMs: 5000,
+            env,
+            logWarning: githubMod.logWarning,
+            sanitizeMessage: githubMod.sanitizeMessage,
+          });
+          assert.equal(minted.token, FAKE_TOKEN);
+
+          const signed = await oidcMod.requestCloudSignedTagsViaOidc({
+            brokerUrl: origin,
+            audience: origin,
+            tag: "v1.0.0",
+            commitSha: SHA_A,
+            floatingTags: ["v1", "v1.0"],
+            timeoutMs: 5000,
+            env,
+          });
+          assert.deepEqual(signed, {
+            tagSha: SHA_B,
+            verified: true,
+            floatingTags: ["v1", "v1.0"],
+          });
+        }
+      );
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("action/handlers.mjs unit tests", () => {
+  it("executes runIssueMode, runPrCloseMode, runPrMergeMode, ensureTier3SyncBranchIssueAndPr, and promoteSyncBranchLinearlyOntoDev", async () => {
+    const config = gitopsMod.resolveRepoEggyConfig(
+      JSON.stringify({ mainBranch: "main", devBranch: "dev", hotfixBranch: "hotfix/v*" })
+    );
+    const comments = [];
+    const createdPrs = [];
+    const patchedRefs = [];
+
+    const mockGh = {
+      owner: "eggysh",
+      repo: "gitops",
+      repository: "eggysh/gitops",
+      serverUrl: "https://github.com",
+      repoWebUrl: "https://github.com/eggysh/gitops",
+      async rest(path, init = {}) {
+        const method = init.method || "GET";
+        if (path === "/repos/eggysh/gitops/git/ref/heads/dev") {
+          return { status: 200, ok: true, data: { object: { sha: SHA_A } } };
+        }
+        if (path === "/repos/eggysh/gitops/git/ref/heads/main") {
+          return { status: 200, ok: true, data: { object: { sha: SHA_B } } };
+        }
+        if (path.startsWith("/repos/eggysh/gitops/git/ref/heads/feat/")) {
+          return { status: 404, ok: false, data: null };
+        }
+        if (path.startsWith("/repos/eggysh/gitops/git/ref/heads/chore/sync-")) {
+          return { status: 404, ok: false, data: null };
+        }
+        if (path.startsWith("/repos/eggysh/gitops/pulls?state=open")) {
+          return { status: 200, ok: true, data: [] };
+        }
+        if (path.startsWith("/repos/eggysh/gitops/issues?state=open")) {
+          return { status: 200, ok: true, data: [] };
+        }
+        if (path === "/repos/eggysh/gitops/issues" && method === "POST") {
+          return { status: 201, ok: true, data: { number: 77 } };
+        }
+        if (path === "/repos/eggysh/gitops/git/refs" && method === "POST") {
+          return { status: 201, ok: true, data: { ref: init.body?.ref } };
+        }
+        if (path === "/repos/eggysh/gitops/pulls" && method === "POST") {
+          createdPrs.push(init.body);
+          return { status: 201, ok: true, data: { number: 88 } };
+        }
+        if (path.startsWith("/repos/eggysh/gitops/compare/")) {
+          return { status: 200, ok: true, data: { behind_by: 0, ahead_by: 0, commits: [] } };
+        }
+        if (path.startsWith("/repos/eggysh/gitops/git/commits/")) {
+          return { status: 200, ok: true, data: { tree: { sha: SHA_C } } };
+        }
+        if (path.startsWith("/repos/eggysh/gitops/git/refs/heads/") && method === "PATCH") {
+          patchedRefs.push({ path, sha: init.body?.sha });
+          return { status: 200, ok: true, data: { object: { sha: init.body?.sha } } };
+        }
+        return { status: 200, ok: true, data: [] };
+      },
+      async graphql() {
+        return {
+          status: 200,
+          ok: true,
+          data: {
+            createLinkedBranch: { linkedBranch: { ref: { name: "feat/unit-handler" } } },
+          },
+        };
+      },
+      async listAllTags() {
+        return [];
+      },
+      async findCommentWithMarker() {
+        return null;
+      },
+      async upsertBotComment(num, marker, body) {
+        comments.push({ num, marker, body });
+        return { id: 1 };
+      },
+    };
+
+    await handlersMod.runIssueMode(
+      mockGh,
+      {
+        action: "opened",
+        repository: { node_id: "R_1" },
+        issue: {
+          number: 5,
+          node_id: "I_5",
+          title: "feat: unit handler",
+          author_association: "OWNER",
+        },
+      },
+      config
+    );
+    assert.equal(comments.some((c) => c.num === 5 && c.body.includes("feat/unit-handler")), true);
+
+    await handlersMod.runPrCloseMode(mockGh, {}, config);
+    await handlersMod.runPrMergeMode(
+      mockGh,
+      { action: "created", issue: { number: 5 }, comment: { body: "looks good" } },
+      config
+    );
+
+    const tier3 = await handlersMod.ensureTier3SyncBranchIssueAndPr({
+      repository: "eggysh/gitops",
+      rest: mockGh.rest,
+      mainBranch: "main",
+      devBranch: "dev",
+      mainSha: SHA_B,
+      tag: "v1.0.0",
+      conflictCommitSha: SHA_A,
+      prefixTipSha: SHA_B,
+      baseDevSha: SHA_A,
+      remainingCommits: [SHA_A],
+      upsertBotComment: mockGh.upsertBotComment,
+    });
+    assert.equal(tier3.syncBranch, "chore/sync-main-v1-0-0");
+    assert.equal(tier3.issueNumber, 77);
+    assert.equal(tier3.prNumber, 88);
+    assert.equal(createdPrs.length, 1);
+
+    const promoted = await handlersMod.promoteSyncBranchLinearlyOntoDev({
+      gh: mockGh,
+      config,
+      prNumber: 88,
+      prBody: gitopsMod.encodeTier3SyncMetaComment({ mainSha: SHA_B, baseDevSha: SHA_A, tag: "v1.0.0" }),
+      headRef: "chore/sync-main-v1-0-0",
+      headSha: SHA_B,
+      pollDelayMs: 1,
+    });
+    assert.equal(promoted.status, "promoted");
+    assert.equal(patchedRefs.some((p) => p.path.endsWith("/dev") && p.sha === SHA_B), true);
+  });
+});
+
+describe("action/main.mjs and action/post.mjs unit tests", () => {
+  it("keeps top-level execution guarded on import and unit-tests main.mjs helpers + run()", async () => {
+    assert.equal(
+      mainMod.isDirectExecution(import.meta.url, "/nonexistent/other-entrypoint.mjs"),
+      false
+    );
+    assert.equal(
+      mainMod.isDirectExecution(import.meta.url, fileURLToPath(import.meta.url)),
+      true
+    );
+
+    assert.equal(mainMod.resolveMode("auto", "issues", { action: "opened" }), "issue");
+    assert.equal(mainMod.resolveMode("auto", "pull_request", { action: "opened" }), "pr-validate");
+    assert.equal(mainMod.resolveMode("auto", "pull_request", { action: "closed" }), "pr-close");
+    assert.equal(mainMod.resolveMode("auto", "pull_request_target", { action: "closed" }), "pr-close");
+    assert.equal(mainMod.resolveMode("auto", "issue_comment", {}), "pr-merge");
+    assert.equal(mainMod.resolveMode("auto", "push", {}), "release");
+    assert.throws(() => mainMod.resolveMode("auto", "workflow_dispatch", {}), /Cannot auto-detect/);
+
+    assert.equal(mainMod.resolveUseOidc("auto", "", "token", {}), true);
+    assert.equal(mainMod.resolveUseOidc("auto", FAKE_TOKEN, "issue", {}), false);
+    assert.equal(
+      mainMod.resolveUseOidc("auto", "", "issue", {
+        ACTIONS_ID_TOKEN_REQUEST_URL: "https://oidc.example",
+        ACTIONS_ID_TOKEN_REQUEST_TOKEN: "tok",
+      }),
+      true
+    );
+    assert.throws(() => mainMod.resolveUseOidc("invalid", "", "issue", {}), /must be 'auto'/);
+
+    assert.deepEqual(mainMod.loadEventPayload({}), {});
+    const tmp = mkdtempSync(join(tmpdir(), "eggy-main-unit-"));
+    try {
+      const badJson = join(tmp, "bad.json");
+      writeFileSync(badJson, "{not-json");
+      assert.throws(() => mainMod.loadEventPayload({ GITHUB_EVENT_PATH: badJson }), /Failed to parse/);
+
+      const outFile = join(tmp, "out.txt");
+      const stateFile = join(tmp, "state.txt");
+      writeFileSync(outFile, "");
+      writeFileSync(stateFile, "");
+
+      await assert.rejects(() => mainMod.run({ INPUT_MODE: "unknown" }), /Invalid mode/);
+
+      await withLoopbackServer(
+        (req, res) => {
+          res.setHeader("Content-Type", "application/json");
+          if (req.url?.startsWith("/oidc?")) {
+            res.writeHead(200);
+            res.end(JSON.stringify({ value: FAKE_JWT }));
+            return;
+          }
+          if (req.url === "/token" && req.method === "POST") {
+            res.writeHead(200);
+            res.end(
+              JSON.stringify({
+                token: FAKE_TOKEN,
+                expires_at: "2026-12-23T12:00:00Z",
+                repository: "eggysh/gitops",
+              })
+            );
+            return;
+          }
+          if (req.url === "/installation/token" && req.method === "DELETE") {
+            res.writeHead(204);
+            res.end();
+            return;
+          }
+          res.writeHead(404);
+          res.end();
+        },
+        async (origin) => {
+          await mainMod.run({
+            INPUT_MODE: "token",
+            "INPUT_BROKER-URL": origin,
+            ACTIONS_ID_TOKEN_REQUEST_URL: `${origin}/oidc`,
+            ACTIONS_ID_TOKEN_REQUEST_TOKEN: "req_tok",
+            GITHUB_API_URL: origin,
+            GITHUB_REPOSITORY: "eggysh/gitops",
+            GITHUB_OUTPUT: outFile,
+            GITHUB_STATE: stateFile,
+          });
+          assert.match(readFileSync(outFile, "utf8"), /ghs_unitTestTokenValue0123456789abcdef/);
+
+          // Unit-test post.mjs directly in-process: empty, invalid token, and 204 revocation
+          assert.equal(
+            postMod.isDirectExecution(import.meta.url, "/nonexistent/other-entrypoint.mjs"),
+            false
+          );
+          await postMod.run({});
+          await postMod.run({ STATE_token: "bad" });
+          await postMod.run({
+            STATE_token: FAKE_TOKEN,
+            STATE_timeout_ms: "5000",
+            GITHUB_API_URL: origin,
+          });
+        }
+      );
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces first-party eggysh latest-version template parity and Dependabot cooldown exclusions", () => {
+    const repoRoot = new URL("../../", import.meta.url);
+    const pinTargets = [
+      "README.md",
+      "templates/workflows/issue.yml",
+      "templates/workflows/pr.yml",
+      "templates/workflows/release.yml",
+    ];
+    const observed = new Set();
+    for (const rel of pinTargets) {
+      const content = readFileSync(new URL(rel, repoRoot), "utf8");
+      const matches = [...content.matchAll(/uses:\s*(eggysh\/gitops@[0-9a-f]{40}\s*#\s*v[^\r\n]+)/g)];
+      assert.ok(matches.length > 0, `${rel} must contain an immutable 40-char SHA eggysh/gitops pin`);
+      for (const m of matches) {
+        observed.add(m[1].trim());
+      }
+    }
+    assert.equal(observed.size, 1, `All template/README eggysh/gitops pins must match; got ${[...observed].join(", ")}`);
+
+    const dependabotYml = readFileSync(new URL(".github/dependabot.yml", repoRoot), "utf8");
+    assert.match(dependabotYml, /cooldown:\n\s+default-days: 7\n\s+exclude:\n\s+- "eggysh\/\*"/);
+    assert.match(dependabotYml, /cooldown:\n\s+default-days: 7\n\s+exclude:\n\s+- "@eggysh\/\*"/);
+    assert.match(dependabotYml, /groups:\n\s+eggysh:\n\s+patterns:\n\s+- "eggysh\/\*"/);
+    assert.match(dependabotYml, /groups:\n\s+eggysh:\n\s+patterns:\n\s+- "@eggysh\/\*"/);
+
+    // Official Eggy first-party stable Dependabot classifier (0.x minor & major allowed; mixed/3rd-party/pre-release rejected)
+    assert.equal(
+      gitopsMod.isOfficialEggyFirstPartyDependabotUpdate({
+        title: "chore(deps): bump eggysh/gitops from 0.1.2 to 0.3.0",
+      }),
+      true
+    );
+    assert.equal(
+      gitopsMod.isOfficialEggyFirstPartyDependabotUpdate({
+        title: "chore(deps): bump the eggysh group across 1 directory with 2 updates",
+        body: "Updates `@eggysh/core` from 0.2.0 to 0.3.0\nUpdates `@eggysh/cli` from 0.2.0 to 0.3.0",
+      }),
+      true
+    );
+    assert.equal(
+      gitopsMod.isOfficialEggyFirstPartyDependabotUpdate({
+        title: "chore(deps): bump @eggysh/cli from 0.3.0 to 0.4.0-rc.1",
+      }),
+      false
+    );
+    assert.equal(
+      gitopsMod.isOfficialEggyFirstPartyDependabotUpdate({
+        title: "chore(deps): bump the eggysh group with 2 updates",
+        body: "Updates `@eggysh/core` from 0.2.0 to 0.3.0\nUpdates `lodash` from 4.17.20 to 4.17.21",
+      }),
+      false
+    );
+    assert.equal(
+      gitopsMod.isOfficialEggyFirstPartyDependabotUpdate({
+        title: "chore(deps): bump hono from 0.1.0 to 0.2.0",
+      }),
+      false
+    );
+  });
+
+  it("keeps README.md aligned with action.yml inputs, outputs, modes, and Documentation & Support bullet order", () => {
+    const repoRoot = new URL("../../", import.meta.url);
+    const actionYml = readFileSync(new URL("action.yml", repoRoot), "utf8");
+    const readme = readFileSync(new URL("README.md", repoRoot), "utf8");
+
+    const extractYamlSectionKeys = (yamlText, sectionName) => {
+      const lines = yamlText.split(/\r?\n/);
+      const keys = [];
+      let inSection = false;
+      for (const line of lines) {
+        if (!inSection) {
+          if (line.trim() === `${sectionName}:`) {
+            inSection = true;
+          }
+          continue;
+        }
+        if (/^[A-Za-z0-9_-]+:/.test(line)) {
+          break;
+        }
+        const keyMatch = /^ {2}([a-z][a-z0-9-]*):\s*$/.exec(line);
+        if (keyMatch) {
+          keys.push(keyMatch[1]);
+        }
+      }
+      return keys;
+    };
+
+    const actionInputs = extractYamlSectionKeys(actionYml, "inputs");
+    const actionOutputs = extractYamlSectionKeys(actionYml, "outputs");
+    assert.equal(actionInputs.length, 26, "action.yml should declare 26 inputs");
+    assert.equal(actionOutputs.length, 13, "action.yml should declare 13 outputs");
+
+    for (const inputName of actionInputs) {
+      assert.ok(
+        readme.includes(`**\`${inputName}\`**`),
+        `README.md must document action.yml input '${inputName}'`
+      );
+    }
+    for (const outputName of actionOutputs) {
+      assert.ok(
+        readme.includes(`**\`${outputName}\`**`),
+        `README.md must document action.yml output '${outputName}'`
+      );
+    }
+    for (const modeName of ["auto", "token", "issue", "pr-validate", "pr-merge", "pr-close", "release"]) {
+      assert.ok(
+        readme.includes(`**\`${modeName}\`**`),
+        `README.md must document execution mode '${modeName}'`
+      );
+    }
+
+    const lines = readme.split(/\r?\n/);
+    const sectionStart = lines.findIndex((line) => line.trim() === "## Documentation & Support");
+    assert.ok(sectionStart >= 0, "README.md must contain a '## Documentation & Support' section");
+    const sectionBullets = [];
+    for (let i = sectionStart + 1; i < lines.length; i += 1) {
+      const line = lines[i];
+      if (line.startsWith("## ")) break;
+      if (line.startsWith("- ")) {
+        sectionBullets.push(line.trim());
+      }
+    }
+
+    assert.ok(sectionBullets.length >= 2, "Documentation & Support must list at least 2 bullet items");
+    assert.match(
+      sectionBullets.at(-2) ?? "",
+      /^- \[Full Documentation \(`docs\.eggy\.sh`\)\]\(https:\/\/docs\.eggy\.sh\)$/,
+      "Full Documentation (docs.eggy.sh) must be its own bullet immediately above Eggy Studio (eggy.sh)"
+    );
+    assert.match(
+      sectionBullets.at(-1) ?? "",
+      /^- \[Eggy Studio \(`eggy\.sh`\)\]\(https:\/\/eggy\.sh\)$/,
+      "Eggy Studio (eggy.sh) must be the final bullet point in Documentation & Support"
+    );
+  });
+
+  it("writes dispatched handler outputs exclusively to custom env.GITHUB_OUTPUT", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "eggy-gitops-custom-env-"));
+    const customOut = join(tmp, "custom.out");
+    const processOut = join(tmp, "process.out");
+    const eventFile = join(tmp, "issue-event.json");
+    writeFileSync(customOut, "", "utf8");
+    writeFileSync(processOut, "", "utf8");
+    writeFileSync(
+      eventFile,
+      JSON.stringify({
+        action: "opened",
+        issue: {
+          number: 77,
+          node_id: "I_kwDO77",
+          title: "fix: custom env output propagation",
+          body: "Verify handler output env isolation.",
+          author_association: "OWNER",
+          user: { login: "mnrendra" },
+        },
+        repository: { node_id: "R_kwDO1" },
+      }),
+      "utf8"
+    );
+    const prevProcessOut = process.env.GITHUB_OUTPUT;
+    process.env.GITHUB_OUTPUT = processOut;
+    try {
+      await withLoopbackServer(
+        async (req, res) => {
+          const url = new URL(req.url, "http://127.0.0.1");
+          if (url.pathname.endsWith("/contents/.github/eggy.json")) {
+            res.writeHead(404, { "content-type": "application/json" });
+            res.end(JSON.stringify({ message: "Not Found" }));
+            return;
+          }
+          if (url.pathname.endsWith("/tags")) {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify([{ name: "v0.3.0" }]));
+            return;
+          }
+          if (url.pathname.endsWith("/issues/77/comments") && req.method === "GET") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify([]));
+            return;
+          }
+          if (url.pathname.endsWith("/issues/77/comments") && req.method === "POST") {
+            res.writeHead(201, { "content-type": "application/json" });
+            res.end(JSON.stringify({ id: 9001 }));
+            return;
+          }
+          if (url.pathname.endsWith("/git/ref/heads/dev")) {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ object: { sha: SHA_A } }));
+            return;
+          }
+          if (url.pathname.includes("/git/ref/heads/fix/")) {
+            res.writeHead(404, { "content-type": "application/json" });
+            res.end(JSON.stringify({ message: "Not Found" }));
+            return;
+          }
+          if (url.pathname.endsWith("/git/refs") && req.method === "POST") {
+            res.writeHead(201, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ref: "refs/heads/fix/custom-env-output-propagation" }));
+            return;
+          }
+          if (url.pathname.endsWith("/graphql")) {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                data: {
+                  createLinkedBranch: {
+                    linkedBranch: { ref: { name: "fix/custom-env-output-propagation" } },
+                  },
+                },
+              })
+            );
+            return;
+          }
+          res.writeHead(404, { "content-type": "application/json" });
+          res.end(JSON.stringify({ message: `Unhandled ${req.method} ${url.pathname}` }));
+        },
+        async (origin) => {
+          await mainMod.run({
+            INPUT_MODE: "issue",
+            "INPUT_USE-OIDC": "false",
+            "INPUT_GITHUB-TOKEN": FAKE_TOKEN,
+            GITHUB_EVENT_NAME: "issues",
+            GITHUB_EVENT_PATH: eventFile,
+            GITHUB_REPOSITORY: "eggysh/gitops",
+            GITHUB_API_URL: origin,
+            GITHUB_GRAPHQL_URL: `${origin}/graphql`,
+            GITHUB_OUTPUT: customOut,
+          });
+        }
+      );
+      const customContent = readFileSync(customOut, "utf8");
+      const processContent = readFileSync(processOut, "utf8");
+      assert.match(customContent, /mode<<[\s\S]*?\nissue\n/);
+      assert.match(customContent, /branch<<[\s\S]*?\nfix\/custom-env-output-propagation\n/);
+      assert.equal(processContent, "");
+    } finally {
+      if (prevProcessOut === undefined) {
+        delete process.env.GITHUB_OUTPUT;
+      } else {
+        process.env.GITHUB_OUTPUT = prevProcessOut;
+      }
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
