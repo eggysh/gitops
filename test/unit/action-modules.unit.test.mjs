@@ -1159,4 +1159,78 @@ describe("action/main.mjs and action/post.mjs unit tests", () => {
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it("gracefully skips Draft parking on isolated chore/dependabot pool PRs when GITHUB_TOKEN returns Resource not accessible by integration", async () => {
+    const comments = [];
+    const warnings = [];
+    const origLog = console.log;
+    console.log = (...args) => warnings.push(args.join(" "));
+    try {
+      const mockGh = {
+        repository: "eggysh/docs",
+        async graphql() {
+          return {
+            ok: true,
+            status: 200,
+            data: null,
+            errors: [{ message: "Resource not accessible by integration" }],
+          };
+        },
+        async rest(path) {
+          if (path.startsWith("/search/issues")) {
+            return { ok: true, status: 200, data: { items: [] } };
+          }
+          if (path.includes("/pulls") || path.includes("/issues")) {
+            return { ok: true, status: 200, data: [] };
+          }
+          if (path.includes("/branches/")) {
+            return { ok: true, status: 200, data: { protected: true } };
+          }
+          return { ok: true, status: 200, data: {} };
+        },
+        async upsertBotComment(prNumber, marker, body) {
+          comments.push({ prNumber, marker, body });
+        },
+        async findCommentWithMarker() {
+          return null;
+        },
+      };
+      const event = {
+        action: "opened",
+        repository: { full_name: "eggysh/docs", private: false, owner: { type: "Organization" } },
+        pull_request: {
+          number: 86,
+          node_id: "PR_kwDO_test86",
+          title: "chore: bump typescript from 5.9.3 to 7.0.2",
+          body: "Bumps typescript from 5.9.3 to 7.0.2.",
+          draft: false,
+          user: { login: "dependabot[bot]", type: "Bot" },
+          base: { ref: "chore/dependabot", sha: "a".repeat(40), repo: { full_name: "eggysh/docs" } },
+          head: {
+            ref: "dependabot/npm_and_yarn/chore/dependabot/typescript-7.0.2",
+            sha: "b".repeat(40),
+            repo: { full_name: "eggysh/docs", fork: false },
+          },
+        },
+      };
+      const cfg = gitopsMod.resolveRepoEggyConfig(
+        JSON.stringify({
+          mainBranch: "main",
+          devBranch: "dev",
+          dependabotMode: "branch-pool",
+        })
+      );
+      await handlersMod.runPrValidateMode(mockGh, event, cfg);
+      assert.ok(
+        warnings.some((l) => l.includes("isolated Dependabot branch pool")),
+        "expected warning noting isolated Dependabot branch pool fallback"
+      );
+      assert.ok(
+        comments.some((c) => c.body.includes("Dependabot Pool PR Validated Without Draft Parking")),
+        "expected informational guard comment on PR #86"
+      );
+    } finally {
+      console.log = origLog;
+    }
+  });
 });
