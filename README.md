@@ -31,7 +31,7 @@ By default, `eggysh/gitops` detects the active GitHub event, loads `.github/eggy
 
 - **1:1 Issue & Branch Automation (`issue`)**: Validates maintainer `author_association` (`OWNER,MEMBER,COLLABORATOR` by default) and Conventional Commit Issue titles (`12` canonical types: `feat`, `fix`, `security`, `perf`, `refactor`, `docs`, `build`, `ci`, `chore`, `test`, `style`, `revert`, optional scope, and `!` breaking changes mapped to `<type>-breaking/<slug>`). Provisions 1:1 linked working branches from `dev`, and honors `eggy-task-base` on active `release/v*` or `hotfix/v*` branches strictly for non-breaking `fix` Issues only.
 - **Zero-Checkout Pull Request & Dependabot Pool Governance (`pr-validate`)**: Enforces the target-branch matrix without checking out untrusted fork code (`<type>/*` and `<type>-breaking/*` -> `dev`; strict non-breaking `fix/*`-only -> `release/v*` and `hotfix/v*`; `release/v*` and `hotfix/v*` -> `main` under Default Release Freeze). Validates Conventional Commit PR titles, 1:1 Issue-to-PR linkage, `devQueueLock` guards, and Dependabot pool policies (`branch-pool` on `chore/dependabot`, `draft-pool`, or `auto-merge`), including zero-cooldown fast-tracking for pure official `eggysh/*` and `@eggysh/*` stable updates.
-- **Slash-Command Release & Promotion Merging (`pr-merge`)**: Handles `/release`, `/production`, and `/sync-dev` comments from authorized maintainers, verifies `required-checks`, enforces ruleset merge methods (Signed Merge Commit on `main`; Squash Merge on `dev`, `release/v*`, and `hotfix/v*`), and restricts `/sync-dev` strictly to non-breaking `fix` delta commits on `release/v*` (forbidden on `hotfix/v*`).
+- **Slash-Command Release & Promotion Merging (`pr-merge`)**: Handles `/release` and `/production` comments from authorized maintainers on same-repository release/hotfix Pull Requests targeting `main-branch` (verifying `required-checks` and merging exclusively via Signed Merge Commit), and handles `/sync-dev` comments on same-repository `main-branch` or `chore/sync-*` back-sync Pull Requests targeting `dev-branch` via 3-Tier Zero-Sync-Commit alignment.
 - **Zero-PAT OIDC Token Exchange & Post-Job Revocation (`token` & `use-oidc`)**: Exchanges GitHub Actions OIDC JWTs at `https://api.eggy.sh/token` for single-repository GitHub App installation tokens, masks multi-line secrets/JWTs via `::add-mask::`, enforces SSRF / DNS-rebinding / private-IP guards with `redirect: "error"` and `AbortSignal.timeout(...)`, and revokes minted tokens automatically when the job finishes.
 - **100% Cloud-Signed Verified Releases & 3-Tier Zero-Sync-Commit Alignment (`release` & `pr-close`)**: Publishes monotonic SemVer 2.0 GitHub Releases and **Cloud-Signed Annotated Tags** (`vX.Y.Z` plus floating `vX.Y` and `vX` tags) via OIDC `POST /api/tag-sign` (`@eggyshbot` Ed25519 OpenSSH `SSHSIG` over Git Smart-HTTP `git-receive-pack`, or optional `ssh-signing-key` with `tagger-name: "Eggy Bot"`), runs 3-Tier Zero-Sync-Commit `main -> dev` alignment (`dev-sync-status`), and cleans up merged remote branches and linked Issues on PR close (`pr-close`).
 
@@ -78,7 +78,7 @@ All inputs are optional and automatically inherit defaults from `.github/eggy.js
 | **`timeout-ms`** | `"15000"` | HTTP request timeout in milliseconds (`1000`–`120000`). |
 | **`ssh-signing-key`** | `""` | Optional Ed25519 SSH/PKCS#8 private key (masked line-by-line in logs) for direct cloud-signed annotated Git tags when not using Eggy OIDC `/api/tag-sign`. |
 | **`tagger-name`** | `"Eggy Bot"` | Optional Git tagger display name when using `ssh-signing-key`. |
-| **`tagger-email`** | `""` | Optional verified GitHub email matching the SSH signing key account when using `ssh-signing-key`. |
+| **`tagger-email`** | `""` | Required when `ssh-signing-key` is supplied (unless `EGGY_TAG_SIGNER_EMAIL` is set in the environment): verified GitHub email matching the SSH signing key account. |
 
 ## Complete Action Outputs Reference (13 Outputs)
 
@@ -91,10 +91,10 @@ All inputs are optional and automatically inherit defaults from `.github/eggy.js
 | **`branch`** | `issue` | Branch name provisioned from `dev-branch`. |
 | **`version`** | `release`, `pr-merge` | Published SemVer version without the `v` prefix (e.g. `1.2.0`). |
 | **`tag`** | `release`, `pr-merge` | Published Git tag name (e.g. `v1.2.0`). |
-| **`major-tag`** | `release`, `pr-merge` | Floating major tag updated on stable release (e.g. `v1` or `v0`). |
-| **`minor-tag`** | `release`, `pr-merge` | Floating minor tag updated on stable release (e.g. `v1.2` or `v0.2`). |
+| **`major-tag`** | `release` | Floating major tag updated on stable releases when `sync-floating-tags` is enabled (e.g. `v1` or `v0`). |
+| **`minor-tag`** | `release` | Floating minor tag updated on stable releases when `sync-floating-tags` is enabled (e.g. `v1.2` or `v0.2`). |
 | **`release-url`** | `release` | HTML URL of the created GitHub Release. |
-| **`merged-sha`** | `pr-merge` | Merge commit SHA created on `main-branch`. |
+| **`merged-sha`** | `pr-merge` | Merge commit SHA created on `main-branch` (for `/release` or `/production`), or the synchronized `dev-branch` SHA (for `/sync-dev`). |
 | **`skipped`** | All modes | Set to `"true"` (or `"gitops-mode-app"`) when the event was intentionally skipped without performing mutations. |
 | **`dev-sync-status`** | `release`, `pr-merge` | Result status of the 3-Tier Zero-Sync-Commit `main -> dev` synchronization. |
 

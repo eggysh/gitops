@@ -43,7 +43,7 @@
     "node": ">=24.0.0"
   },
   "scripts": {
-    "check": "node --check action/cloud-tag-signer.mjs action/gitops.mjs action/github.mjs action/oidc.mjs action/handlers.mjs action/main.mjs action/post.mjs test/action.test.mjs test/unit/action-modules.unit.test.mjs test/integration/gitops-modes.integration.test.mjs test/e2e/action-subprocess.e2e.test.mjs scripts/verify-security.mjs scripts/verify-production-readiness.mjs eslint.config.mjs",
+    "check": "node -e 'const {execFileSync}=require(\"node:child_process\"); for (const f of [\"action/cloud-tag-signer.mjs\",\"action/gitops.mjs\",\"action/github.mjs\",\"action/oidc.mjs\",\"action/handlers.mjs\",\"action/main.mjs\",\"action/post.mjs\",\"test/action.test.mjs\",\"test/unit/action-modules.unit.test.mjs\",\"test/integration/gitops-modes.integration.test.mjs\",\"test/e2e/action-subprocess.e2e.test.mjs\",\"scripts/verify-security.mjs\",\"scripts/verify-production-readiness.mjs\",\"eslint.config.mjs\"]) execFileSync(process.execPath,[\"--check\",f],{stdio:\"inherit\"});'",
     "check:production": "node scripts/verify-production-readiness.mjs",
     "check:security": "node scripts/verify-security.mjs && node scripts/verify-production-readiness.mjs",
     "lint": "eslint --max-warnings=0 \"action/**/*.mjs\" \"test/**/*.mjs\" \"scripts/**/*.mjs\" eslint.config.mjs",
