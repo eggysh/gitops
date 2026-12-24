@@ -110,7 +110,7 @@ inputs:
     required: false
     default: "Eggy Bot"
   tagger-email:
-    description: "Optional verified GitHub email matching the SSH signing key account when using ssh-signing-key."
+    description: "Verified GitHub email matching the SSH signing key account (required when ssh-signing-key is supplied unless EGGY_TAG_SIGNER_EMAIL is set)."
     required: false
     default: ""
 
@@ -136,9 +136,9 @@ outputs:
   release-url:
     description: "HTML URL of the created GitHub Release (in 'release' mode)."
   merged-sha:
-    description: "Merge commit SHA created on main-branch (in 'pr-merge' mode)."
+    description: "Merge commit SHA created on main-branch (for /release or /production), or synchronized dev-branch SHA (for /sync-dev) in 'pr-merge' mode."
   skipped:
-    description: "Set to 'true' when the event was intentionally skipped without performing mutations."
+    description: "Set to 'true' (or 'gitops-mode-app' when auto mode skips a repository configured with gitopsMode='app') when the event was intentionally skipped without performing mutations."
   dev-sync-status:
     description: "Result status of the 3-Tier Zero-Sync-Commit main -> dev synchronization."
 
