@@ -1,7 +1,7 @@
 {
   "name": "@eggysh/gitops",
   "version": "0.0.0-development",
-  "description": "Eggy GitHub Action to automate workflows, branch rules, software releases, and repository security.",
+  "description": "Automate workflows, branch rules, software releases, and repository security.",
   "type": "module",
   "license": "MIT",
   "author": {
