@@ -48,13 +48,16 @@ jobs:
       group: pr-merge-${{ github.event.issue.number }}
       cancel-in-progress: false
     permissions:
-      contents: read
+      contents: write
+      issues: write
+      pull-requests: write
       id-token: write
     steps:
       - uses: eggysh/gitops@17fbd4f6d99a472ccc5f26bf06fbfeabb42abe0d # v0.4.0
         with:
           mode: pr-merge
           use-oidc: "true"
+          github-token: ${{ github.token }}
 
   close-linked-issue:
     if: github.event_name == 'pull_request_target'

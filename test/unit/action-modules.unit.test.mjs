@@ -1096,4 +1096,67 @@ describe("action/main.mjs and action/post.mjs unit tests", () => {
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it("emits ::warning:: and GITHUB_STEP_SUMMARY on unprotected private repos and handles GitHub Free org Draft PR fallback", async () => {
+    assert.equal(
+      githubMod.isGitHubPlanRestrictionError(
+        403,
+        "Upgrade to GitHub Pro or make this repository public to enable this feature."
+      ),
+      true
+    );
+    assert.equal(
+      githubMod.isGitHubPlanRestrictionError(403, "Must have admin rights to Repository."),
+      false
+    );
+    assert.equal(
+      githubMod.isGitHubDraftPrPlanRestrictionError(
+        422,
+        "Draft pull requests are not supported in private repositories on your current plan."
+      ),
+      true
+    );
+    assert.equal(
+      githubMod.isGitHubDraftPrPlanRestrictionError(403, "Resource not accessible by integration"),
+      false
+    );
+
+    const tmp = mkdtempSync(join(tmpdir(), "eggy-gitops-unprot-"));
+    const summaryFile = join(tmp, "summary.md");
+    writeFileSync(summaryFile, "", "utf8");
+    const logs = [];
+    const origLog = console.log;
+    console.log = (...args) => logs.push(args.join(" "));
+    try {
+      const mockGh = {
+        repository: "acme-org/private-app",
+        async rest(path) {
+          if (path === "/repos/acme-org/private-app/branches/main") {
+            return { ok: true, status: 200, data: { protected: false } };
+          }
+          if (path === "/repos/acme-org/private-app/branches/dev") {
+            return { ok: true, status: 200, data: { protected: false } };
+          }
+          return { ok: true, status: 200, data: {} };
+        },
+      };
+      const res = await githubMod.inspectRepoBranchProtectionWarning(
+        mockGh,
+        { mainBranch: "main", devBranch: "dev", accountType: "organization" },
+        { repository: { private: true, owner: { type: "Organization" } } },
+        { GITHUB_STEP_SUMMARY: summaryFile }
+      );
+      assert.deepEqual(res.unprotectedBranches, ["main", "dev"]);
+      assert.equal(res.isPrivate, true);
+      assert.match(res.warning, /UNPROTECTED PRIVATE REPOSITORY WARNING/);
+      assert.match(res.warning, /GitHub Team\/Enterprise/);
+      assert.ok(logs.some((l) => l.includes("::warning::") && l.includes("UNPROTECTED PRIVATE REPOSITORY WARNING")));
+      const summaryTxt = readFileSync(summaryFile, "utf8");
+      assert.match(summaryTxt, /Unprotected GitHub Repository Warning/);
+      assert.match(summaryTxt, /GitHub Team\/Enterprise/);
+    } finally {
+      console.log = origLog;
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
