@@ -28,7 +28,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: read
+      contents: write
       id-token: write
     outputs:
       version: ${{ steps.gitops.outputs.version }}
@@ -39,3 +39,4 @@ jobs:
         with:
           mode: release
           use-oidc: "true"
+          github-token: ${{ github.token }}
