@@ -155,7 +155,7 @@ export async function run(env = process.env) {
       token = minted.token;
     } catch (err) {
       const fallbackToken = explicitToken || String(env.GITHUB_TOKEN || "").trim();
-      if (mode !== "token" && fallbackToken) {
+      if (mode !== "token" && mode !== "pr-merge" && fallbackToken) {
         logWarning(
           `OIDC token minting unavailable (${err?.message || err}); falling back to ${explicitToken ? "explicit github-token" : "runner GITHUB_TOKEN"}.`
         );
