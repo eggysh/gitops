@@ -1,6 +1,6 @@
-# Eggysh GitOps (`@eggysh/gitops`)
+# Eggysh GitOps (`eggysh/gitops`)
 
-Eggy GitHub Action to automate workflows, branch rules, software releases, and repository security.
+Automate workflows, branch rules, software releases, and repository security.
 
 *Zero-runtime-dependency Node.js 24 (`runs.using: "node24"`) GitHub Marketplace Action for 3-Tier Zero-Sync-Commit GitFlow, zero-checkout Pull Request & Dependabot pool governance, short-lived Zero-PAT OIDC tokens with automatic post-job revocation, and 100% Cloud-Signed Verified SemVer releases.*
 
@@ -131,6 +131,10 @@ pnpm verify
 
 ## License & Trademarks
 
-Copyright (c) 2026 Eggy. Author: [Muhammad Rendra](https://github.com/mnrendra). Licensed under the [MIT License](./LICENSE). See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).
+Copyright (c) 2026 [Eggy](https://eggy.sh).  
+Author: [Muhammad Rendra](https://github.com/mnrendra).  
+Licensed under the [MIT License](./LICENSE).  
+See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).
 
-GitHub, GitHub Actions, GitHub Marketplace, npm, and all other third-party product names referenced are trademarks of their respective owners. Eggy is an independent platform and is not affiliated with, sponsored by, or endorsed by GitHub, Inc. or any third-party provider.
+GitHub, GitHub Actions, GitHub Marketplace, npm, and all other third-party product names referenced are trademarks of their respective owners.  
+Eggy is an independent platform and is not affiliated with, sponsored by, or endorsed by GitHub, Inc. or any third-party provider.
