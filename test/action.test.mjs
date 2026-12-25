@@ -3671,3 +3671,15 @@ test("templates/ISSUE_TEMPLATE.md and templates/PULL_REQUEST_TEMPLATE.md enforce
     assert.match(content, /security/i, `${label} must require security checks`);
   }
 });
+
+test(".coderabbit.yaml enforces quiet major-blocking auto-approvals, release/hotfix base branches, and public-only repo links", async () => {
+  const { readFileSync } = await import("node:fs");
+  const cfg = readFileSync(new URL("../.coderabbit.yaml", import.meta.url), "utf8");
+  assert.match(cfg, /profile:\s*"quiet"/);
+  assert.match(cfg, /min_blocking_severity:\s*"major"/);
+  assert.match(cfg, /approve_on_skipped_review:\s*false/);
+  assert.match(cfg, /\^release\/v\.\+\$/);
+  assert.match(cfg, /\^hotfix\/v\.\+\$/);
+  assert.doesNotMatch(cfg, /request_changes_workflow/);
+  assert.doesNotMatch(cfg, /eggysh\/platform/);
+});
