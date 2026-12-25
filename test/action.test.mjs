@@ -3677,7 +3677,7 @@ test(".coderabbit.yaml enforces quiet major-blocking auto-approvals, release/hot
   const cfg = readFileSync(new URL("../.coderabbit.yaml", import.meta.url), "utf8");
   assert.match(cfg, /profile:\s*"quiet"/);
   assert.match(cfg, /min_blocking_severity:\s*"major"/);
-  assert.match(cfg, /approve_on_skipped_review:\s*true/);
+  assert.match(cfg, /approve_on_skipped_review:\s*false/);
   assert.match(cfg, /\^release\/v\.\+\$/);
   assert.match(cfg, /\^hotfix\/v\.\+\$/);
   assert.doesNotMatch(cfg, /request_changes_workflow/);
