@@ -3487,7 +3487,8 @@ test("Tier-3 Zero-Sync-Commit in @eggysh/gitops: bot sync validation, idempotent
   assert.equal(refsCreated, 1);
   assert.equal(prsCreated, 1);
 
-  // 3. Linear promotion handles 1-parent CLI replay, 2-parent Web UI resolution, and 0-diff alignment + closes Issue #77
+  // 3. Linear promotion handles 1-parent CLI replay, 2-parent Web UI resolution, 0-diff alignment, and atomic beforeOid CAS rejection on concurrent push
+  const CONCURRENT_DEV_SHA = "9".repeat(40);
   const cfg = resolveRepoEggyConfig(JSON.stringify({ mainBranch: "main", devBranch: "dev", dependabotMode: "branch-pool" }));
   const runPromotionCase = async (mode) => {
     const patchOrder = [];
@@ -3500,6 +3501,9 @@ test("Tier-3 Zero-Sync-Commit in @eggysh/gitops: bot sync validation, idempotent
       repository: "eggysh/demo",
       rest: async (path, init) => {
         const m = init?.method || "GET";
+        if (m === "GET" && path === "/repos/eggysh/demo") {
+          return { ok: true, status: 200, data: { node_id: "R_demo" } };
+        }
         if (m === "GET" && path.endsWith("/git/ref/heads/main")) return { ok: true, status: 200, data: { object: { sha: MAIN_SHA } } };
         if (m === "GET" && path.endsWith("/git/ref/heads/dev")) return { ok: true, status: 200, data: { object: { sha: devSha } } };
         if (m === "GET" && path.endsWith("/git/ref/heads/chore/dependabot")) return { ok: true, status: 200, data: { object: { sha: BASE_DEV_SHA } } };
@@ -3547,6 +3551,31 @@ test("Tier-3 Zero-Sync-Commit in @eggysh/gitops: bot sync validation, idempotent
         if (m === "GET" && path.includes("/pulls?state=open")) return { ok: true, status: 200, data: [] };
         return { ok: true, status: 200, data: {} };
       },
+      graphql: async (query, variables = {}) => {
+        if (String(query).includes("updateRefs")) {
+          const refName = String(variables.refName || "");
+          if (refName === "refs/heads/chore/sync-main-v0-2-0") {
+            if (prHead !== variables.beforeOid) {
+              return { ok: false, status: 200, data: null, errors: [{ message: "beforeOid mismatch" }] };
+            }
+            patchOrder.push("/repos/eggysh/demo/git/refs/heads/chore/sync-main-v0-2-0");
+            prHead = variables.afterOid;
+            return { ok: true, status: 200, data: { updateRefs: { clientMutationId: null } } };
+          }
+          if (refName === "refs/heads/dev") {
+            if (mode === "concurrent-push-after-cas-read") {
+              devSha = CONCURRENT_DEV_SHA;
+            }
+            if (devSha !== variables.beforeOid) {
+              return { ok: false, status: 200, data: null, errors: [{ message: "beforeOid mismatch" }] };
+            }
+            patchOrder.push("/repos/eggysh/demo/git/refs/heads/dev");
+            devSha = variables.afterOid;
+            return { ok: true, status: 200, data: { updateRefs: { clientMutationId: null } } };
+          }
+        }
+        return { ok: true, status: 200, data: { repository: { id: "R_demo" } } };
+      },
       upsertBotComment: async () => ({ ok: true, status: 200 }),
     };
     const prBody = `issues:\n- chore: sync main v0.2.0 (#77)\n\n${encodeTier3SyncMetaComment({ mainSha: MAIN_SHA, baseDevSha: BASE_DEV_SHA, tag: "v0.2.0" })}`;
@@ -3559,7 +3588,7 @@ test("Tier-3 Zero-Sync-Commit in @eggysh/gitops: bot sync validation, idempotent
       headSha: HEAD_SHA,
       pollDelayMs: 0,
     });
-    return { res, patchOrder, mintedMsgs, closed77, deletedSync };
+    return { res, patchOrder, mintedMsgs, closed77, deletedSync, devSha };
   };
 
   const c1 = await runPromotionCase("cli-1p");
@@ -3579,6 +3608,12 @@ test("Tier-3 Zero-Sync-Commit in @eggysh/gitops: bot sync validation, idempotent
   assert.equal(c3.res.status, "promoted");
   assert.equal(c3.res.devSha, MAIN_SHA);
   assert.equal(c3.mintedMsgs.length, 0);
+
+  const c4 = await runPromotionCase("concurrent-push-after-cas-read");
+  assert.equal(c4.res.status, "skipped");
+  assert.equal(c4.devSha, CONCURRENT_DEV_SHA, "concurrent push to dev after CAS read must never be overwritten");
+  assert.equal(c4.closed77, false);
+  assert.equal(c4.deletedSync, false);
 });
 
 test("security hardening: maskSecretLines masks every line of multiline SSH keys, buildOidcRequestUrl blocks private/rebinding hosts, and fork dependabot pool PRs fail closed", async () => {
@@ -3771,6 +3806,9 @@ test("P1-10: post-release sync and linear promotion never disable repository Bra
       if (method === "GET" && path.endsWith(`/git/commits/${MAIN_SHA}`)) {
         return { ok: true, status: 200, data: { tree: { sha: TREE_SHA } } };
       }
+      if (method === "GET" && path === "/repos/eggysh/demo") {
+        return { ok: true, status: 200, data: { node_id: "R_demo" } };
+      }
       if (method === "PATCH" && path.endsWith("/git/refs/heads/dev")) {
         devPatchAttempts += 1;
         return { ok: false, status: 422, data: { message: "Update is not a fast forward or protected by ruleset" } };
@@ -3779,6 +3817,13 @@ test("P1-10: post-release sync and linear promotion never disable repository Bra
         return { ok: true, status: 200, data: [] };
       }
       return { ok: true, status: 200, data: {} };
+    },
+    async graphql(query) {
+      if (String(query).includes("updateRefs")) {
+        devPatchAttempts += 1;
+        return { ok: false, status: 200, data: null, errors: [{ message: "Protected by ruleset" }] };
+      }
+      return { ok: true, status: 200, data: { repository: { id: "R_demo" } } };
     },
     async upsertBotComment() {
       return { ok: true, status: 200 };

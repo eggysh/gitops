@@ -625,6 +625,7 @@ describe("action/handlers.mjs unit tests", () => {
     const createdPrs = [];
     const patchedRefs = [];
 
+    let currentDevRefSha = SHA_A;
     const mockGh = {
       owner: "eggysh",
       repo: "gitops",
@@ -633,8 +634,11 @@ describe("action/handlers.mjs unit tests", () => {
       repoWebUrl: "https://github.com/eggysh/gitops",
       async rest(path, init = {}) {
         const method = init.method || "GET";
+        if (path === "/repos/eggysh/gitops") {
+          return { status: 200, ok: true, data: { node_id: "R_gitops" } };
+        }
         if (path === "/repos/eggysh/gitops/git/ref/heads/dev") {
-          return { status: 200, ok: true, data: { object: { sha: SHA_A } } };
+          return { status: 200, ok: true, data: { object: { sha: currentDevRefSha } } };
         }
         if (path === "/repos/eggysh/gitops/git/ref/heads/main") {
           return { status: 200, ok: true, data: { object: { sha: SHA_B } } };
@@ -669,15 +673,27 @@ describe("action/handlers.mjs unit tests", () => {
         }
         if (path.startsWith("/repos/eggysh/gitops/git/refs/heads/") && method === "PATCH") {
           patchedRefs.push({ path, sha: init.body?.sha });
+          if (path.endsWith("/dev") && init.body?.sha) currentDevRefSha = init.body.sha;
           return { status: 200, ok: true, data: { object: { sha: init.body?.sha } } };
         }
         return { status: 200, ok: true, data: [] };
       },
-      async graphql() {
+      async graphql(query, variables = {}) {
+        if (String(query).includes("updateRefs")) {
+          if (variables.refName === "refs/heads/dev") {
+            if (currentDevRefSha !== variables.beforeOid) {
+              return { status: 200, ok: false, data: null, errors: [{ message: "beforeOid mismatch" }] };
+            }
+            currentDevRefSha = variables.afterOid;
+            patchedRefs.push({ path: "/repos/eggysh/gitops/git/refs/heads/dev", sha: variables.afterOid });
+          }
+          return { status: 200, ok: true, data: { updateRefs: { clientMutationId: null } } };
+        }
         return {
           status: 200,
           ok: true,
           data: {
+            repository: { id: "R_gitops" },
             createLinkedBranch: { linkedBranch: { ref: { name: "feat/unit-handler" } } },
           },
         };

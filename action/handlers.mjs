@@ -98,19 +98,84 @@ function buildReplayedCommitMessage(rawMessage, author) {
   return `${cleanMsg}\n\n${trailer}`;
 }
 
+const UPDATE_REF_CAS_MUTATION = `
+  mutation UpdateBranchRefCas(
+    $repositoryId: ID!
+    $refName: GitRefname!
+    $afterOid: GitObjectID!
+    $beforeOid: GitObjectID!
+    $force: Boolean!
+  ) {
+    updateRefs(
+      input: {
+        repositoryId: $repositoryId
+        refUpdates: [{ name: $refName, afterOid: $afterOid, beforeOid: $beforeOid, force: $force }]
+      }
+    ) {
+      clientMutationId
+    }
+  }
+`;
+
+const REPOSITORY_ID_QUERY = `
+  query ResolveRepositoryNodeId($owner: String!, $name: String!) {
+    repository(owner: $owner, name: $name) {
+      id
+    }
+  }
+`;
+
 async function patchBranchRefDirect({
   repoBase,
+  owner = "",
+  repo = "",
   rest,
+  graphql = null,
   targetBranch,
   nextSha,
+  expectedOldSha = "",
   force,
 }) {
-  // Never disable repository-wide Branch Rulesets (`enforcement: "disabled"`). When running with an
-  // OIDC-minted Eggy GitHub App token (registered as a Ruleset bypass actor), direct ref PATCH succeeds
-  // without opening any unguarded repository window; otherwise return false without disabling Rulesets.
+  // Never disable repository-wide Branch Rulesets (`enforcement: "disabled"`), and never issue an
+  // unanchored forced REST ref overwrite that could discard concurrent pushes.
+  if (force) {
+    const cleanExpectedOld = String(expectedOldSha || "").trim();
+    if (!cleanExpectedOld) return false;
+    if (cleanExpectedOld === nextSha) {
+      const sameRes = await rest(`${repoBase}/git/ref/heads/${encodeRef(targetBranch)}`);
+      const sameSha =
+        sameRes.ok && typeof sameRes.data?.object?.sha === "string"
+          ? sameRes.data.object.sha.trim()
+          : "";
+      return sameSha === nextSha;
+    }
+    if (typeof graphql !== "function") return false;
+
+    const repoRes = await rest(repoBase);
+    let repositoryId =
+      repoRes.ok && typeof repoRes.data?.node_id === "string" ? repoRes.data.node_id.trim() : "";
+    if (!repositoryId && owner && repo) {
+      const idRes = await graphql(REPOSITORY_ID_QUERY, { owner, name: repo });
+      repositoryId =
+        idRes?.ok && typeof idRes?.data?.repository?.id === "string"
+          ? idRes.data.repository.id.trim()
+          : "";
+    }
+    if (!repositoryId) return false;
+
+    const casRes = await graphql(UPDATE_REF_CAS_MUTATION, {
+      repositoryId,
+      refName: `refs/heads/${targetBranch}`,
+      afterOid: nextSha,
+      beforeOid: cleanExpectedOld,
+      force: true,
+    });
+    return Boolean(casRes?.ok && casRes?.data?.updateRefs);
+  }
+
   const direct = await rest(`${repoBase}/git/refs/heads/${encodeRef(targetBranch)}`, {
     method: "PATCH",
-    body: { sha: nextSha, force },
+    body: { sha: nextSha, force: false },
   });
   if (direct.ok) return true;
 
@@ -125,6 +190,7 @@ async function patchBranchRefDirect({
 async function syncBranchOntoBaseZeroCommit({
   repository,
   rest,
+  graphql = null,
   baseBranch,
   baseSha = "",
   targetBranch,
@@ -153,12 +219,16 @@ async function syncBranchOntoBaseZeroCommit({
       : "";
   };
 
-  const patchTargetRef = async (nextSha, force) =>
+  const patchTargetRef = async (nextSha, force, expectedOldSha = "") =>
     patchBranchRefDirect({
       repoBase,
+      owner: rawOwner,
+      repo: rawRepo,
       rest,
+      graphql,
       targetBranch,
       nextSha,
+      expectedOldSha,
       force,
     });
 
@@ -254,7 +324,7 @@ async function syncBranchOntoBaseZeroCommit({
     });
 
     if (commitsToReplay.length === 0) {
-      const ok = await patchTargetRef(resolvedBaseSha, true);
+      const ok = await patchTargetRef(resolvedBaseSha, true, initialTargetSha);
       return ok
         ? { status: "fast-forwarded", sha: resolvedBaseSha, replayedCount: 0 }
         : { status: "skipped" };
@@ -368,7 +438,7 @@ async function syncBranchOntoBaseZeroCommit({
       return { status: "skipped" };
     }
 
-    const updated = await patchTargetRef(currentTip, true);
+    const updated = await patchTargetRef(currentTip, true, initialTargetSha);
     if (!updated) return { status: "skipped" };
     return {
       status: replayedCount === 0 ? "fast-forwarded" : "linear-replayed",
@@ -383,6 +453,7 @@ async function syncBranchOntoBaseZeroCommit({
 async function cascadeReplayOpenWorkBranchesOntoBase({
   repository,
   rest,
+  graphql = null,
   devBranch,
   newDevSha,
   protectedMainBranch = "main",
@@ -420,7 +491,7 @@ async function cascadeReplayOpenWorkBranchesOntoBase({
   const seenHeads = new Set();
   const cascaded = [];
   for (const pr of items) {
-    if (!isOpenPrItemSameRepo(pr, repository)) continue;
+    if (!pr?.head?.repo || pr.head.repo.fork === true || !isOpenPrItemSameRepo(pr, repository)) continue;
     const headRef = typeof pr?.head?.ref === "string" ? pr.head.ref.trim() : "";
     if (
       !headRef ||
@@ -440,6 +511,7 @@ async function cascadeReplayOpenWorkBranchesOntoBase({
     const outcome = await syncBranchOntoBaseZeroCommit({
       repository,
       rest,
+      graphql,
       baseBranch: devBranch,
       baseSha: newDevSha,
       targetBranch: headRef,
@@ -454,6 +526,7 @@ async function cascadeReplayOpenWorkBranchesOntoBase({
 async function cascadeSyncActiveReleaseBranchesOntoMain({
   repository,
   rest,
+  graphql = null,
   mainBranch,
   mainSha,
   publishedTag,
@@ -495,7 +568,7 @@ async function cascadeSyncActiveReleaseBranchesOntoMain({
     const prNum = typeof pr?.number === "number" ? pr.number : null;
     if (excludePrNumber !== null && prNum === excludePrNumber) continue;
     if (typeof pr?.base?.ref === "string" && pr.base.ref !== mainBranch) continue;
-    if (!isOpenPrItemSameRepo(pr, repository)) continue;
+    if (!pr?.head?.repo || pr.head.repo.fork === true || !isOpenPrItemSameRepo(pr, repository)) continue;
 
     const headRef = typeof pr?.head?.ref === "string" ? pr.head.ref.trim() : "";
     const headSha = typeof pr?.head?.sha === "string" ? pr.head.sha.trim() : "";
@@ -529,6 +602,7 @@ async function cascadeSyncActiveReleaseBranchesOntoMain({
     const syncOutcome = await syncBranchOntoBaseZeroCommit({
       repository,
       rest,
+      graphql,
       baseBranch: mainBranch,
       baseSha: mainSha,
       targetBranch: headRef,
@@ -540,6 +614,7 @@ async function cascadeSyncActiveReleaseBranchesOntoMain({
         const childCascaded = await cascadeReplayOpenWorkBranchesOntoBase({
           repository,
           rest,
+          graphql,
           devBranch: headRef,
           newDevSha: syncOutcome.sha,
           protectedMainBranch: mainBranch,
@@ -2618,6 +2693,7 @@ export async function runPrMergeMode(gh, event, config) {
     const syncRes = await syncBranchOntoBaseZeroCommit({
       repository: gh.repository,
       rest: gh.rest,
+      graphql: gh.graphql,
       baseBranch: syncSourceBranch,
       baseSha: syncSourceSha,
       targetBranch: config.devBranch,
@@ -2642,6 +2718,7 @@ export async function runPrMergeMode(gh, event, config) {
       await cascadeReplayOpenWorkBranchesOntoBase({
         repository: gh.repository,
         rest: gh.rest,
+        graphql: gh.graphql,
         devBranch: config.devBranch,
         newDevSha: syncRes.sha,
         protectedMainBranch: config.mainBranch,
@@ -2653,6 +2730,7 @@ export async function runPrMergeMode(gh, event, config) {
       await syncBranchOntoBaseZeroCommit({
         repository: gh.repository,
         rest: gh.rest,
+        graphql: gh.graphql,
         baseBranch: config.devBranch,
         baseSha: syncRes.sha,
         targetBranch: config.dependabotPoolBranch,
@@ -3177,6 +3255,7 @@ async function syncBranchesAfterReleaseInAction(
     await cascadeSyncActiveReleaseBranchesOntoMain({
       repository: gh.repository,
       rest: gh.rest,
+      graphql: gh.graphql,
       mainBranch: config.mainBranch,
       mainSha,
       publishedTag: tag,
@@ -3201,6 +3280,7 @@ async function syncBranchesAfterReleaseInAction(
       const hotfixSync = await syncBranchOntoBaseZeroCommit({
         repository: gh.repository,
         rest: gh.rest,
+        graphql: gh.graphql,
         baseBranch: config.mainBranch,
         baseSha: mainSha,
         targetBranch: config.hotfixBranch,
@@ -3220,6 +3300,7 @@ async function syncBranchesAfterReleaseInAction(
     const syncRes = await syncBranchOntoBaseZeroCommit({
       repository: gh.repository,
       rest: gh.rest,
+      graphql: gh.graphql,
       baseBranch: config.mainBranch,
       baseSha: mainSha,
       targetBranch: config.devBranch,
@@ -3235,6 +3316,7 @@ async function syncBranchesAfterReleaseInAction(
         await cascadeReplayOpenWorkBranchesOntoBase({
           repository: gh.repository,
           rest: gh.rest,
+          graphql: gh.graphql,
           devBranch: config.devBranch,
           newDevSha: syncRes.sha,
           protectedMainBranch: config.mainBranch,
@@ -3641,12 +3723,20 @@ export async function promoteSyncBranchLinearlyOntoDev({
   }
 
   if (headRef.startsWith("chore/sync-") && replayedCount > 0 && headSha !== verifiedSyncTipSha) {
-    await gh
-      .rest(`${repoBase}/git/refs/heads/${encodeRef(headRef)}`, {
-        method: "PATCH",
-        body: { sha: verifiedSyncTipSha, force: true },
-      })
-      .catch(() => undefined);
+    const syncHeadUpdated = await patchBranchRefDirect({
+      repoBase,
+      owner: rawOwner,
+      repo: rawRepo,
+      rest: gh.rest,
+      graphql: gh.graphql,
+      targetBranch: headRef,
+      nextSha: verifiedSyncTipSha,
+      expectedOldSha: headSha,
+      force: true,
+    }).catch(() => false);
+    if (!syncHeadUpdated) {
+      return { status: "skipped", reason: `Concurrent update detected on '${headRef}' during promotion.` };
+    }
     for (let p = 0; p < 3; p += 1) {
       const prCheck = await gh.rest(`${repoBase}/pulls/${prNumber}`);
       if (prCheck.ok && String(prCheck.data?.head?.sha ?? "").trim() === verifiedSyncTipSha) break;
@@ -3654,16 +3744,21 @@ export async function promoteSyncBranchLinearlyOntoDev({
     }
   }
 
+  const expectedDevSha = liveDevSha || initialDevSha;
   const casDevNow = await readDevSha();
-  if (casDevNow && liveDevSha && casDevNow !== liveDevSha) {
+  if (!casDevNow || casDevNow !== expectedDevSha) {
     return { status: "skipped", reason: `Concurrent update detected on '${config.devBranch}' during CAS check.` };
   }
 
   const devUpdated = await patchBranchRefDirect({
     repoBase,
+    owner: rawOwner,
+    repo: rawRepo,
     rest: gh.rest,
+    graphql: gh.graphql,
     targetBranch: config.devBranch,
     nextSha: finalDevSha,
+    expectedOldSha: expectedDevSha,
     force: true,
   });
   if (!devUpdated) {
@@ -3701,6 +3796,7 @@ export async function promoteSyncBranchLinearlyOntoDev({
   const cascaded = await cascadeReplayOpenWorkBranchesOntoBase({
     repository: gh.repository,
     rest: gh.rest,
+    graphql: gh.graphql,
     devBranch: config.devBranch,
     newDevSha: finalDevSha,
     protectedMainBranch: config.mainBranch,
@@ -3712,6 +3808,7 @@ export async function promoteSyncBranchLinearlyOntoDev({
     await syncBranchOntoBaseZeroCommit({
       repository: gh.repository,
       rest: gh.rest,
+      graphql: gh.graphql,
       baseBranch: config.devBranch,
       baseSha: finalDevSha,
       targetBranch: config.dependabotPoolBranch,
