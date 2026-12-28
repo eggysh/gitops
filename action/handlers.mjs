@@ -1860,8 +1860,10 @@ export async function runPrValidateMode(gh, event, config) {
         : "";
     shouldRetryDraftPark =
       priorGuardBody.includes(PR_DRAFT_PARK_FAILED_NOTICE) ||
-      (!verifiedUnparkedBot && !priorGuardBody) ||
-      (candidateUnparkedBot && !priorGuardBody.includes("Parked in Eggy Virtual Draft Pool"));
+      (!isSafeMinorOrPatchTitle && !priorGuardBody) ||
+      (candidateUnparkedBot &&
+        !verifiedUnparkedBot &&
+        !priorGuardBody.includes("Parked in Eggy Virtual Draft Pool"));
   }
   const needsAutoPark =
     isTrustedBot &&
