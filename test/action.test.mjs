@@ -3683,3 +3683,319 @@ test(".coderabbit.yaml enforces quiet major-blocking auto-approvals, release/hot
   assert.doesNotMatch(cfg, /request_changes_workflow/);
   assert.doesNotMatch(cfg, /eggysh\/platform/);
 });
+
+test("P1-10: post-release sync and linear promotion never disable repository Branch Rulesets when ref PATCH returns 422", async () => {
+  const { encodeTier3SyncMetaComment, resolveRepoEggyConfig } = await import("../action/gitops.mjs");
+  const { promoteSyncBranchLinearlyOntoDev, runReleaseMode } = await import("../action/handlers.mjs");
+
+  const MAIN_SHA = "a".repeat(40);
+  const DEV_SHA = "b".repeat(40);
+  const PARENT_2 = "c".repeat(40);
+  const TREE_SHA = "d".repeat(40);
+  const cfg = resolveRepoEggyConfig(
+    JSON.stringify({ mainBranch: "main", devBranch: "dev", dependabotMode: "branch-pool" })
+  );
+
+  const rulesetCalls = [];
+  let devPatchAttempts = 0;
+  const mockGh = {
+    repository: "eggysh/demo",
+    repoWebUrl: "https://github.com/eggysh/demo",
+    async listAllTags() {
+      return [{ name: "v0.1.0", sha: DEV_SHA }];
+    },
+    async createSignedReleaseTag() {
+      return { tagSha: "e".repeat(40), verified: true };
+    },
+    async syncFloatingTag() {
+      return { ok: true };
+    },
+    async rest(path, init = {}) {
+      const method = init.method || "GET";
+      if (path.includes("/rulesets")) {
+        rulesetCalls.push({ method, path, body: init.body });
+        return {
+          ok: true,
+          status: 200,
+          data: [{ id: 1, name: "Eggy dev Protection", target: "branch", enforcement: "active" }],
+        };
+      }
+      if (method === "GET" && path === `/repos/eggysh/demo/commits/${MAIN_SHA}`) {
+        return {
+          ok: true,
+          status: 200,
+          data: {
+            sha: MAIN_SHA,
+            parents: [{ sha: DEV_SHA }, { sha: PARENT_2 }],
+            commit: {
+              message: "release: v0.1.1 (#15)",
+              committer: { date: "2026-04-17T00:00:00Z" },
+            },
+          },
+        };
+      }
+      if (method === "GET" && path.includes("/compare/v0.1.0...")) {
+        return {
+          ok: true,
+          status: 200,
+          data: {
+            commits: [{ sha: PARENT_2, parents: [{ sha: DEV_SHA }], commit: { message: "fix: patch bug" } }],
+          },
+        };
+      }
+      if (method === "POST" && path.endsWith("/releases/generate-notes")) {
+        return { ok: true, status: 200, data: { body: "* fix: patch bug" } };
+      }
+      if (method === "POST" && path.endsWith("/git/refs")) {
+        return { ok: true, status: 201, data: { ref: init.body?.ref } };
+      }
+      if (method === "POST" && path.endsWith("/releases")) {
+        return { ok: true, status: 201, data: { id: 501, html_url: "https://github.com/eggysh/demo/releases/tag/v0.1.1" } };
+      }
+      if (method === "GET" && path.endsWith("/git/ref/heads/main")) {
+        return { ok: true, status: 200, data: { object: { sha: MAIN_SHA } } };
+      }
+      if (method === "GET" && path.endsWith("/git/ref/heads/dev")) {
+        return { ok: true, status: 200, data: { object: { sha: DEV_SHA } } };
+      }
+      if (method === "GET" && path.includes(`/compare/dev...${MAIN_SHA}`)) {
+        return { ok: true, status: 200, data: { behind_by: 0, ahead_by: 1, commits: [] } };
+      }
+      if (method === "GET" && path.includes(`/compare/${MAIN_SHA}...${MAIN_SHA}`)) {
+        return {
+          ok: true,
+          status: 200,
+          data: { behind_by: 0, ahead_by: 0, commits: [] },
+        };
+      }
+      if (method === "GET" && path.endsWith(`/git/commits/${MAIN_SHA}`)) {
+        return { ok: true, status: 200, data: { tree: { sha: TREE_SHA } } };
+      }
+      if (method === "PATCH" && path.endsWith("/git/refs/heads/dev")) {
+        devPatchAttempts += 1;
+        return { ok: false, status: 422, data: { message: "Update is not a fast forward or protected by ruleset" } };
+      }
+      if (method === "GET" && path.includes("/pulls?state=open")) {
+        return { ok: true, status: 200, data: [] };
+      }
+      return { ok: true, status: 200, data: {} };
+    },
+    async upsertBotComment() {
+      return { ok: true, status: 200 };
+    },
+  };
+
+  await runReleaseMode(mockGh, cfg, {
+    headSha: MAIN_SHA,
+    gitRef: "refs/heads/main",
+    env: {},
+  });
+  assert.equal(devPatchAttempts, 1);
+  assert.equal(rulesetCalls.length, 0, "runReleaseMode must never query or disable repository Rulesets");
+
+  const promo = await promoteSyncBranchLinearlyOntoDev({
+    gh: mockGh,
+    config: cfg,
+    prNumber: 61,
+    prBody: `issues:\n- chore: sync main v0.1.1 (#78)\n\n${encodeTier3SyncMetaComment({
+      mainSha: MAIN_SHA,
+      baseDevSha: DEV_SHA,
+      tag: "v0.1.1",
+    })}`,
+    headRef: "chore/sync-main-v0-1-1",
+    headSha: MAIN_SHA,
+    pollDelayMs: 0,
+  });
+  assert.equal(promo.status, "skipped");
+  assert.equal(devPatchAttempts, 2);
+  assert.equal(rulesetCalls.length, 0, "promoteSyncBranchLinearlyOntoDev must never disable repository Rulesets");
+});
+
+test("P2-08: active fork PRs and deleted-fork PRs cannot hijack devQueueLock, 1-Issue-1-PR checks, Tier-3 sync lookup, or close-mode queue unlock", async () => {
+  const { resolveRepoEggyConfig } = await import("../action/gitops.mjs");
+  const {
+    ensureTier3SyncBranchIssueAndPr,
+    runPrCloseMode,
+    runPrValidateMode,
+  } = await import("../action/handlers.mjs");
+
+  const cfg = resolveRepoEggyConfig(
+    JSON.stringify({ mainBranch: "main", devBranch: "dev", devQueueLock: "all" })
+  );
+
+  const forkPr = {
+    number: 3,
+    node_id: "PR_fork3",
+    title: "feat: real work",
+    body: "Closes #10",
+    state: "open",
+    draft: false,
+    base: { ref: "dev", repo: { full_name: "eggysh/demo" } },
+    head: {
+      ref: "feat/real-work",
+      sha: "1".repeat(40),
+      repo: { full_name: "attacker/demo", fork: true },
+    },
+    user: { login: "attacker", type: "User" },
+  };
+  const deletedForkPr = {
+    number: 4,
+    node_id: "PR_delfork4",
+    title: "feat: real work",
+    body: "Closes #10",
+    state: "open",
+    draft: false,
+    base: { ref: "dev", repo: { full_name: "eggysh/demo" } },
+    head: {
+      ref: "chore/sync-main-v0-2-0",
+      sha: "2".repeat(40),
+      repo: null,
+    },
+    user: { login: "ghost", type: "User" },
+  };
+  const maintainerPr = {
+    number: 12,
+    node_id: "PR_maint12",
+    title: "feat: real work",
+    body: "Closes #10",
+    state: "open",
+    draft: false,
+    base: { ref: "dev", repo: { full_name: "eggysh/demo" } },
+    head: {
+      ref: "feat/real-work",
+      sha: "3".repeat(40),
+      repo: { full_name: "eggysh/demo", fork: false },
+    },
+    user: { login: "mnrendra", type: "User" },
+  };
+
+  let openPrList = [forkPr, deletedForkPr, maintainerPr];
+  const mutationCalls = [];
+  const mockGh = {
+    repository: "eggysh/demo",
+    async rest(path, init = {}) {
+      const method = init.method || "GET";
+      if (method !== "GET") {
+        mutationCalls.push({ method, path, body: init.body });
+      }
+      if (method === "GET" && path.includes("/pulls?state=open")) {
+        return { ok: true, status: 200, data: openPrList };
+      }
+      if (method === "GET" && path === "/repos/eggysh/demo/pulls/12") {
+        return { ok: true, status: 200, data: maintainerPr };
+      }
+      if (method === "GET" && path === "/repos/eggysh/demo/pulls/15") {
+        return {
+          ok: true,
+          status: 200,
+          data: {
+            ...forkPr,
+            number: 15,
+            head: { ref: "feat/real-work", sha: "4".repeat(40), repo: { full_name: "other/demo", fork: true } },
+          },
+        };
+      }
+      if (method === "GET" && path === "/repos/eggysh/demo/issues/10") {
+        return {
+          ok: true,
+          status: 200,
+          data: {
+            number: 10,
+            title: "feat: real work",
+            state: "open",
+            author_association: "OWNER",
+          },
+        };
+      }
+      if (method === "GET" && path.includes("/pulls/") && path.includes("/commits")) {
+        return {
+          ok: true,
+          status: 200,
+          data: [{ sha: "3".repeat(40), commit: { message: "feat: real work" } }],
+        };
+      }
+      if (method === "GET" && path.includes("/issues?state=open")) {
+        return { ok: true, status: 200, data: [] };
+      }
+      if (method === "POST" && path.endsWith("/issues")) {
+        return { ok: true, status: 201, data: { number: 81 } };
+      }
+      if (method === "GET" && path.includes("/git/ref/heads/chore/sync-main-v0-2-0")) {
+        return { ok: false, status: 404, data: null };
+      }
+      if (method === "POST" && path.endsWith("/git/refs")) {
+        return { ok: true, status: 201, data: {} };
+      }
+      if (method === "POST" && path.endsWith("/pulls")) {
+        return { ok: true, status: 201, data: { number: 82 } };
+      }
+      return { ok: true, status: 200, data: {} };
+    },
+    async graphql() {
+      return { ok: true, status: 200, data: {} };
+    },
+    async listAllTags() {
+      return [];
+    },
+    async findCommentWithMarker() {
+      return null;
+    },
+    async deleteComment() {
+      return { ok: true };
+    },
+    async upsertBotComment() {
+      return { ok: true, status: 200 };
+    },
+  };
+
+  // 1. Maintainer same-repo PR #12 passes validation despite lower-numbered fork PR #3 and deleted-fork PR #4
+  await runPrValidateMode(mockGh, { action: "opened", pull_request: maintainerPr }, cfg);
+
+  // 2. Conversely, fork PR #15 claiming Issue #10 while same-repo PR #12 is open IS blocked by 1-Issue-1-PR
+  await assert.rejects(
+    runPrValidateMode(
+      mockGh,
+      {
+        action: "opened",
+        pull_request: {
+          ...forkPr,
+          number: 15,
+          head: { ref: "feat/real-work", sha: "4".repeat(40), repo: { full_name: "other/demo", fork: true } },
+        },
+      },
+      cfg
+    ),
+    /Issue #10 is already linked to open Pull Request #12/
+  );
+
+  // 3. Closing unmerged fork PR #3 never unlocks or close/reopens queued same-repo PRs
+  mutationCalls.length = 0;
+  await runPrCloseMode(
+    mockGh,
+    {
+      action: "closed",
+      pull_request: { ...forkPr, state: "closed", merged: false },
+    },
+    cfg
+  );
+  assert.equal(
+    mutationCalls.filter((c) => c.path.includes("/pulls/")).length,
+    0,
+    "closing an unmerged fork PR must not mutate queued same-repo PRs"
+  );
+
+  // 4. Deleted-fork PR #4 (`head.repo === null`) named `chore/sync-main-v0-2-0` is ignored by Tier-3 sync provisioner
+  openPrList = [deletedForkPr];
+  const tier3 = await ensureTier3SyncBranchIssueAndPr({
+    repository: "eggysh/demo",
+    rest: mockGh.rest,
+    mainBranch: "main",
+    devBranch: "dev",
+    mainSha: "5".repeat(40),
+    tag: "v0.2.0",
+    conflictCommitSha: "6".repeat(40),
+    baseDevSha: "6".repeat(40),
+  });
+  assert.equal(tier3.prNumber, 82, "Tier-3 sync must create a same-repo PR instead of reusing deleted-fork PR #4");
+});
+
