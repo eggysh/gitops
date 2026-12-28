@@ -3997,5 +3997,51 @@ test("P2-08: active fork PRs and deleted-fork PRs cannot hijack devQueueLock, 1-
     baseDevSha: "6".repeat(40),
   });
   assert.equal(tier3.prNumber, 82, "Tier-3 sync must create a same-repo PR instead of reusing deleted-fork PR #4");
+
+  // 5. Internal release-fix PR inside a repository whose own GitHub metadata has `fork: true` is accepted as same-repo
+  const internalForkRepoPr = {
+    number: 20,
+    node_id: "PR_intfork20",
+    title: "fix: valid patch",
+    body: "Closes #19",
+    state: "open",
+    draft: false,
+    base: { ref: "release/v0.2.0", repo: { id: 900, full_name: "acme/forked-demo", fork: true } },
+    head: {
+      ref: "fix/valid-patch",
+      sha: "7".repeat(40),
+      repo: { id: 900, full_name: "acme/forked-demo", fork: true },
+    },
+    user: { login: "acme-dev", type: "User" },
+  };
+  const internalForkGh = {
+    ...mockGh,
+    repository: "acme/forked-demo",
+    async rest(path, init = {}) {
+      const method = init.method || "GET";
+      if (method === "GET" && path.includes("/pulls?state=open")) {
+        return { ok: true, status: 200, data: [internalForkRepoPr] };
+      }
+      if (method === "GET" && path === "/repos/acme/forked-demo/pulls/20") {
+        return { ok: true, status: 200, data: internalForkRepoPr };
+      }
+      if (method === "GET" && path.includes("/pulls/20/commits")) {
+        return {
+          ok: true,
+          status: 200,
+          data: [{ sha: "7".repeat(40), commit: { message: "fix: valid patch" } }],
+        };
+      }
+      if (method === "GET" && path === "/repos/acme/forked-demo/issues/19") {
+        return {
+          ok: true,
+          status: 200,
+          data: { number: 19, title: "fix: valid patch", state: "open", author_association: "OWNER" },
+        };
+      }
+      return { ok: true, status: 200, data: {} };
+    },
+  };
+  await runPrValidateMode(internalForkGh, { action: "opened", pull_request: internalForkRepoPr }, cfg);
 });
 

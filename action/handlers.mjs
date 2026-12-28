@@ -1212,7 +1212,14 @@ async function findOpenIssuesByExactTitle(
 }
 
 function isOpenPrItemSameRepo(item, repoFullName) {
-  if (!item?.head?.repo || item.head.repo.fork === true) return false;
+  if (!item?.head?.repo) return false;
+  if (
+    typeof item.head.repo.id === "number" &&
+    typeof item?.base?.repo?.id === "number" &&
+    item.head.repo.id !== item.base.repo.id
+  ) {
+    return false;
+  }
   const headRepoFullName =
     typeof item.head.repo.full_name === "string" ? item.head.repo.full_name.trim() : "";
   const expectedFullName = String(repoFullName || "").trim();
