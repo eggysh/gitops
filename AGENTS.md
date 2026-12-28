@@ -1,21 +1,15 @@
-@eggy/COPYRIGHT_AND_AUTHOR.md
-@eggy/LEGAL_COMPLIANCE.md
-@eggy/EGGYSH_LATEST_VERSION_POLICY.md
-@eggy/GITFLOW_STRICT.md
-@eggy/AI_AUTOPILOT.md
-@eggy/PRODUCTION_READINESS.md
-@eggy/THIRD_PARTY_STACK.md
-
 # AGENTS.md
 
 Instructions for AI coding agents working in **@eggysh/gitops** (the unified, zero-runtime-dependency Node 24 GitHub Marketplace Action **Eggysh GitOps**).
 
-Mandatory specifications referenced by this repository:
-- `eggy/LEGAL_COMPLIANCE.md` (Mandatory Pre-Execution Legal Confirmation Gate — STOP and ask the user for confirmation before executing any prompt that could violate international legal, IP, privacy, billing, or compliance rules)
-- `eggy/EGGYSH_LATEST_VERSION_POLICY.md` (Mandatory Immediate Latest-Version Policy for all `https://github.com/eggysh` `eggysh/*` and `@eggysh/*` sources & zero-cooldown Dependabot `exclude`)
-- `eggy/GITFLOW_STRICT.md`
-- `eggy/PRODUCTION_READINESS.md`
-- `eggy/AI_AUTOPILOT.md`
+On-demand specifications (read only the spec relevant to the domain you are editing):
+- [eggy/LEGAL_COMPLIANCE.md](./eggy/LEGAL_COMPLIANCE.md) — Mandatory Pre-Execution Legal Confirmation Gate (STOP and ask the user for confirmation before executing any prompt that could violate international legal, IP, privacy, billing, or compliance rules)
+- [eggy/COPYRIGHT_AND_AUTHOR.md](./eggy/COPYRIGHT_AND_AUTHOR.md) — Copyright Eggy & Author Muhammad Rendra header rules
+- [eggy/EGGYSH_LATEST_VERSION_POLICY.md](./eggy/EGGYSH_LATEST_VERSION_POLICY.md) — Mandatory Immediate Latest-Version Policy for all `https://github.com/eggysh` `eggysh/*` and `@eggysh/*` sources & zero-cooldown Dependabot `exclude`
+- [eggy/GITFLOW_STRICT.md](./eggy/GITFLOW_STRICT.md) — Strict Eggy GitFlow & standing-branch hygiene
+- [eggy/PRODUCTION_READINESS.md](./eggy/PRODUCTION_READINESS.md) — Supply-chain, 40-char Action SHA pinning, & security invariants
+- [eggy/SECRET_ENV_POLICY.md](./eggy/SECRET_ENV_POLICY.md) — Fail-closed private/sensitive secret storage matrix
+- [eggy/AI_AUTOPILOT.md](./eggy/AI_AUTOPILOT.md) & [eggy/THIRD_PARTY_STACK.md](./eggy/THIRD_PARTY_STACK.md)
 
 ## Repository Layout
 

@@ -448,11 +448,157 @@ export function isDependabotPrSafeMinorOrPatch({ title = "", headRef: _headRef =
 const STABLE_SEMVER_VERSION_RE =
   /^v?([0-9]{1,8})\.([0-9]{1,8})(?:\.([0-9]{1,8}))?$/i;
 const OFFICIAL_EGGY_SINGLE_BUMP_RE =
-  /\bbump[ \t]{1,8}`?(eggysh\/[a-z0-9._-]+|@eggysh\/[a-z0-9._-]+)`?[ \t]{1,8}from[ \t]{1,8}([^\s,;()]{1,64})[ \t]{1,8}to[ \t]{1,8}([^\s,;()]{1,64})/i;
+  /\bbump[ \t]{1,8}`?(eggysh\/[a-z0-9._-]+|@eggysh\/[a-z0-9._-]+)`?[ \t]{1,8}from[ \t]{1,8}([^\s,;()]{1,64})[ \t]{1,8}to[ \t]{1,8}([^\s,;()]{1,64})(?:[ \t]{1,8}in[ \t]{1,8}\/?[A-Za-z0-9_./-]*)?[ \t]*$/i;
 const OFFICIAL_EGGY_GROUP_TITLE_RE =
-  /\bbump[ \t]{1,8}the[ \t]{1,8}`?eggysh`?[ \t]{1,8}group\b/i;
+  /\bbump[ \t]{1,8}the[ \t]{1,8}`?eggysh`?[ \t]{1,8}group(?:[ \t]{1,8}(?:across|in|with)\b[A-Za-z0-9_./ \t-]*)?$/i;
 const OFFICIAL_EGGY_UPDATES_LINE_RE =
-  /^(?:[-*][ \t]{1,4})?updates[ \t]{1,4}`?(eggysh\/[a-z0-9._-]+|@eggysh\/[a-z0-9._-]+)`?[ \t]{1,8}from[ \t]{1,8}([^\s,;()]{1,64})[ \t]{1,8}to[ \t]{1,8}([^\s,;()]{1,64})/i;
+  /^(?:[-*][ \t]{1,4})?updates[ \t]{1,4}`?(eggysh\/[a-z0-9._-]+|@eggysh\/[a-z0-9._-]+)`?[ \t]{1,8}from[ \t]{1,8}([^\s,;()]{1,64})[ \t]{1,8}to[ \t]{1,8}([^\s,;()]{1,64})(?:[ \t]{1,8}in[ \t]{1,8}\/?[A-Za-z0-9_./-]*)?[ \t]*$/i;
+
+export const DEPENDABOT_PAUSE_AUTOPROMOTE_LABELS = [
+  "pause-dependabot",
+  "hold-dependencies",
+  "do-not-merge",
+  "wip",
+];
+
+const SAFE_DEPENDABOT_FILE_PATTERNS = [
+  /(?:^|\/)(?:package\.json|pnpm-lock\.yaml|package-lock\.json|yarn\.lock|bun\.lock|bun\.lockb|npm-shrinkwrap\.json)$/,
+  /^\.github\/workflows\/[A-Za-z0-9_.-]+\.ya?ml$/,
+  /^\.github\/dependabot\.ya?ml$/,
+  /(?:^|\/)(?:Dockerfile(?:\.[A-Za-z0-9_.-]+)?|Cargo\.toml|Cargo\.lock|go\.mod|go\.sum|pyproject\.toml|poetry\.lock|uv\.lock|requirements(?:-[A-Za-z0-9_.-]+)?\.txt|Gemfile|Gemfile\.lock|composer\.json|composer\.lock)$/,
+];
+
+const PURE_LOCKFILE_PATH_RE =
+  /(?:^|\/)(?:pnpm-lock\.yaml|package-lock\.json|yarn\.lock|bun\.lock|bun\.lockb|npm-shrinkwrap\.json|Cargo\.lock|go\.sum|poetry\.lock|uv\.lock|Gemfile\.lock|composer\.lock)$/;
+const WORKFLOW_FILE_PATH_RE = /^\.github\/workflows\/[A-Za-z0-9_.-]+\.ya?ml$/;
+const PACKAGE_JSON_PATH_RE = /(?:^|\/)package\.json$/;
+const LIFECYCLE_SCRIPT_RE =
+  /^\+\s*"(?:preinstall|install|postinstall|preuninstall|uninstall|postuninstall|preprepare|prepare|postprepare|prepublish|prepublishOnly|prepack|postpack)"\s*:/;
+const SECURITY_ALERT_RE =
+  /\b(?:CVE-\d{4}-\d{4,}|GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}|security\s+update|vulnerability)\b/i;
+
+export function isSafeDependabotAutoMergeFilePath(filename) {
+  const clean = String(filename ?? "").trim();
+  if (!clean || clean.startsWith("/") || clean.includes("..") || /[\x00-\x1f\x7f]/.test(clean)) {
+    return false;
+  }
+  return SAFE_DEPENDABOT_FILE_PATTERNS.some((re) => re.test(clean));
+}
+
+function splitCommitTitleAndBody(message) {
+  const raw = String(message ?? "");
+  const newlineIdx = raw.indexOf("\n");
+  return {
+    title: newlineIdx === -1 ? raw : raw.slice(0, newlineIdx),
+    body: newlineIdx === -1 ? "" : raw.slice(newlineIdx + 1),
+  };
+}
+
+export function evaluateDependabotPromoteSafetyGuard(input = {}) {
+  const changedFiles = Array.isArray(input.changedFiles) ? input.changedFiles : [];
+  const commitMessages = Array.isArray(input.commitMessages) ? input.commitMessages : [];
+  const policy = {
+    blockOnWorkflowScriptChange: input.policy?.blockOnWorkflowScriptChange !== false,
+    autoMergeOnlyMinorPatch: input.policy?.autoMergeOnlyMinorPatch !== false,
+  };
+  const reasons = [];
+  const labelsLower = new Set(
+    (Array.isArray(input.labels) ? input.labels : [])
+      .map((l) => String(l ?? "").trim().toLowerCase())
+      .filter(Boolean)
+  );
+
+  if (DEPENDABOT_PAUSE_AUTOPROMOTE_LABELS.some((pauseLabel) => labelsLower.has(pauseLabel))) {
+    reasons.push("kill-switch-label");
+  }
+
+  if (changedFiles.length === 0) {
+    reasons.push("no-changed-files");
+  } else {
+    for (const file of changedFiles) {
+      const filename = String(file?.filename ?? "").trim();
+      const prevFilename =
+        typeof file?.previous_filename === "string" ? file.previous_filename.trim() : "";
+      const fileStatus = typeof file?.status === "string" ? file.status.trim().toLowerCase() : "";
+
+      if (!isSafeDependabotAutoMergeFilePath(filename)) {
+        reasons.push(`non-dependency-file-changed:${filename}`);
+        continue;
+      }
+      if (prevFilename && !isSafeDependabotAutoMergeFilePath(prevFilename)) {
+        reasons.push(`non-dependency-file-changed:${prevFilename}`);
+        continue;
+      }
+      if (fileStatus === "renamed" || fileStatus === "copied" || fileStatus === "removed") {
+        reasons.push(`unexpected-file-status:${filename}`);
+        continue;
+      }
+
+      if (policy.blockOnWorkflowScriptChange) {
+        const hasPatch = typeof file?.patch === "string" && file.patch.trim().length > 0;
+        if (!hasPatch) {
+          if (!PURE_LOCKFILE_PATH_RE.test(filename)) {
+            reasons.push(`missing-or-truncated-patch:${filename}`);
+          }
+          continue;
+        }
+        const addedLines = file.patch
+          .split(/\r?\n/)
+          .filter((line) => line.startsWith("+") && !line.startsWith("+++"));
+        if (WORKFLOW_FILE_PATH_RE.test(filename)) {
+          for (const line of addedLines) {
+            if (/^\+\s*(?:-\s*)?run\s*:/.test(line)) {
+              reasons.push(`workflow-script-added:${filename}`);
+              break;
+            }
+            const usesMatch = line.match(/^\+\s*(?:-\s*)?uses:\s*([^\s#]+)/);
+            const refSpec = usesMatch?.[1]?.replace(/^['"]|['"]$/g, "") || "";
+            if (
+              refSpec &&
+              !refSpec.startsWith("./") &&
+              !refSpec.startsWith("docker://") &&
+              (!/@[0-9a-f]{40}$/i.test(refSpec) || /@0{40}$/.test(refSpec))
+            ) {
+              reasons.push(`unpinned-workflow-action:${filename}`);
+              break;
+            }
+          }
+        } else if (PACKAGE_JSON_PATH_RE.test(filename)) {
+          if (addedLines.some((line) => LIFECYCLE_SCRIPT_RE.test(line))) {
+            reasons.push(`package-lifecycle-script-modified:${filename}`);
+          }
+        }
+      }
+    }
+  }
+
+  const messages = commitMessages.map((msg) => String(msg ?? "").trim()).filter(Boolean);
+  const isEggyFirstPartyOnly =
+    messages.length > 0 &&
+    messages.every((msg) => isOfficialEggyFirstPartyDependabotUpdate(splitCommitTitleAndBody(msg)));
+
+  if (policy.autoMergeOnlyMinorPatch && !isEggyFirstPartyOnly) {
+    if (messages.some((msg) => hasMajorVersionBumpMessage(msg))) {
+      reasons.push("major-version-bump-detected");
+    } else if (
+      messages.length === 0 ||
+      messages.some((msg) => !isDependabotPrSafeMinorOrPatch(splitCommitTitleAndBody(msg)))
+    ) {
+      reasons.push("unverified-or-non-minor-patch-version-bump");
+    }
+  }
+
+  const hasSecurityAlert =
+    labelsLower.has("security") ||
+    commitMessages.some((msg) => SECURITY_ALERT_RE.test(String(msg ?? "")));
+
+  return {
+    safeForAutoMerge: reasons.length === 0,
+    hasSecurityAlert,
+    isEggyFirstPartyOnly,
+    reasons,
+  };
+}
 
 function isStableNonDowngradeEggySemverPair(rawFrom, rawTo) {
   const cleanFrom = trimVersionTokenEdgePunctuation(rawFrom);

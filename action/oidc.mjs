@@ -303,17 +303,25 @@ export async function requestCloudSignedTagsViaOidc({
   message = "",
   floatingTags = [],
   timeoutMs = 20_000,
+  requireSigned = false,
   env = process.env,
   logWarning,
 }) {
   const requestUrl = env.ACTIONS_ID_TOKEN_REQUEST_URL;
   const requestToken = env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
   if (!requestUrl || !requestToken) {
+    if (requireSigned) {
+      throw new ActionRuntimeError(
+        "Cloud tag signing requires GitHub Actions OIDC ('permissions: id-token: write')."
+      );
+    }
     return null;
   }
 
   const brokerOrigin = normalizeBrokerUrl(brokerUrl || DEFAULT_BROKER_URL);
   const resolvedAudience = validateAudience(audience || brokerOrigin);
+  const isOfficialEggyBroker = brokerOrigin === DEFAULT_BROKER_URL;
+  const mustFailClosed = Boolean(requireSigned) || isOfficialEggyBroker;
 
   let oidcRes;
   try {
@@ -323,11 +331,19 @@ export async function requestCloudSignedTagsViaOidc({
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
-    logWarning?.(`Cloud tag signing OIDC token request failed; falling back (${err?.message || err}).`);
+    const msg = `Cloud tag signing OIDC token request failed (${err?.message || err})`;
+    if (requireSigned) {
+      throw new ActionRuntimeError(`${msg}; refusing to fall back to an unsigned tag.`);
+    }
+    logWarning?.(`${msg}; falling back.`);
     return null;
   }
   if (!oidcRes.ok) {
-    logWarning?.(`Cloud tag signing OIDC endpoint returned HTTP ${oidcRes.status}; falling back.`);
+    const msg = `Cloud tag signing OIDC endpoint returned HTTP ${oidcRes.status}`;
+    if (requireSigned) {
+      throw new ActionRuntimeError(`${msg}; refusing to fall back to an unsigned tag.`);
+    }
+    logWarning?.(`${msg}; falling back.`);
     return null;
   }
   const oidcData = await readJsonSafe(oidcRes);
@@ -336,6 +352,11 @@ export async function requestCloudSignedTagsViaOidc({
     oidcJwt.length > 8192 ||
     !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(oidcJwt)
   ) {
+    if (requireSigned) {
+      throw new ActionRuntimeError(
+        "Cloud tag signing OIDC endpoint returned an invalid JWT; refusing to fall back to an unsigned tag."
+      );
+    }
     return null;
   }
   console.log(`::add-mask::${oidcJwt}`);
@@ -362,25 +383,52 @@ export async function requestCloudSignedTagsViaOidc({
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
-    logWarning?.(`Cloud tag signing broker unreachable (${err?.message || err}); falling back.`);
+    const msg = `Cloud tag signing broker unreachable (${err?.message || err})`;
+    if (mustFailClosed) {
+      throw new ActionRuntimeError(`${msg}; refusing to fall back to an unsigned lightweight tag.`);
+    }
+    logWarning?.(`${msg}; falling back.`);
     return null;
   }
 
   const data = await readJsonSafe(signRes);
-  if (signRes.status === 404 || signRes.status === 503) {
+  if (signRes.status === 404 && !isOfficialEggyBroker) {
+    logWarning?.(
+      "Cloud tag signing endpoint /api/tag-sign returned HTTP 404 on custom broker; falling back."
+    );
+    return null;
+  }
+  if ((signRes.status === 401 || signRes.status === 403) && !requireSigned) {
+    const reason = typeof data?.error === "string" ? data.error : `HTTP ${signRes.status}`;
+    logWarning?.(`Cloud tag signing broker declined unenrolled repository (${reason}); falling back.`);
     return null;
   }
   if (!signRes.ok) {
     const reason = typeof data?.error === "string" ? data.error : `HTTP ${signRes.status}`;
+    if (mustFailClosed) {
+      throw new ActionRuntimeError(
+        `Cloud tag signing broker failed (${reason}); refusing to fall back to an unsigned lightweight tag.`
+      );
+    }
     logWarning?.(`Cloud tag signing broker declined request (${reason}); falling back.`);
     return null;
   }
-  if (typeof data?.tag_sha !== "string" || !/^[0-9a-f]{40}$/i.test(data.tag_sha)) {
+  if (
+    typeof data?.tag_sha !== "string" ||
+    !/^[0-9a-f]{40}$/i.test(data.tag_sha) ||
+    !data?.verified
+  ) {
+    if (mustFailClosed) {
+      throw new ActionRuntimeError(
+        "Cloud tag signing broker returned an unverified or malformed tag signature response."
+      );
+    }
+    logWarning?.("Cloud tag signing broker returned an unverified or malformed tag response; falling back.");
     return null;
   }
   return {
     tagSha: data.tag_sha,
-    verified: Boolean(data.verified),
+    verified: true,
     floatingTags: Array.isArray(data.floating_tags) ? data.floating_tags : [],
   };
 }

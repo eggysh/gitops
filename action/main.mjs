@@ -136,6 +136,7 @@ export async function run(env = process.env) {
   const shouldUseOidc = resolveUseOidc(rawUseOidcInput, explicitToken, mode, env);
 
   let token = explicitToken || env.GITHUB_TOKEN || "";
+  let oidcTokenMinted = false;
   if (shouldUseOidc) {
     // Validate GITHUB_API_URL before minting so an un-revocable token is never issued for a disallowed host.
     normalizeApiUrl(env.GITHUB_API_URL || "https://api.github.com", "GITHUB_API_URL", {
@@ -153,6 +154,7 @@ export async function run(env = process.env) {
         sanitizeMessage,
       });
       token = minted.token;
+      oidcTokenMinted = true;
     } catch (err) {
       const fallbackToken = explicitToken || String(env.GITHUB_TOKEN || "").trim();
       if (mode !== "token" && mode !== "pr-merge" && fallbackToken) {
@@ -352,10 +354,7 @@ export async function run(env = process.env) {
   } else if (mode === "pr-close") {
     await runPrCloseMode(gh, event, config);
   } else if (mode === "release") {
-    const allowOidcTagSign =
-      !tagSigner &&
-      String(rawUseOidcInput || "auto").trim().toLowerCase() !== "false" &&
-      Boolean(env.ACTIONS_ID_TOKEN_REQUEST_URL && env.ACTIONS_ID_TOKEN_REQUEST_TOKEN);
+    const allowOidcTagSign = !tagSigner && shouldUseOidc;
     await runReleaseMode(gh, config, {
       headSha: env.GITHUB_SHA || "",
       gitRef: env.GITHUB_REF || "",
@@ -365,6 +364,9 @@ export async function run(env = process.env) {
         ? {
             brokerUrl: brokerUrlInput,
             audience: audienceInput,
+            requireSigned:
+              oidcTokenMinted ||
+              ["true", "1", "yes"].includes(String(rawUseOidcInput || "").trim().toLowerCase()),
             env,
           }
         : null,

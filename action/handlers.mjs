@@ -11,6 +11,7 @@ import {
   DEFAULT_DEPENDABOT_POOL_ISSUE_TITLE,
   doesWorkBranchMatchParsedTitle,
   encodeTier3SyncMetaComment,
+  evaluateDependabotPromoteSafetyGuard,
   extractBreakingNotes,
   extractLinkedIssueNumbers,
   extractReleaseSummary,
@@ -1645,6 +1646,38 @@ async function fetchPullRequestCommits(gh, prNumber) {
   return nonMerge.length > 0 ? nonMerge : all;
 }
 
+async function verifyDependabotFastTrackSafety(
+  gh,
+  pr,
+  { title = "", body = "", allowMajorVersionBump = false } = {}
+) {
+  const prNum = pr?.number;
+  if (typeof prNum !== "number") {
+    return { safeForAutoMerge: false, reasons: ["invalid-pr-number"] };
+  }
+  const filesRes = await gh.rest(`/repos/${gh.repository}/pulls/${prNum}/files?per_page=100`);
+  if (
+    !filesRes.ok ||
+    !Array.isArray(filesRes.data) ||
+    filesRes.data.length === 0 ||
+    filesRes.data.length >= 100
+  ) {
+    return { safeForAutoMerge: false, reasons: ["changed-files-unavailable-or-truncated"] };
+  }
+  const labels = Array.isArray(pr?.labels)
+    ? pr.labels.map((l) => (typeof l === "string" ? l : String(l?.name ?? "")))
+    : [];
+  return evaluateDependabotPromoteSafetyGuard({
+    changedFiles: filesRes.data,
+    commitMessages: [`${String(title ?? "").trim()}\n${String(body ?? "").trim()}`],
+    labels,
+    policy: {
+      blockOnWorkflowScriptChange: true,
+      autoMergeOnlyMinorPatch: !allowMajorVersionBump,
+    },
+  });
+}
+
 export async function runPrValidateMode(gh, event, config) {
   const pr = event?.pull_request;
   if (!pr || typeof pr.number !== "number") {
@@ -1707,12 +1740,23 @@ export async function runPrValidateMode(gh, event, config) {
         headRef,
         body: effectivePrBody,
       });
-      const safeMinorPatchInPool =
+      const candidateFastTrackSecurity =
+        effectiveConfig.dependabotMode === "auto-merge" ||
         isEggyFirstPartySecurityPr ||
         (effectiveConfig.dependabotMode === "branch-pool" &&
           effectiveBaseRef === effectiveConfig.dependabotPoolBranch &&
           isDependabotPrSafeMinorOrPatch({ title: prTitle, headRef, body: effectivePrBody }));
-      if (effectiveConfig.dependabotMode !== "auto-merge" && !safeMinorPatchInPool && !effectiveDraft) {
+      let verifiedFastTrackSecurity = false;
+      if (candidateFastTrackSecurity && !effectiveDraft) {
+        const guard = await verifyDependabotFastTrackSafety(gh, pr, {
+          title: prTitle,
+          body: effectivePrBody,
+          allowMajorVersionBump:
+            effectiveConfig.dependabotMode === "auto-merge" || isEggyFirstPartySecurityPr,
+        });
+        verifiedFastTrackSecurity = guard.safeForAutoMerge;
+      }
+      if (!verifiedFastTrackSecurity && !effectiveDraft) {
         const parkedSecurity = await parkPullRequestAsDraftOrThrow(gh, {
           prNumber,
           prNodeId,
@@ -1770,33 +1814,43 @@ export async function runPrValidateMode(gh, event, config) {
     targetRule,
   });
 
-  // Auto-park trusted-bot PRs as Draft ("Virtual Draft Pool") when `dependabotMode !== 'auto-merge'`.
-  // Non-draft major/unclassified updates also retry parking on `synchronize`/`reopened` so a
-  // transient GraphQL failure on `opened` cannot leave a major update unparked.
-  const isEggyFirstParty = isOfficialEggyFirstPartyDependabotUpdate({
+  // Auto-park trusted-bot PRs as Draft ("Virtual Draft Pool") unless they pass full
+  // `evaluateDependabotPromoteSafetyGuard` verification (safe dependency manifest paths,
+  // non-truncated non-lockfile patches, zero lifecycle script or unpinned workflow mutations).
+  const isEggyFirstPartyTitle = isOfficialEggyFirstPartyDependabotUpdate({
     title: prTitle,
     headRef,
     body: effectivePrBody,
   });
-  const isSafeMinorOrPatch =
-    isEggyFirstParty ||
+  const isSafeMinorOrPatchTitle =
+    isEggyFirstPartyTitle ||
     isDependabotPrSafeMinorOrPatch({
       title: prTitle,
       headRef,
       body: effectivePrBody,
     });
-  const isMinorPatchIntoBranchPool =
-    isEggyFirstParty ||
+  const candidateUnparkedBot =
+    effectiveConfig.dependabotMode === "auto-merge" ||
+    isEggyFirstPartyTitle ||
     (effectiveConfig.dependabotMode === "branch-pool" &&
       effectiveBaseRef === effectiveConfig.dependabotPoolBranch &&
-      isSafeMinorOrPatch);
+      isSafeMinorOrPatchTitle);
+  let verifiedUnparkedBot = false;
+  if (isTrustedBot && !retargetedSecurityPr && candidateUnparkedBot && !effectiveDraft) {
+    const guard = await verifyDependabotFastTrackSafety(gh, pr, {
+      title: prTitle,
+      body: effectivePrBody,
+      allowMajorVersionBump:
+        effectiveConfig.dependabotMode === "auto-merge" || isEggyFirstPartyTitle,
+    });
+    verifiedUnparkedBot = guard.safeForAutoMerge;
+  }
   const isRetryEvent = eventAction === "synchronize" || eventAction === "reopened";
   let shouldRetryDraftPark = false;
   if (
     isTrustedBot &&
     !retargetedSecurityPr &&
-    effectiveConfig.dependabotMode !== "auto-merge" &&
-    !isMinorPatchIntoBranchPool &&
+    !verifiedUnparkedBot &&
     !effectiveDraft &&
     isRetryEvent
   ) {
@@ -1806,13 +1860,13 @@ export async function runPrValidateMode(gh, event, config) {
         : "";
     shouldRetryDraftPark =
       priorGuardBody.includes(PR_DRAFT_PARK_FAILED_NOTICE) ||
-      (!isSafeMinorOrPatch && !priorGuardBody);
+      (!verifiedUnparkedBot && !priorGuardBody) ||
+      (candidateUnparkedBot && !priorGuardBody.includes("Parked in Eggy Virtual Draft Pool"));
   }
   const needsAutoPark =
     isTrustedBot &&
     !retargetedSecurityPr &&
-    effectiveConfig.dependabotMode !== "auto-merge" &&
-    !isMinorPatchIntoBranchPool &&
+    !verifiedUnparkedBot &&
     !effectiveDraft &&
     (eventAction === "opened" || shouldRetryDraftPark);
   if (needsAutoPark) {
@@ -3134,6 +3188,7 @@ export async function runReleaseMode(
         message: `Release ${target.tag}`,
         floatingTags: desiredFloatingTags,
         timeoutMs: config.timeoutMs || 20_000,
+        requireSigned: Boolean(oidcTagSign.requireSigned),
         ...(oidcTagSign.env ? { env: oidcTagSign.env } : {}),
         logWarning,
       });
@@ -3142,7 +3197,10 @@ export async function runReleaseMode(
       tagVerified = cloudSigned.verified;
       floatingTagsAlreadySyncedViaCloud =
         desiredFloatingTags.length > 0 &&
-        cloudSigned.floatingTags.length === desiredFloatingTags.length;
+        cloudSigned.floatingTags.length === desiredFloatingTags.length &&
+        cloudSigned.floatingTags.every(
+          (ft) => typeof ft === "string" || ft?.status === "updated" || ft?.status === "skipped"
+        );
     } else {
       const createdTag = await gh.createSignedReleaseTag(
         target.tag,
