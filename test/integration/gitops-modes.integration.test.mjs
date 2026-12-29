@@ -403,14 +403,23 @@ describe("Cross-module GitOps modes integration tests (oidc + github + gitops + 
           return;
         }
         if (url === "/api/tag-sign" && req.method === "POST") {
+          const requestedFloating = Array.isArray(body?.floating_tags) ? body.floating_tags : [];
           res.writeHead(200);
           res.end(
             JSON.stringify({
               tag_sha: CLOUD_TAG_SHA,
               verified: true,
-              floating_tags: body?.floating_tags || [],
+              floating_tags: requestedFloating.map((t, idx) => ({
+                tag: t,
+                status: idx === 0 ? "updated" : "created",
+              })),
             })
           );
+          return;
+        }
+        if (url.startsWith("/repos/eggysh/gitops/git/refs/tags/") && req.method === "PATCH") {
+          res.writeHead(500);
+          res.end(JSON.stringify({ message: "Unexpected unsigned floating tag PATCH clobber" }));
           return;
         }
         res.writeHead(404);

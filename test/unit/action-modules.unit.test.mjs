@@ -1249,4 +1249,81 @@ describe("action/main.mjs and action/post.mjs unit tests", () => {
       console.log = origLog;
     }
   });
+
+  it("preserves already-verified annotated floating tags without PATCH clobbering and fails closed on COMMIT_NOT_ON_GOVERNED_BRANCH", async () => {
+    let patchCount = 0;
+    await withLoopbackServer(
+      (req, res) => {
+        res.setHeader("Content-Type", "application/json");
+        if (req.url === "/repos/eggysh/gitops/git/ref/tags/v0.7" && req.method === "GET") {
+          res.writeHead(200);
+          res.end(JSON.stringify({ object: { type: "tag", sha: SHA_B } }));
+          return;
+        }
+        if (req.url === `/repos/eggysh/gitops/git/tags/${SHA_B}` && req.method === "GET") {
+          res.writeHead(200);
+          res.end(
+            JSON.stringify({
+              object: { type: "commit", sha: SHA_A },
+              verification: { verified: true },
+            })
+          );
+          return;
+        }
+        if (req.url?.startsWith("/repos/eggysh/gitops/git/refs/tags/") && req.method === "PATCH") {
+          patchCount += 1;
+          res.writeHead(200);
+          res.end(JSON.stringify({}));
+          return;
+        }
+        if (req.url?.startsWith("/oidc?")) {
+          res.writeHead(200);
+          res.end(JSON.stringify({ value: FAKE_JWT }));
+          return;
+        }
+        if (req.url === "/api/tag-sign" && req.method === "POST") {
+          res.writeHead(403);
+          res.end(
+            JSON.stringify({
+              error: "Commit is not reachable on governed branch 'main'.",
+              code: "COMMIT_NOT_ON_GOVERNED_BRANCH",
+            })
+          );
+          return;
+        }
+        res.writeHead(404);
+        res.end(JSON.stringify({}));
+      },
+      async (origin) => {
+        const gh = githubMod.createGitHubClient({
+          token: FAKE_TOKEN,
+          repository: "eggysh/gitops",
+          apiUrl: origin,
+          graphqlUrl: `${origin}/graphql`,
+          serverUrl: origin,
+          timeoutMs: 5000,
+        });
+        const status = await gh.syncFloatingTag("v0.7", SHA_A, "v0.7.0");
+        assert.equal(status, "updated");
+        assert.equal(patchCount, 0);
+
+        await assert.rejects(
+          () =>
+            oidcMod.requestCloudSignedTagsViaOidc({
+              brokerUrl: origin,
+              audience: origin,
+              tag: "v0.7.0",
+              commitSha: SHA_A,
+              requireSigned: true,
+              timeoutMs: 5000,
+              env: {
+                ACTIONS_ID_TOKEN_REQUEST_URL: `${origin}/oidc`,
+                ACTIONS_ID_TOKEN_REQUEST_TOKEN: "req_tok",
+              },
+            }),
+          /refusing to fall back to an unsigned lightweight tag/
+        );
+      }
+    );
+  });
 });

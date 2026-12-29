@@ -705,6 +705,22 @@ export function createGitHubClient({
     );
     if (
       existingRes.status === 200 &&
+      existingRes.data?.object?.type === "tag" &&
+      typeof existingRes.data.object.sha === "string"
+    ) {
+      const tagObjRes = await rest(
+        `/repos/${repository}/git/tags/${encodeURIComponent(existingRes.data.object.sha)}`
+      );
+      if (
+        tagObjRes.ok &&
+        tagObjRes.data?.object?.sha === commitSha &&
+        tagObjRes.data?.verification?.verified === true
+      ) {
+        return "updated";
+      }
+    }
+    if (
+      existingRes.status === 200 &&
       existingRes.data?.object?.type === "commit" &&
       existingRes.data?.object?.sha === commitSha
     ) {

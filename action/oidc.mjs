@@ -398,7 +398,11 @@ export async function requestCloudSignedTagsViaOidc({
     );
     return null;
   }
-  if ((signRes.status === 401 || signRes.status === 403) && !requireSigned) {
+  if (
+    (signRes.status === 401 || signRes.status === 403) &&
+    !requireSigned &&
+    data?.code !== "COMMIT_NOT_ON_GOVERNED_BRANCH"
+  ) {
     const reason = typeof data?.error === "string" ? data.error : `HTTP ${signRes.status}`;
     logWarning?.(`Cloud tag signing broker declined unenrolled repository (${reason}); falling back.`);
     return null;

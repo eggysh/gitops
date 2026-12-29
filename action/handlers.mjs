@@ -3201,7 +3201,11 @@ export async function runReleaseMode(
         desiredFloatingTags.length > 0 &&
         cloudSigned.floatingTags.length === desiredFloatingTags.length &&
         cloudSigned.floatingTags.every(
-          (ft) => typeof ft === "string" || ft?.status === "updated" || ft?.status === "skipped"
+          (ft) =>
+            typeof ft === "string" ||
+            ft?.status === "created" ||
+            ft?.status === "updated" ||
+            ft?.status === "skipped"
         );
     } else {
       const createdTag = await gh.createSignedReleaseTag(
@@ -3215,6 +3219,21 @@ export async function runReleaseMode(
     console.log(
       `Tag ${target.tag} already points to ${headSha}; verifying GitHub Release and floating tags.`
     );
+    if (oidcTagSign && desiredFloatingTags.length === 0) {
+      const upgraded = await requestCloudSignedTagsViaOidc({
+        brokerUrl: oidcTagSign.brokerUrl,
+        audience: oidcTagSign.audience,
+        tag: target.tag,
+        commitSha: headSha,
+        message: `Release ${target.tag}`,
+        floatingTags: [],
+        timeoutMs: config.timeoutMs || 20_000,
+        requireSigned: Boolean(oidcTagSign.requireSigned),
+        ...(oidcTagSign.env ? { env: oidcTagSign.env } : {}),
+        logWarning,
+      });
+      if (upgraded) tagVerified = upgraded.verified;
+    }
   }
 
   let releaseUrl = "";
@@ -3274,6 +3293,7 @@ export async function runReleaseMode(
           message: `Release ${target.tag}`,
           floatingTags: [majorTag, minorTag],
           timeoutMs: config.timeoutMs || 20_000,
+          requireSigned: Boolean(oidcTagSign.requireSigned),
           ...(oidcTagSign.env ? { env: oidcTagSign.env } : {}),
           logWarning,
         });
