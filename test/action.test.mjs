@@ -4,8 +4,8 @@
  * @license MIT
  */
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -1019,6 +1019,50 @@ test("pre-commit hook keeps .env.test subject to sensitive-file rejection", () =
   assert.ok(exemptLine);
   assert.match(exemptLine, /\\\.\(example\|sample\|template\)\$/);
   assert.doesNotMatch(exemptLine, /\|test\)\$/);
+});
+
+test("verify-security enforces 64 MiB tracked scan, rejects .env-prod/.env.test/.deepsec, allows .env-staging.example, and verifies Node 24 pins + LCOV CI", () => {
+  assert.equal(readFileSync(join(ROOT_DIR, ".nvmrc"), "utf8").trim(), "24");
+  assert.equal(readFileSync(join(ROOT_DIR, ".node-version"), "utf8").trim(), "24");
+  const ciYml = readFileSync(join(ROOT_DIR, ".github", "workflows", "ci.yml"), "utf8");
+  assert.match(ciYml, /pnpm test:coverage/);
+  assert.match(ciYml, /files:\s*coverage\/lcov\.info/);
+
+  const verifierSrc = readFileSync(join(ROOT_DIR, "scripts", "verify-security.mjs"), "utf8");
+  assert.match(verifierSrc, /maxBuffer:\s*64\s*\*\s*1024\s*\*\s*1024/);
+
+  const tmpRepo = mkdtempSync(join(tmpdir(), "eggy-gitops-sec-"));
+  try {
+    mkdirSync(join(tmpRepo, "scripts"), { recursive: true });
+    writeFileSync(join(tmpRepo, "scripts", "verify-security.mjs"), verifierSrc, "utf8");
+    writeFileSync(join(tmpRepo, "package.json"), JSON.stringify({ name: "sec-fixture", private: true }), "utf8");
+    writeFileSync(join(tmpRepo, ".env-staging.example"), "API_URL=https://api.eggy.example\n", "utf8");
+    writeFileSync(join(tmpRepo, ".env_production.sample"), "API_URL=https://api.eggy.example\n", "utf8");
+    writeFileSync(join(tmpRepo, "docker.env.template"), "PORT=3000\n", "utf8");
+    execFileSync("git", ["init", "-q"], { cwd: tmpRepo });
+    execFileSync("git", ["add", "."], { cwd: tmpRepo });
+
+    const cleanRes = spawnSync(process.execPath, [join(tmpRepo, "scripts", "verify-security.mjs")], {
+      cwd: tmpRepo,
+      encoding: "utf8",
+    });
+    assert.equal(cleanRes.status, 0, cleanRes.stderr || cleanRes.stdout);
+
+    for (const forbiddenRel of [".env-prod", ".env.test", ".deepsec/findings.json"]) {
+      const targetPath = join(tmpRepo, forbiddenRel);
+      mkdirSync(dirname(targetPath), { recursive: true });
+      writeFileSync(targetPath, "PLACEHOLDER=1\n", "utf8");
+      execFileSync("git", ["add", "-f", forbiddenRel], { cwd: tmpRepo });
+      const badRes = spawnSync(process.execPath, [join(tmpRepo, "scripts", "verify-security.mjs")], {
+        cwd: tmpRepo,
+        encoding: "utf8",
+      });
+      assert.equal(badRes.status, 1, `Expected ${forbiddenRel} to fail verify-security.mjs`);
+      execFileSync("git", ["rm", "-f", "-q", forbiddenRel], { cwd: tmpRepo });
+    }
+  } finally {
+    rmSync(tmpRepo, { recursive: true, force: true });
+  }
 });
 
 test("graphql converts bounded-read failures into the GraphQL failure result", async () => {

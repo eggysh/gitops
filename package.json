@@ -51,6 +51,7 @@
     "test:integration": "node --test \"test/integration/*.test.mjs\"",
     "test:e2e": "node --test \"test/e2e/*.test.mjs\"",
     "test": "node --test test/action.test.mjs \"test/unit/*.test.mjs\" \"test/integration/*.test.mjs\" \"test/e2e/*.test.mjs\"",
+    "test:coverage": "node -e 'require(\"node:fs\").mkdirSync(\"coverage\",{recursive:true})' && node --test --experimental-test-coverage --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=coverage/lcov.info test/action.test.mjs \"test/unit/*.test.mjs\" \"test/integration/*.test.mjs\" \"test/e2e/*.test.mjs\"",
     "test:watch": "node --test --watch test/action.test.mjs \"test/unit/*.test.mjs\" \"test/integration/*.test.mjs\" \"test/e2e/*.test.mjs\"",
     "verify": "pnpm check:security && pnpm check && pnpm lint && pnpm test"
   },

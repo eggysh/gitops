@@ -19,7 +19,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - id: gitops
-        uses: eggysh/gitops@4bb723235ceb4f6ff64a1258eea8268868c45d91 # v0.5.4
+        uses: eggysh/gitops@df09d5f8100f47359aa61d4135df0f7f236b7ac5 # v0.5.6
         with:
           mode: "auto"
           use-oidc: "auto"
