@@ -1326,4 +1326,89 @@ describe("action/main.mjs and action/post.mjs unit tests", () => {
       }
     );
   });
+
+  it("enforces strict chore/sync-<main>-* namespace and blocks unsigned minted commits when required_signatures is active", async () => {
+    assert.equal(gitopsMod.isSystemMainToDevSyncBranch("chore/sync-main-v0-5-4", "main"), true);
+    assert.equal(gitopsMod.isSystemMainToDevSyncBranch("chore/sync-core-v0-7-2", "main"), false);
+    assert.equal(gitopsMod.isSystemMainToDevSyncBranch("chore/sync-main-", "main"), false);
+
+    // Same-repo non-system `chore/sync-core-*` task PR must NOT bypass 1:1 title/branch slug matching
+    const fakeSyncPr = gitopsMod.validatePullRequest({
+      prTitle: "chore: update core templates",
+      prBody: "issues:\n- chore: update core templates (#12)",
+      baseRef: "dev",
+      headRef: "chore/sync-core-v0-7-2",
+      isSameRepo: true,
+      linkedIssues: [{ number: 12, title: "chore: update core templates", state: "open", isPullRequest: false }],
+    });
+    assert.equal(fakeSyncPr.ok, false);
+    assert.ok(fakeSyncPr.errors.some((e) => e.includes("must match Issue/Pull Request title")));
+
+    // `promoteSyncBranchLinearlyOntoDev` blocks unsigned minted commits when branch rules enforce `required_signatures`
+    let refPatched = false;
+    const config = gitopsMod.resolveRepoEggyConfig(JSON.stringify({ mainBranch: "main", devBranch: "dev" }));
+    const blockedRes = await handlersMod.promoteSyncBranchLinearlyOntoDev({
+      gh: {
+        repository: "eggysh/gitops",
+        rest: async (path, init = {}) => {
+          const method = (init.method || "GET").toUpperCase();
+          if (method === "GET" && path.endsWith("/git/ref/heads/main")) {
+            return { ok: true, status: 200, data: { object: { sha: SHA_A } } };
+          }
+          if (method === "GET" && path.endsWith("/git/ref/heads/dev")) {
+            return { ok: true, status: 200, data: { object: { sha: SHA_B } } };
+          }
+          if (method === "GET" && path.includes(`/compare/${SHA_A}...${SHA_B}`)) {
+            return {
+              ok: true,
+              status: 200,
+              data: {
+                behind_by: 0,
+                ahead_by: 1,
+                commits: [
+                  {
+                    sha: SHA_B,
+                    parents: [{ sha: SHA_A }],
+                    commit: { message: "feat: signed check (#10)", tree: { sha: "c".repeat(40) } },
+                  },
+                ],
+              },
+            };
+          }
+          if (method === "GET" && path.endsWith(`/git/commits/${SHA_A}`)) {
+            return { ok: true, status: 200, data: { tree: { sha: "d".repeat(40) } } };
+          }
+          if (method === "GET" && path.endsWith(`/git/commits/${SHA_B}`)) {
+            return { ok: true, status: 200, data: { tree: { sha: "c".repeat(40) } } };
+          }
+          if (method === "POST" && path.endsWith("/git/commits")) {
+            return {
+              ok: true,
+              status: 201,
+              data: { sha: "e".repeat(40), verification: { verified: false, reason: "unsigned" } },
+            };
+          }
+          if (method === "GET" && path.endsWith("/rules/branches/dev")) {
+            return { ok: true, status: 200, data: [{ type: "required_signatures" }] };
+          }
+          if (method === "PATCH" && path.includes("/git/refs/heads/")) {
+            refPatched = true;
+            return { ok: true, status: 200, data: {} };
+          }
+          return { ok: true, status: 200, data: {} };
+        },
+        graphql: async () => ({ ok: true, status: 200, data: {} }),
+        upsertBotComment: async () => {},
+      },
+      config,
+      prNumber: 77,
+      prBody: "issues:\n- chore: sync main v0.5.4 (#76)",
+      headRef: "chore/sync-main-v0-5-4",
+      headSha: SHA_B,
+      pollDelayMs: 0,
+    });
+    assert.equal(blockedRes.status, "blocked");
+    assert.match(blockedRes.reason, /required_signatures/);
+    assert.equal(refPatched, false, "must fail closed before mutating any branch ref");
+  });
 });

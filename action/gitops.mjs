@@ -1913,7 +1913,7 @@ export function validatePullRequest({
           Boolean(isSameRepo) &&
           (baseRef === matrix.devBranch ||
             (Array.isArray(matrix.devCandidates) && matrix.devCandidates.includes(baseRef))) &&
-          headRef.startsWith("chore/sync-") &&
+          isSystemMainToDevSyncBranch(headRef, matrix.mainBranch) &&
           parsedTitle.type === "chore";
         if (!targetRule.allowedPrefixes.includes(expectedPrefix)) {
           errors.push(
@@ -2031,6 +2031,13 @@ export const SYSTEM_SYNC_TRUSTED_BOT_LOGINS = new Set([
   "github-actions[bot]",
 ]);
 
+export function isSystemMainToDevSyncBranch(branchName, mainBranch = "main") {
+  const clean = String(branchName ?? "").trim();
+  const main = String(mainBranch || "main").trim() || "main";
+  const prefix = `chore/sync-${main}-`;
+  return clean.startsWith(prefix) && clean.length > prefix.length;
+}
+
 export function isSystemMainToDevSyncPr({
   headRef,
   baseRef,
@@ -2038,16 +2045,12 @@ export function isSystemMainToDevSyncPr({
   mainBranch = "main",
   devCandidates = ["dev"],
 }) {
-  const head = String(headRef ?? "").trim();
   const base = String(baseRef ?? "").trim();
-  const main = String(mainBranch || "main").trim() || "main";
-  const prefix = `chore/sync-${main}-`;
   return (
     Boolean(isSameRepo) &&
     Array.isArray(devCandidates) &&
     devCandidates.includes(base) &&
-    head.startsWith(prefix) &&
-    head.length > prefix.length
+    isSystemMainToDevSyncBranch(headRef, mainBranch)
   );
 }
 

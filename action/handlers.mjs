@@ -25,6 +25,7 @@ import {
   isDependabotSecurityPrTargetingMain,
   isHotfixStagingBranch,
   isReleaseStagingBranch,
+  isSystemMainToDevSyncBranch,
   isTrustedBotPullRequest,
   parseIssueOrPrTitle,
   parseReleaseBranchVersion,
@@ -56,6 +57,14 @@ const ISSUE_BRANCH_MARKER_LINE_RE = /^<!-- eggy-(?:gitops|app):issue-branch:([^\
 const PR_GUARD_MARKER = "<!-- eggy-gitops:pr-guard -->";
 
 const encodeRef = (ref) => String(ref).split("/").map(encodeURIComponent).join("/");
+
+async function branchRequiresCommitSignatures(rest, repoBase, branchName) {
+  if (!branchName) return false;
+  const res = await rest(`${repoBase}/rules/branches/${encodeRef(branchName)}`);
+  return Boolean(
+    res.ok && Array.isArray(res.data) && res.data.some((rule) => rule?.type === "required_signatures")
+  );
+}
 
 function getReleaseStem(config) {
   return (
@@ -421,6 +430,14 @@ async function syncBranchOntoBaseZeroCommit({
           replayFailed = true;
           break;
         }
+        if (
+          linearCommitRes.data?.verification?.verified === false &&
+          ((await branchRequiresCommitSignatures(rest, repoBase, targetBranch)) ||
+            (await branchRequiresCommitSignatures(rest, repoBase, baseBranch)))
+        ) {
+          replayFailed = true;
+          break;
+        }
         currentTip = linearCommitRes.data.sha.trim();
         currentTipTreeSha = mergedTreeSha;
         replayedCount += 1;
@@ -502,7 +519,7 @@ async function cascadeReplayOpenWorkBranchesOntoBase({
       headRef.startsWith("hotfix/") ||
       headRef.startsWith(relPrefix) ||
       headRef.startsWith(hfPrefix) ||
-      headRef.startsWith("chore/sync-") ||
+      isSystemMainToDevSyncBranch(headRef, protectedMainBranch) ||
       headRef === "chore/dependabot" ||
       headRef.startsWith("__eggy-")
     ) {
@@ -1411,19 +1428,23 @@ async function findBlockingActiveIntegrationPr(
 
   if (others.length === 0) return null;
 
-  // Draft Tier-3 conflict-alert PRs (`draft && (headRef === mainBranch || chore/sync-*)`) and parked Draft trusted-bot PRs
+  // Draft Tier-3 conflict-alert PRs (`draft && (headRef === mainBranch || chore/sync-<main>-*)`) and parked Draft trusted-bot PRs
   // must NEVER block human feature/fix PRs from running Draft CI checks on `dev`!
   const eligibleBlockers = others.filter(
     (p) =>
       !(
         p.draft &&
-        (p.headRef === mainBranch || p.headRef.startsWith("chore/sync-") || p.isTrustedBot)
+        (p.headRef === mainBranch ||
+          isSystemMainToDevSyncBranch(p.headRef, mainBranch) ||
+          p.isTrustedBot)
       )
   );
   if (eligibleBlockers.length === 0) return null;
 
   const prioritySyncPr = eligibleBlockers.find(
-    (p) => !p.draft && (p.headRef === mainBranch || p.headRef.startsWith("chore/sync-"))
+    (p) =>
+      !p.draft &&
+      (p.headRef === mainBranch || isSystemMainToDevSyncBranch(p.headRef, mainBranch))
   );
   if (prioritySyncPr) return prioritySyncPr;
 
@@ -1621,7 +1642,10 @@ function isPriorityMainToDevSyncPr({ headRef, baseRef, isSameRepo, config, matri
   const isDevBase =
     baseRef === config.devBranch ||
     (Array.isArray(matrix?.devCandidates) && matrix.devCandidates.includes(baseRef));
-  return isDevBase && (headRef === config.mainBranch || headRef.startsWith("chore/sync-"));
+  return (
+    isDevBase &&
+    (headRef === config.mainBranch || isSystemMainToDevSyncBranch(headRef, config.mainBranch))
+  );
 }
 
 async function fetchPullRequestCommits(gh, prNumber) {
@@ -2143,7 +2167,9 @@ async function revalidateNextQueuedPrInAction(gh, config, baseBranch, closedPrNu
   const getRevalidatePriority = (item) => {
     const head = String(item?.head?.ref || "");
     const isDraft = Boolean(item?.draft);
-    if (!isDraft && (head === config.mainBranch || head.startsWith("chore/sync-"))) return 0;
+    if (!isDraft && (head === config.mainBranch || isSystemMainToDevSyncBranch(head, config.mainBranch))) {
+      return 0;
+    }
     if (isDraft && lockMode === "ready-only") return 2;
     return 1;
   };
@@ -2689,10 +2715,10 @@ export async function runPrMergeMode(gh, event, config) {
     if (
       baseRef !== config.devBranch ||
       !isSameRepoSync ||
-      (headRef !== config.mainBranch && !headRef.startsWith("chore/sync-"))
+      (headRef !== config.mainBranch && !isSystemMainToDevSyncBranch(headRef, config.mainBranch))
     ) {
       throw new ActionRuntimeError(
-        `'/sync-dev' may only sync same-repository '${config.mainBranch}' or 'chore/sync-*' Pull Requests targeting '${config.devBranch}'.`
+        `'/sync-dev' may only sync same-repository '${config.mainBranch}' or 'chore/sync-${config.mainBranch}-*' Pull Requests targeting '${config.devBranch}'.`
       );
     }
     if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(headSha)) {
@@ -2719,7 +2745,7 @@ export async function runPrMergeMode(gh, event, config) {
     }
 
     const releaseStem = getReleaseStem(config);
-    if (headRef.startsWith("chore/sync-")) {
+    if (isSystemMainToDevSyncBranch(headRef, config.mainBranch)) {
       const promoted = await promoteSyncBranchLinearlyOntoDev({
         gh,
         config,
@@ -3670,6 +3696,16 @@ export async function promoteSyncBranchLinearlyOntoDev({
   const headTreeSha = headSha === mainSha ? mainTreeSha : await readCommitTreeSha(headSha);
   const headCommits = Array.isArray(cmpMainToHead.data?.commits) ? cmpMainToHead.data.commits : [];
 
+  let cachedRequiresSignatures = null;
+  const requiresVerifiedCommits = async () => {
+    if (cachedRequiresSignatures === null) {
+      cachedRequiresSignatures =
+        (await branchRequiresCommitSignatures(gh.rest, repoBase, config.devBranch)) ||
+        (await branchRequiresCommitSignatures(gh.rest, repoBase, config.mainBranch));
+    }
+    return cachedRequiresSignatures;
+  };
+
   let verifiedSyncTipSha;
   let replayedCount = 0;
 
@@ -3700,6 +3736,12 @@ export async function promoteSyncBranchLinearlyOntoDev({
         if (!minted.ok || typeof minted.data?.sha !== "string" || !minted.data.sha.trim()) {
           return { status: "skipped", reason: `Failed to mint verified commit for ${entrySha.slice(0, 7)}.` };
         }
+        if (minted.data?.verification?.verified === false && (await requiresVerifiedCommits())) {
+          return {
+            status: "blocked",
+            reason: `Minted commit for ${entrySha.slice(0, 7)} is unsigned ('verified: false'), which violates active 'required_signatures' branch protection.`,
+          };
+        }
         curTip = minted.data.sha.trim();
         curTree = entryTree;
         replayedCount += 1;
@@ -3729,6 +3771,12 @@ export async function promoteSyncBranchLinearlyOntoDev({
       });
       if (!minted.ok || typeof minted.data?.sha !== "string" || !minted.data.sha.trim()) {
         return { status: "skipped", reason: "Failed to mint verified commit from Web UI conflict merge." };
+      }
+      if (minted.data?.verification?.verified === false && (await requiresVerifiedCommits())) {
+        return {
+          status: "blocked",
+          reason: "Minted Web UI conflict commit is unsigned ('verified: false'), which violates active 'required_signatures' branch protection.",
+        };
       }
       verifiedSyncTipSha = minted.data.sha.trim();
       replayedCount = 1;
@@ -3789,6 +3837,12 @@ export async function promoteSyncBranchLinearlyOntoDev({
           if (!minted.ok || typeof minted.data?.sha !== "string" || !minted.data.sha.trim()) {
             return { status: "skipped", reason: `Failed to mint drift commit ${dSha.slice(0, 7)}.` };
           }
+          if (minted.data?.verification?.verified === false && (await requiresVerifiedCommits())) {
+            return {
+              status: "blocked",
+              reason: `Minted drift commit ${dSha.slice(0, 7)} is unsigned ('verified: false'), which violates active 'required_signatures' branch protection.`,
+            };
+          }
           curTip = minted.data.sha.trim();
           curTree = mergedTree;
           replayedCount += 1;
@@ -3802,7 +3856,11 @@ export async function promoteSyncBranchLinearlyOntoDev({
     }
   }
 
-  if (headRef.startsWith("chore/sync-") && replayedCount > 0 && headSha !== verifiedSyncTipSha) {
+  if (
+    isSystemMainToDevSyncBranch(headRef, config.mainBranch) &&
+    replayedCount > 0 &&
+    headSha !== verifiedSyncTipSha
+  ) {
     const syncHeadUpdated = await patchBranchRefDirect({
       repoBase,
       owner: rawOwner,
@@ -3869,7 +3927,7 @@ export async function promoteSyncBranchLinearlyOntoDev({
       .catch(() => undefined);
   }
 
-  if (headRef.startsWith("chore/sync-")) {
+  if (isSystemMainToDevSyncBranch(headRef, config.mainBranch)) {
     await gh.rest(`${repoBase}/git/refs/heads/${encodeRef(headRef)}`, { method: "DELETE" }).catch(() => undefined);
   }
 
