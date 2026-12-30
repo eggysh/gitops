@@ -27,7 +27,7 @@ jobs:
       issues: write
       pull-requests: write
     steps:
-      - uses: eggysh/gitops@669bf1d6650b380811ee54d4fb9ea7dcec4b6e05 # v0.5.3
+      - uses: eggysh/gitops@4bb723235ceb4f6ff64a1258eea8268868c45d91 # v0.5.4
         with:
           mode: pr-validate
           use-oidc: "false"
@@ -55,7 +55,7 @@ jobs:
       statuses: read
       id-token: write
     steps:
-      - uses: eggysh/gitops@669bf1d6650b380811ee54d4fb9ea7dcec4b6e05 # v0.5.3
+      - uses: eggysh/gitops@4bb723235ceb4f6ff64a1258eea8268868c45d91 # v0.5.4
         with:
           mode: pr-merge
           use-oidc: "true"
@@ -73,7 +73,7 @@ jobs:
       issues: write
       pull-requests: write
     steps:
-      - uses: eggysh/gitops@669bf1d6650b380811ee54d4fb9ea7dcec4b6e05 # v0.5.3
+      - uses: eggysh/gitops@4bb723235ceb4f6ff64a1258eea8268868c45d91 # v0.5.4
         with:
           mode: pr-close
           use-oidc: "false"
