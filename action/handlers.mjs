@@ -2600,14 +2600,16 @@ async function filterSupersededActionCheckRuns(gh, headSha, allCheckRuns) {
     const runsByScope = new Map();
     for (const wr of wfRuns) {
       const runId = wr?.id !== undefined && wr?.id !== null ? String(wr.id) : "";
-      const baseWf = String(wr?.workflow_id ?? wr?.path ?? "").trim();
-      const ev = String(wr?.event ?? "").trim();
-      if (!runId || !baseWf || !ev) continue;
+      if (!runId) continue;
       if (wr?.check_suite_id !== undefined && wr?.check_suite_id !== null) {
         const sk = String(wr.check_suite_id);
         suiteRunIds.set(sk, suiteRunIds.has(sk) && suiteRunIds.get(sk) !== runId ? "" : runId);
       }
-      const scope = `${baseWf}@${ev}`;
+      const baseWf = String(wr?.workflow_id ?? wr?.path ?? "").trim();
+      const ev = String(wr?.event ?? "").trim();
+      const headBr = typeof wr?.head_branch === "string" ? wr.head_branch.trim() : "";
+      if (!baseWf || !ev || !headBr) continue;
+      const scope = `${baseWf}@${ev}@${headBr}`;
       if (!runsByScope.has(scope)) runsByScope.set(scope, []);
       runsByScope.get(scope).push(wr);
     }

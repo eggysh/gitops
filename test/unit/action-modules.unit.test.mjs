@@ -1490,11 +1490,12 @@ describe("action/main.mjs and action/post.mjs unit tests", () => {
         if (path.includes("/collaborators/mnrendra/permission")) return { ok: true, status: 200, data: { permission: "admin" } };
         if (path === "/repos/eggysh/gitops/pulls/91") return { ok: true, status: 200, data: syncPr91 };
         if (path.includes(`/actions/runs?head_sha=${SHA_A}`)) {
-          return { ok: true, status: 200, data: { workflow_runs: [{ id: 3, workflow_id: 77, event: "pull_request", check_suite_id: 500, run_attempt: 2 }, { id: 4, workflow_id: 88, event: "pull_request", check_suite_id: 503, conclusion: "cancelled" }, { id: 5, workflow_id: 88, event: "pull_request", check_suite_id: 504, conclusion: "success" }, { id: 1, workflow_id: 77, event: "pull_request", check_suite_id: 501 }, { id: 2, workflow_id: 77, event: "push", check_suite_id: 502 }] } };
+          const br = "chore/sync-main-v0-5-7";
+          return { ok: true, status: 200, data: { workflow_runs: [{ id: 3, workflow_id: 77, event: "pull_request", head_branch: br, check_suite_id: 500, run_attempt: 2 }, { id: 4, workflow_id: 88, event: "pull_request", head_branch: br, check_suite_id: 503, conclusion: "cancelled" }, { id: 5, workflow_id: 88, event: "pull_request", head_branch: br, check_suite_id: 504, conclusion: "success" }, { id: 1, workflow_id: 77, event: "pull_request", head_branch: br, check_suite_id: 501 }, { id: 2, workflow_id: 77, event: "push", head_branch: br, check_suite_id: 502 }, { id: 6, workflow_id: 99, event: "push", head_branch: "release/v0.5.8", check_suite_id: 505, conclusion: "cancelled" }, { id: 7, workflow_id: 99, event: "push", head_branch: "dev", check_suite_id: 506, conclusion: "success" }] } };
         }
         if (path.includes("/actions/runs/3/jobs?filter=latest")) return { ok: true, status: 200, data: { jobs: checkScenario === "matrix-fail" ? [{ id: 20 }, { id: 22 }] : [{ id: 20 }] } };
         if (path.endsWith(`/commits/${SHA_A}/check-runs?per_page=100&page=1`)) {
-          const runs = checkScenario === "cross-event-fail" ? [mkRun(30, "notify-slack", "failure", 501), mkRun(31, "notify-slack", "success", 502), mkRun(21, "validate", "success", 504), mkRun(20, "test", "success", 500)] : [mkRun(10, "test", "failure", 500), mkRun(20, "test", "success", 500), ...(checkScenario === "matrix-fail" ? [mkRun(22, "test", "failure", 500)] : []), mkRun(19, "validate", "cancelled", 503), mkRun(21, "validate", "success", 504)];
+          const runs = checkScenario === "cross-branch-fail" ? [mkRun(40, "release-tests", "failure", 505), mkRun(41, "smoke", "success", 506), mkRun(21, "validate", "success", 504), mkRun(20, "test", "success", 500)] : checkScenario === "cross-event-fail" ? [mkRun(30, "notify-slack", "failure", 501), mkRun(31, "notify-slack", "success", 502), mkRun(21, "validate", "success", 504), mkRun(20, "test", "success", 500)] : [mkRun(10, "test", "failure", 500), mkRun(20, "test", "success", 500), ...(checkScenario === "matrix-fail" ? [mkRun(22, "test", "failure", 500)] : []), mkRun(19, "validate", "cancelled", 503), mkRun(21, "validate", "success", 504)];
           return { ok: true, status: 200, data: { check_runs: runs } };
         }
         if (path.endsWith(`/commits/${SHA_A}/status`)) return { ok: true, status: 200, data: { statuses: [] } };
@@ -1516,5 +1517,7 @@ describe("action/main.mjs and action/post.mjs unit tests", () => {
     await assert.rejects(() => handlersMod.runPrMergeMode(makeMergeGh(), mergeEvent, mergeCfg), /test/);
     checkScenario = "cross-event-fail";
     await assert.rejects(() => handlersMod.runPrMergeMode(makeMergeGh(), mergeEvent, mergeCfg), /notify-slack/);
+    checkScenario = "cross-branch-fail";
+    await assert.rejects(() => handlersMod.runPrMergeMode(makeMergeGh(), mergeEvent, mergeCfg), /release-tests/);
   });
 });
