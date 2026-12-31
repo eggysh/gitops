@@ -3761,7 +3761,7 @@ test("security hardening: maskSecretLines masks every line of multiline SSH keys
   assert.equal(customPoolRes.ok, true, customPoolRes.errors.join("; "));
 });
 
-test("templates/ISSUE_TEMPLATE.md and templates/PULL_REQUEST_TEMPLATE.md enforce Eggy's 5 Strict Mandatory Task Rules", async () => {
+test("templates/ISSUE_TEMPLATE.md, templates/PULL_REQUEST_TEMPLATE.md, token policy, pre-push, ci slack, and thin pointers enforce 2-layer governance", async () => {
   const { readFileSync } = await import("node:fs");
   const issueTpl = readFileSync(new URL("../templates/ISSUE_TEMPLATE.md", import.meta.url), "utf8");
   const prTpl = readFileSync(new URL("../templates/PULL_REQUEST_TEMPLATE.md", import.meta.url), "utf8");
@@ -3776,6 +3776,19 @@ test("templates/ISSUE_TEMPLATE.md and templates/PULL_REQUEST_TEMPLATE.md enforce
     assert.match(content, /README\.md/, `${label} must require README.md updates when relevant`);
     assert.match(content, /eslint/i, `${label} must require ESLint default lint check`);
     assert.match(content, /security/i, `${label} must require security checks`);
+  }
+  const tplPolicy = JSON.parse(readFileSync(new URL("../templates/eggy-token-policy.json", import.meta.url), "utf8"));
+  const repoPolicy = JSON.parse(readFileSync(new URL("../.github/eggy-token-policy.json", import.meta.url), "utf8"));
+  assert.deepEqual(tplPolicy, repoPolicy);
+  const relRule = tplPolicy.policies.find((p) => p.workflow === "release.yml");
+  assert.deepEqual(relRule?.events, ["push", "workflow_dispatch"]);
+  const prePush = readFileSync(new URL("../.githooks/pre-push", import.meta.url), "utf8");
+  assert.match(prePush, /refs\/tags\/v\[0-9\]\*\.?\[0-9\]\*\|refs\/tags\/v\[0-9\]\*/);
+  const ciYml = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
+  assert.match(ciYml, /\[WARN\] CANCELLED/);
+  for (const relDoc of ["../CLAUDE.md", "../GEMINI.md", "../.github/copilot-instructions.md"]) {
+    const txt = readFileSync(new URL(relDoc, import.meta.url), "utf8");
+    assert.doesNotMatch(txt, /(?:^|\s)@(?:AGENTS\.md|eggy\/)/);
   }
 });
 

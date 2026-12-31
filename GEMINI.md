@@ -1,6 +1,6 @@
-@AGENTS.md
+See [AGENTS.md](./AGENTS.md) for repository layout and non-negotiable rules.
 
-On-demand domain specifications (read when touching the relevant area):
+On-demand domain specifications (read only when touching the relevant area):
 - [eggy/COPYRIGHT_AND_AUTHOR.md](./eggy/COPYRIGHT_AND_AUTHOR.md)
 - [eggy/LEGAL_COMPLIANCE.md](./eggy/LEGAL_COMPLIANCE.md)
 - [eggy/EGGYSH_LATEST_VERSION_POLICY.md](./eggy/EGGYSH_LATEST_VERSION_POLICY.md)

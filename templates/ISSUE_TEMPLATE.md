@@ -26,10 +26,10 @@ MANDATORY ISSUE RULES:
 
 - [ ]
 
-## Mandatory Eggy Task Checklist (Strict Definition of Done)
+## Mandatory Eggy Task Checklist (5 Smart Engineering & Security Rules)
 
-- [ ] **1. 100% Unit Test Coverage + Integration, UI Component, & E2E Tests:** Add/update unit tests for 100% unit test coverage (zero untested code), plus integration tests, UI component tests (when UI surfaces exist), and E2E tests for this task.
-- [ ] **2. `README.md` Synchronized:** Update `README.md` whenever this task relates to documented behavior or affects repository users/readers.
-- [ ] **3. All Test Suites Executed (100% Pass):** Run unit, integration, UI component, and E2E test suites at the end of the task with 100% pass.
-- [ ] **4. ESLint Code Lint Executed (`--max-warnings=0`):** Run ESLint verification (`eslint --max-warnings=0`, `pnpm lint`) with zero errors and zero warnings.
-- [ ] **5. Zero-Risk Security Check Executed (`pnpm check:security`):** Run zero-risk security checks (`pnpm check:security` — secret/Trojan-Source `CVE-2021-42574` scan & production-readiness verifiers) with zero findings.
+- [ ] **1. Real Behavioral Automated Tests:** Add/update real behavioral unit tests, integration tests, component tests (when UI surfaces exist), or E2E tests executing runtime logic (zero fake import-scanner tests).
+- [ ] **2. Public-Contract-Only `README.md` Update:** Update `README.md` only when public commands, flags, inputs, outputs, env vars, or external contracts change.
+- [ ] **3. Two-Speed Verification (`pnpm verify:fast` / `pnpm verify`):** Use `pnpm verify:fast` during local commits and pass full `pnpm verify` (all unit, integration, component, and E2E suites) before push/release.
+- [ ] **4. ESLint Code Lint (`--max-warnings=0`):** Run ESLint verification (`eslint --max-warnings=0`, `pnpm lint`) with zero errors and zero warnings.
+- [ ] **5. Fail-Closed Security Check (`pnpm check:security`):** Run zero-risk security checks (`pnpm check:security` — secret/Trojan-Source `CVE-2021-42574` scan & production-readiness verifiers) with zero findings.

@@ -16,15 +16,19 @@
       "permissions": {
         "contents": "write",
         "issues": "write",
-        "pull_requests": "write"
+        "pull_requests": "write",
+        "checks": "write",
+        "statuses": "read"
       }
     },
     {
       "workflow": "release.yml",
       "branch": "main",
-      "events": ["push"],
+      "events": ["push", "workflow_dispatch"],
       "permissions": {
-        "contents": "write"
+        "contents": "write",
+        "issues": "write",
+        "pull_requests": "write"
       }
     }
   ]

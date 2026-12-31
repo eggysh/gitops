@@ -19,7 +19,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - id: gitops
-        uses: eggysh/gitops@df09d5f8100f47359aa61d4135df0f7f236b7ac5 # v0.5.6
+        uses: eggysh/gitops@a9af374888f36c26d101409d7e481c197dab7cdc # v0.5.7
         with:
           mode: "auto"
           use-oidc: "auto"
@@ -117,6 +117,7 @@ pnpm verify
 `pnpm verify` executes every mandatory gate with zero tolerance for warnings or untested modules:
 
 - **`pnpm check:security`**: Runs `scripts/verify-security.mjs` and `scripts/verify-production-readiness.mjs` (zero hardcoded secrets/keys, zero Trojan Source BiDi `CVE-2021-42574`, zero tracked credential files, zero `eval`/`new Function`/`shell: true`, zero runtime `"dependencies"`, and 40-char SHA-pinned GitHub Actions).
+- **`pnpm check:sync`**: Runs `scripts/verify-ssot-sync.mjs` to enforce `@eggy-ssot-synced` header markers, shared GitOps exports, `REVIEWER_PROVIDERS`, and trusted bot login parity with `@eggysh/core` (`pnpm verify:fast` runs fast targeted checks locally).
 - **`pnpm check`**: Node.js 24 ESM syntax check across all `action/*.mjs`, `scripts/*.mjs`, `test/**/*.mjs`, and `eslint.config.mjs` files.
 - **`pnpm lint`**: ESLint v10 static analysis with `--max-warnings=0`.
 - **`pnpm test`**: Executes 100% `action/*.mjs` module unit tests (`pnpm test:unit` — asserting zero untested `action/*.mjs` files), cross-module loopback HTTP integration tests (`pnpm test:integration`), real Node.js 24 subprocess E2E tests (`pnpm test:e2e`), and full GitOps regression scenarios (`test/action.test.mjs`).
