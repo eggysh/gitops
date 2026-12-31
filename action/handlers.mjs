@@ -2582,22 +2582,79 @@ export async function runPrCloseMode(gh, event, config = null) {
   await unlockNextIfNeeded();
 }
 
-function checkRunConservativeRank(run) {
-  const st = String(run?.status ?? "").toLowerCase();
-  const conc = String(run?.conclusion ?? "").toLowerCase();
-  if (st && st !== "completed") return 3;
-  if (["failure", "action_required", "timed_out", "cancelled", "startup_failure"].includes(conc)) return 2;
-  return ["success", "neutral", "skipped"].includes(conc) ? 1 : 0;
+function isNewerWorkflowRun(prev, next) {
+  const prevTs = Date.parse(String(prev?.created_at ?? prev?.run_started_at ?? ""));
+  const nextTs = Date.parse(String(next?.created_at ?? next?.run_started_at ?? ""));
+  if (Number.isFinite(prevTs) && Number.isFinite(nextTs) && prevTs !== nextTs) return nextTs > prevTs;
+  return Number(next?.id ?? 0) > Number(prev?.id ?? 0);
 }
 
-function shouldReplaceDedupedCheckRun(prev, next) {
-  const prevTs = Date.parse(String(prev?.started_at ?? prev?.completed_at ?? ""));
-  const nextTs = Date.parse(String(next?.started_at ?? next?.completed_at ?? ""));
-  if (Number.isFinite(prevTs) && Number.isFinite(nextTs) && prevTs !== nextTs) return nextTs > prevTs;
-  const prevId = typeof prev?.id === "number" ? prev.id : typeof prev?.id === "string" && /^\d+$/.test(prev.id) ? Number(prev.id) : NaN;
-  const nextId = typeof next?.id === "number" ? next.id : typeof next?.id === "string" && /^\d+$/.test(next.id) ? Number(next.id) : NaN;
-  if (Number.isFinite(prevId) && Number.isFinite(nextId) && prevId !== nextId) return nextId > prevId;
-  return checkRunConservativeRank(next) >= checkRunConservativeRank(prev);
+async function filterSupersededActionCheckRuns(gh, headSha, allCheckRuns) {
+  if (allCheckRuns.length <= 1) return allCheckRuns;
+  try {
+    const wfRes = await gh.rest(`/repos/${gh.repository}/actions/runs?head_sha=${encodeURIComponent(headSha)}&per_page=100`);
+    const wfRuns = wfRes?.ok && Array.isArray(wfRes.data?.workflow_runs) ? wfRes.data.workflow_runs : null;
+    if (!wfRuns || wfRuns.length === 0 || Number(wfRes.data?.total_count ?? wfRuns.length) > wfRuns.length) return allCheckRuns;
+
+    const suiteRunIds = new Map();
+    const runsByScope = new Map();
+    for (const wr of wfRuns) {
+      const runId = wr?.id !== undefined && wr?.id !== null ? String(wr.id) : "";
+      const baseWf = String(wr?.workflow_id ?? wr?.path ?? "").trim();
+      const ev = String(wr?.event ?? "").trim();
+      if (!runId || !baseWf || !ev) continue;
+      if (wr?.check_suite_id !== undefined && wr?.check_suite_id !== null) {
+        const sk = String(wr.check_suite_id);
+        suiteRunIds.set(sk, suiteRunIds.has(sk) && suiteRunIds.get(sk) !== runId ? "" : runId);
+      }
+      const scope = `${baseWf}@${ev}`;
+      if (!runsByScope.has(scope)) runsByScope.set(scope, []);
+      runsByScope.get(scope).push(wr);
+    }
+
+    const resolveRunId = (run) => {
+      if (String(run?.app?.slug ?? "").trim().toLowerCase() !== "github-actions") return "";
+      const m = /\/actions\/runs\/(\d+)(?:\/|$)/.exec(String(run?.details_url ?? run?.html_url ?? ""));
+      if (m?.[1]) return m[1];
+      const sid = run?.check_suite?.id !== undefined && run?.check_suite?.id !== null ? String(run.check_suite.id) : "";
+      return (sid && suiteRunIds.get(sid)) || "";
+    };
+
+    const observedRunIds = new Set(allCheckRuns.map(resolveRunId).filter(Boolean));
+    const supersededRunIds = new Set();
+    const latestJobIdsByRun = new Map();
+
+    for (const group of runsByScope.values()) {
+      let latest = group[0];
+      for (let i = 1; i < group.length; i += 1) if (isNewerWorkflowRun(latest, group[i])) latest = group[i];
+      const latestId = String(latest.id);
+      if (observedRunIds.has(latestId)) {
+        for (const wr of group) {
+          if (String(wr.id) !== latestId && String(wr?.conclusion ?? "").toLowerCase() === "cancelled") {
+            supersededRunIds.add(String(wr.id));
+          }
+        }
+      }
+      if (Number(latest?.run_attempt ?? 1) > 1 && observedRunIds.has(latestId)) {
+        const jobsRes = await gh.rest(`/repos/${gh.repository}/actions/runs/${encodeURIComponent(latestId)}/jobs?filter=latest&per_page=100`);
+        const jobs = jobsRes?.ok && Array.isArray(jobsRes.data?.jobs) ? jobsRes.data.jobs : null;
+        if (jobs && jobs.length > 0 && Number(jobsRes.data?.total_count ?? jobs.length) <= jobs.length) {
+          latestJobIdsByRun.set(latestId, new Set(jobs.map((j) => (j?.id !== undefined && j?.id !== null ? String(j.id) : "")).filter(Boolean)));
+        }
+      }
+    }
+
+    return allCheckRuns.filter((run) => {
+      const rId = resolveRunId(run);
+      if (!rId) return true;
+      if (supersededRunIds.has(rId)) return false;
+      const latestJobs = latestJobIdsByRun.get(rId);
+      if (latestJobs && run?.id !== undefined && run?.id !== null) return latestJobs.has(String(run.id));
+      return true;
+    });
+  } catch {
+    return allCheckRuns;
+  }
 }
 
 async function verifyReleaseHeadChecks(gh, prNumber, headSha, requiredChecks = []) {
@@ -2622,51 +2679,13 @@ async function verifyReleaseHeadChecks(gh, prNumber, headSha, requiredChecks = [
     );
   }
 
-  const workflowByRunId = new Map();
-  const workflowsBySuiteId = new Map();
-  if (allCheckRuns.length > 1) {
-    try {
-      const wfRes = await gh.rest(
-        `/repos/${gh.repository}/actions/runs?head_sha=${encodeURIComponent(headSha)}&per_page=100`
-      );
-      for (const wr of Array.isArray(wfRes?.data?.workflow_runs) ? wfRes.data.workflow_runs : []) {
-        const baseWfId = String(wr?.workflow_id ?? wr?.path ?? "").trim();
-        if (!baseWfId) continue;
-        const wfId = `${baseWfId}@${String(wr?.event ?? "").trim()}`;
-        if (wr?.id !== undefined && wr?.id !== null) workflowByRunId.set(String(wr.id), wfId);
-        if (wr?.check_suite_id !== undefined && wr?.check_suite_id !== null) {
-          const sKey = String(wr.check_suite_id);
-          if (!workflowsBySuiteId.has(sKey)) workflowsBySuiteId.set(sKey, new Set());
-          workflowsBySuiteId.get(sKey).add(wfId);
-        }
-      }
-    } catch { /* fall back to check_suite / action run identity */ }
-  }
-
-  const dedupedCheckRuns = new Map();
-  for (let idx = 0; idx < allCheckRuns.length; idx += 1) {
-    const run = allCheckRuns[idx];
-    const name = String(run?.name || "check").trim() || "check";
-    if (name === "merge-release") continue;
-    const appKey = String(run?.app?.slug ?? run?.app?.id ?? "").trim().toLowerCase();
-    const runIdMatch = /\/actions\/runs\/(\d+)(?:\/|$)/.exec(String(run?.details_url ?? run?.html_url ?? ""));
-    const actionRunId = runIdMatch?.[1] || "";
-    const suiteId = run?.check_suite?.id !== undefined && run?.check_suite?.id !== null ? String(run.check_suite.id).trim() : "";
-    const suiteWfs = suiteId ? workflowsBySuiteId.get(suiteId) : null;
-    const wfId = (actionRunId && workflowByRunId.get(actionRunId)) || (suiteWfs?.size === 1 ? [...suiteWfs][0] : "");
-    const scopeKey = wfId ? `wf:${wfId}` : actionRunId ? `run:${actionRunId}` : suiteId ? `suite:${suiteId}` : `unscoped:${run?.id ?? idx}`;
-    const key = `${appKey}:${scopeKey}:${name.toLowerCase()}`;
-    const prev = dedupedCheckRuns.get(key);
-    if (!prev || shouldReplaceDedupedCheckRun(prev, run)) {
-      dedupedCheckRuns.set(key, run);
-    }
-  }
-
+  const activeCheckRuns = await filterSupersededActionCheckRuns(gh, headSha, allCheckRuns);
   const failingOrPendingNames = [];
   const passingNames = new Set();
 
-  for (const run of dedupedCheckRuns.values()) {
+  for (const run of activeCheckRuns) {
     const name = String(run?.name || "check").trim() || "check";
+    if (name === "merge-release") continue;
     const conclusion = String(run?.conclusion || "");
     if (run?.status !== "completed" || !["success", "skipped", "neutral"].includes(conclusion)) {
       failingOrPendingNames.push(name);

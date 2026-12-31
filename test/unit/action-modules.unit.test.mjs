@@ -1431,17 +1431,9 @@ describe("action/main.mjs and action/post.mjs unit tests", () => {
     // [S-08.1] Queue unlock skips Draft `chore/sync-main-*` PR and unlocks next Ready work PR
     const unlockedCheckShas = [];
     const queueCfg = gitopsMod.resolveRepoEggyConfig(JSON.stringify({ mainBranch: "main", devBranch: "dev" }));
-    const readyPr12 = {
-      number: 12, state: "open", draft: false, title: "fix: ready queued work",
-      body: "issues:\n- fix: ready queued work (#12)", user: { login: "mnrendra", type: "User" },
-      head: { ref: "fix/ready-queued-work", sha: SHA_B, repo: { full_name: "eggysh/gitops", fork: false } },
-      base: { ref: "dev", repo: { full_name: "eggysh/gitops" } },
-    };
-    const draftSync11 = {
-      number: 11, state: "open", draft: true, title: "chore: sync main v0.5.7",
-      head: { ref: "chore/sync-main-v0-5-7", sha: SHA_A, repo: { full_name: "eggysh/gitops", fork: false } },
-      base: { ref: "dev", repo: { full_name: "eggysh/gitops" } },
-    };
+    const sameRepoBase = { ref: "dev", repo: { full_name: "eggysh/gitops" } };
+    const readyPr12 = { number: 12, state: "open", draft: false, title: "fix: ready queued work", body: "issues:\n- fix: ready queued work (#12)", user: { login: "mnrendra", type: "User" }, head: { ref: "fix/ready-queued-work", sha: SHA_B, repo: { full_name: "eggysh/gitops", fork: false } }, base: sameRepoBase };
+    const draftSync11 = { number: 11, state: "open", draft: true, title: "chore: sync main v0.5.7", head: { ref: "chore/sync-main-v0-5-7", sha: SHA_A, repo: { full_name: "eggysh/gitops", fork: false } }, base: sameRepoBase };
     await handlersMod.runPrCloseMode(
       {
         repository: "eggysh/gitops", owner: "eggysh",
@@ -1456,7 +1448,7 @@ describe("action/main.mjs and action/post.mjs unit tests", () => {
         async findCommentWithMarker() { return null; },
         async upsertBotComment() { return { id: 1 }; },
       },
-      { pull_request: { number: 10, merged: false, user: { login: "mnrendra", type: "User" }, head: { ref: "fix/closed-pr", repo: { full_name: "eggysh/gitops" } }, base: { ref: "dev", repo: { full_name: "eggysh/gitops" } } } },
+      { pull_request: { number: 10, merged: false, user: { login: "mnrendra", type: "User" }, head: { ref: "fix/closed-pr", repo: { full_name: "eggysh/gitops" } }, base: sameRepoBase } },
       queueCfg
     );
     assert.deepEqual(unlockedCheckShas, [SHA_B]);
@@ -1468,68 +1460,42 @@ describe("action/main.mjs and action/post.mjs unit tests", () => {
       gh: {
         repository: "eggysh/gitops",
         async rest(path, init = {}) {
-          const method = (init.method || "GET").toUpperCase();
+          const m = (init.method || "GET").toUpperCase();
           if (path === "/repos/eggysh/gitops") return { ok: true, status: 200, data: { node_id: "R_gitops" } };
-          if (method === "GET" && path.endsWith("/git/ref/heads/main")) return { ok: true, status: 200, data: { object: { sha: SHA_A } } };
-          if (method === "GET" && path.endsWith("/git/ref/heads/dev")) { devReads += 1; return { ok: true, status: 200, data: { object: { sha: SHA_B } } }; }
-          if (method === "GET" && path.includes(`/compare/${SHA_A}...${SHA_B}`)) {
-            return { ok: true, status: 200, data: { behind_by: 0, ahead_by: 1, commits: [{ sha: SHA_B, parents: [{ sha: SHA_A }], commit: { message: "fix: sync (#9)", tree: { sha: SHA_C } } }] } };
-          }
-          if (method === "GET" && path.endsWith(`/git/commits/${SHA_A}`)) return { ok: true, status: 200, data: { tree: { sha: "d".repeat(40) } } };
-          if (method === "POST" && path.endsWith("/git/commits")) return { ok: true, status: 201, data: { sha: SHA_C, verification: { verified: true } } };
-          if (method === "GET" && path.endsWith("/pulls/90")) return { ok: true, status: 200, data: { head: { sha: SHA_C } } };
+          if (m === "GET" && path.endsWith("/git/ref/heads/main")) return { ok: true, status: 200, data: { object: { sha: SHA_A } } };
+          if (m === "GET" && path.endsWith("/git/ref/heads/dev")) { devReads += 1; return { ok: true, status: 200, data: { object: { sha: SHA_B } } }; }
+          if (m === "GET" && path.includes(`/compare/${SHA_A}...${SHA_B}`)) return { ok: true, status: 200, data: { behind_by: 0, ahead_by: 1, commits: [{ sha: SHA_B, parents: [{ sha: SHA_A }], commit: { message: "fix: sync (#9)", tree: { sha: SHA_C } } }] } };
+          if (m === "GET" && path.endsWith(`/git/commits/${SHA_A}`)) return { ok: true, status: 200, data: { tree: { sha: "d".repeat(40) } } };
+          if (m === "POST" && path.endsWith("/git/commits")) return { ok: true, status: 201, data: { sha: SHA_C, verification: { verified: true } } };
+          if (m === "GET" && path.endsWith("/pulls/90")) return { ok: true, status: 200, data: { head: { sha: SHA_C } } };
           return { ok: true, status: 200, data: [] };
         },
-        async graphql(_q, vars = {}) {
-          casCalls.push(vars);
-          if (vars.refName === "refs/heads/dev") return { ok: false, status: 200, data: null, errors: [{ message: "CAS mismatch on dev" }] };
-          return { ok: true, status: 200, data: { updateRefs: { clientMutationId: null } } };
-        },
+        async graphql(_q, vars = {}) { casCalls.push(vars); return vars.refName === "refs/heads/dev" ? { ok: false, status: 200, data: null, errors: [{ message: "CAS mismatch" }] } : { ok: true, status: 200, data: { updateRefs: { clientMutationId: null } } }; },
         async upsertBotComment() { return { id: 1 }; },
       },
       config: queueCfg, prNumber: 90, prBody: "issues:\n- chore: sync main v0.5.7 (#89)", headRef: "chore/sync-main-v0-5-7", headSha: SHA_B, pollDelayMs: 0,
     });
     assert.equal(casFailRes.status, "skipped");
-    assert.ok(devReads >= 3);
-    assert.equal(casCalls.length, 3);
-    assert.equal(casCalls[2].refName, "refs/heads/chore/sync-main-v0-5-7");
-    assert.equal(casCalls[2].beforeOid, SHA_C);
-    assert.equal(casCalls[2].afterOid, SHA_B);
+    assert.ok(devReads >= 3 && casCalls.length === 3);
+    assert.deepEqual([casCalls[2].refName, casCalls[2].beforeOid, casCalls[2].afterOid], ["refs/heads/chore/sync-main-v0-5-7", SHA_C, SHA_B]);
 
-    // [S-08.2] Same-workflow retried check-run collapses, while cross-workflow same-name failure still blocks
+    // [S-08.2] Re-attempt (`run_attempt: 2` + `jobs?filter=latest`) & cancelled concurrency run collapse; same-named matrix leg failure or cross-event failure blocks
     let mergedSyncDev = false;
-    let crossWorkflowFailure = false;
+    let checkScenario = "rerun-pass";
+    const syncPr91 = { number: 91, state: "open", draft: false, title: "chore: sync main v0.5.7", body: "issues:\n- chore: sync main v0.5.7 (#89)", head: { ref: "chore/sync-main-v0-5-7", sha: SHA_A, repo: { full_name: "eggysh/gitops", fork: false } }, base: sameRepoBase };
+    const mkRun = (id, name, conclusion, sid) => ({ id, name, status: "completed", conclusion, app: { slug: "github-actions" }, check_suite: { id: sid } });
     const makeMergeGh = () => ({
       repository: "eggysh/gitops",
       async rest(path) {
         if (path.includes("/collaborators/mnrendra/permission")) return { ok: true, status: 200, data: { permission: "admin" } };
-        if (path === "/repos/eggysh/gitops/pulls/91") {
-          return {
-            ok: true, status: 200, data: {
-              number: 91, state: "open", draft: false, title: "chore: sync main v0.5.7", body: "issues:\n- chore: sync main v0.5.7 (#89)",
-              head: { ref: "chore/sync-main-v0-5-7", sha: SHA_A, repo: { full_name: "eggysh/gitops", fork: false } },
-              base: { ref: "dev", repo: { full_name: "eggysh/gitops" } },
-            },
-          };
-        }
+        if (path === "/repos/eggysh/gitops/pulls/91") return { ok: true, status: 200, data: syncPr91 };
         if (path.includes(`/actions/runs?head_sha=${SHA_A}`)) {
-          return { ok: true, status: 200, data: { workflow_runs: [{ id: 1, workflow_id: 77, event: "pull_request", check_suite_id: 501 }, { id: 2, workflow_id: 77, event: "push", check_suite_id: 502 }, { id: 3, workflow_id: 77, event: "pull_request", check_suite_id: 500 }] } };
+          return { ok: true, status: 200, data: { workflow_runs: [{ id: 3, workflow_id: 77, event: "pull_request", check_suite_id: 500, run_attempt: 2 }, { id: 4, workflow_id: 88, event: "pull_request", check_suite_id: 503, conclusion: "cancelled" }, { id: 5, workflow_id: 88, event: "pull_request", check_suite_id: 504, conclusion: "success" }, { id: 1, workflow_id: 77, event: "pull_request", check_suite_id: 501 }, { id: 2, workflow_id: 77, event: "push", check_suite_id: 502 }] } };
         }
+        if (path.includes("/actions/runs/3/jobs?filter=latest")) return { ok: true, status: 200, data: { jobs: checkScenario === "matrix-fail" ? [{ id: 20 }, { id: 22 }] : [{ id: 20 }] } };
         if (path.endsWith(`/commits/${SHA_A}/check-runs?per_page=100&page=1`)) {
-          return { ok: true, status: 200, data: {
-            check_runs: crossWorkflowFailure
-              ? [
-                  { id: 30, name: "notify-slack", status: "completed", conclusion: "failure", app: { slug: "github-actions" }, check_suite: { id: 501 } },
-                  { id: 31, name: "notify-slack", status: "completed", conclusion: "success", app: { slug: "github-actions" }, check_suite: { id: 502 } },
-                  { id: 21, name: "validate", status: "completed", conclusion: "success", app: { slug: "github-actions" }, check_suite: { id: 501 } },
-                  { id: 22, name: "test", status: "completed", conclusion: "success", app: { slug: "github-actions" }, check_suite: { id: 501 } },
-                ]
-              : [
-                  { id: 20, name: "test", status: "completed", conclusion: "success", app: { slug: "github-actions" }, check_suite: { id: 500 } },
-                  { id: 10, name: "test", status: "completed", conclusion: "failure", app: { slug: "github-actions" }, check_suite: { id: 500 } },
-                  { id: 21, name: "validate", status: "completed", conclusion: "success", app: { slug: "github-actions" }, check_suite: { id: 503 } },
-                ],
-          } };
+          const runs = checkScenario === "cross-event-fail" ? [mkRun(30, "notify-slack", "failure", 501), mkRun(31, "notify-slack", "success", 502), mkRun(21, "validate", "success", 504), mkRun(20, "test", "success", 500)] : [mkRun(10, "test", "failure", 500), mkRun(20, "test", "success", 500), ...(checkScenario === "matrix-fail" ? [mkRun(22, "test", "failure", 500)] : []), mkRun(19, "validate", "cancelled", 503), mkRun(21, "validate", "success", 504)];
+          return { ok: true, status: 200, data: { check_runs: runs } };
         }
         if (path.endsWith(`/commits/${SHA_A}/status`)) return { ok: true, status: 200, data: { statuses: [] } };
         if (path === "/repos/eggysh/gitops") return { ok: true, status: 200, data: { node_id: "R_gitops" } };
@@ -1539,17 +1505,16 @@ describe("action/main.mjs and action/post.mjs unit tests", () => {
         if (path.endsWith(`/git/commits/${SHA_A}`)) return { ok: true, status: 200, data: { tree: { sha: SHA_C } } };
         return { ok: true, status: 200, data: [] };
       },
-      async graphql(_q, vars = {}) {
-        if (vars.refName === "refs/heads/dev") mergedSyncDev = true;
-        return { ok: true, status: 200, data: { updateRefs: { clientMutationId: null } } };
-      },
+      async graphql(_q, vars = {}) { if (vars.refName === "refs/heads/dev") mergedSyncDev = true; return { ok: true, status: 200, data: { updateRefs: { clientMutationId: null } } }; },
       async upsertBotComment() { return { id: 1 }; },
     });
     const mergeEvent = { action: "created", issue: { number: 91, pull_request: {} }, comment: { body: "/sync-dev", author_association: "OWNER", user: { login: "mnrendra" } } };
     const mergeCfg = gitopsMod.resolveRepoEggyConfig(JSON.stringify({ mainBranch: "main", devBranch: "dev", requiredChecks: ["validate", "test"] }));
     await handlersMod.runPrMergeMode(makeMergeGh(), mergeEvent, mergeCfg);
     assert.equal(mergedSyncDev, true);
-    crossWorkflowFailure = true;
+    checkScenario = "matrix-fail";
+    await assert.rejects(() => handlersMod.runPrMergeMode(makeMergeGh(), mergeEvent, mergeCfg), /test/);
+    checkScenario = "cross-event-fail";
     await assert.rejects(() => handlersMod.runPrMergeMode(makeMergeGh(), mergeEvent, mergeCfg), /notify-slack/);
   });
 });
