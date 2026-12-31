@@ -330,8 +330,9 @@ describe("action/github.mjs unit tests", () => {
           res.writeHead(200);
           res.end(
             JSON.stringify([
-              { id: 10, user: { type: "User" }, body: "<!-- eggy-gitops:pr-guard -->\nspoof" },
-              { id: 20, user: { type: "Bot" }, body: "<!-- eggy-gitops:pr-guard -->\ntrusted" },
+              { id: 10, user: { type: "User", login: "attacker" }, body: "<!-- eggy-gitops:pr-guard -->\nspoof" },
+              { id: 15, user: { type: "Bot", login: "" }, body: "<!-- eggy-gitops:pr-guard -->\nempty-bot-login" },
+              { id: 20, user: { type: "Bot", login: "github-actions[bot]" }, body: "<!-- eggy-gitops:pr-guard -->\ntrusted" },
             ])
           );
           return;
@@ -364,6 +365,15 @@ describe("action/github.mjs unit tests", () => {
         assert.equal(gql.ok, true);
         const upserted = await gh.upsertBotComment(3, "<!-- eggy-gitops:pr-guard -->", "Updated");
         assert.equal(upserted.id, 20);
+        const filteredMatch = await gh.findCommentWithMarker(3, "<!-- eggy-gitops:pr-guard -->", {
+          authorLogin: "github-actions",
+          bodyMustInclude: "trusted",
+        });
+        assert.equal(filteredMatch?.id, 20);
+        const excludedMatch = await gh.findCommentWithMarker(3, "<!-- eggy-gitops:pr-guard -->", {
+          excludeAuthorLogins: ["github-actions[bot]"],
+        });
+        assert.equal(excludedMatch, null);
         await assert.rejects(() => gh.rest("//evil.example"), /Invalid GitHub API path/);
       }
     );
@@ -414,9 +424,16 @@ describe("action/gitops.mjs unit tests", () => {
         hotfixBranch: "hotfix/v*",
         dependabotMode: "branch-pool",
         accountType: "organization",
+        botReviewer: "greptile",
+        reviewer: { provider: "greptile" },
+        merger: { provider: "mergify" },
       })
     );
     assert.equal(cfg.dependabotPoolBranch, "chore/dependabot");
+    assert.equal(cfg.botReviewer, "greptile");
+    assert.equal(cfg.reviewerProvider, "greptile");
+    assert.equal(cfg.autoMerge, false);
+    assert.equal(gitopsMod.REVIEWER_PROVIDERS.includes("greptile"), true);
     assert.equal(gitopsMod.resolveDependabotTargetBranch(cfg), "chore/dependabot");
     const clamped = gitopsMod.clampPreReleaseDevGitopsConfig(cfg);
     assert.equal(clamped.branchAuthorAssociations.has("OWNER"), true);
@@ -1410,5 +1427,119 @@ describe("action/main.mjs and action/post.mjs unit tests", () => {
     assert.equal(blockedRes.status, "blocked");
     assert.match(blockedRes.reason, /required_signatures/);
     assert.equal(refPatched, false, "must fail closed before mutating any branch ref");
+
+    // [S-08.1] Queue unlock skips Draft `chore/sync-main-*` PR and unlocks next Ready work PR
+    const unlockedCheckShas = [];
+    const queueCfg = gitopsMod.resolveRepoEggyConfig(JSON.stringify({ mainBranch: "main", devBranch: "dev" }));
+    const readyPr12 = {
+      number: 12, state: "open", draft: false, title: "fix: ready queued work",
+      body: "issues:\n- fix: ready queued work (#12)", user: { login: "mnrendra", type: "User" },
+      head: { ref: "fix/ready-queued-work", sha: SHA_B, repo: { full_name: "eggysh/gitops", fork: false } },
+      base: { ref: "dev", repo: { full_name: "eggysh/gitops" } },
+    };
+    const draftSync11 = {
+      number: 11, state: "open", draft: true, title: "chore: sync main v0.5.7",
+      head: { ref: "chore/sync-main-v0-5-7", sha: SHA_A, repo: { full_name: "eggysh/gitops", fork: false } },
+      base: { ref: "dev", repo: { full_name: "eggysh/gitops" } },
+    };
+    await handlersMod.runPrCloseMode(
+      {
+        repository: "eggysh/gitops", owner: "eggysh",
+        async rest(path, init = {}) {
+          if (path.includes("/pulls?state=open&base=dev&sort=created")) return { ok: true, status: 200, data: [draftSync11, readyPr12] };
+          if (path === "/repos/eggysh/gitops/pulls/12") return { ok: true, status: 200, data: readyPr12 };
+          if (path === "/repos/eggysh/gitops/issues/12") return { ok: true, status: 200, data: { number: 12, title: "fix: ready queued work", state: "open", author_association: "OWNER" } };
+          if (path === "/repos/eggysh/gitops/pulls/12/commits?per_page=100") return { ok: true, status: 200, data: [{ sha: SHA_B, commit: { message: "fix: ready queued work" } }] };
+          if (path === "/repos/eggysh/gitops/check-runs" && init.method === "POST") { unlockedCheckShas.push(init.body?.head_sha); return { ok: true, status: 201, data: {} }; }
+          return { ok: true, status: 200, data: [] };
+        },
+        async findCommentWithMarker() { return null; },
+        async upsertBotComment() { return { id: 1 }; },
+      },
+      { pull_request: { number: 10, merged: false, user: { login: "mnrendra", type: "User" }, head: { ref: "fix/closed-pr", repo: { full_name: "eggysh/gitops" } }, base: { ref: "dev", repo: { full_name: "eggysh/gitops" } } } },
+      queueCfg
+    );
+    assert.deepEqual(unlockedCheckShas, [SHA_B]);
+
+    // [S-08.3] Restores sync head via CAS if dev CAS fails
+    const casCalls = [];
+    let devReads = 0;
+    const casFailRes = await handlersMod.promoteSyncBranchLinearlyOntoDev({
+      gh: {
+        repository: "eggysh/gitops",
+        async rest(path, init = {}) {
+          const method = (init.method || "GET").toUpperCase();
+          if (path === "/repos/eggysh/gitops") return { ok: true, status: 200, data: { node_id: "R_gitops" } };
+          if (method === "GET" && path.endsWith("/git/ref/heads/main")) return { ok: true, status: 200, data: { object: { sha: SHA_A } } };
+          if (method === "GET" && path.endsWith("/git/ref/heads/dev")) { devReads += 1; return { ok: true, status: 200, data: { object: { sha: SHA_B } } }; }
+          if (method === "GET" && path.includes(`/compare/${SHA_A}...${SHA_B}`)) {
+            return { ok: true, status: 200, data: { behind_by: 0, ahead_by: 1, commits: [{ sha: SHA_B, parents: [{ sha: SHA_A }], commit: { message: "fix: sync (#9)", tree: { sha: SHA_C } } }] } };
+          }
+          if (method === "GET" && path.endsWith(`/git/commits/${SHA_A}`)) return { ok: true, status: 200, data: { tree: { sha: "d".repeat(40) } } };
+          if (method === "POST" && path.endsWith("/git/commits")) return { ok: true, status: 201, data: { sha: SHA_C, verification: { verified: true } } };
+          if (method === "GET" && path.endsWith("/pulls/90")) return { ok: true, status: 200, data: { head: { sha: SHA_C } } };
+          return { ok: true, status: 200, data: [] };
+        },
+        async graphql(_q, vars = {}) {
+          casCalls.push(vars);
+          if (vars.refName === "refs/heads/dev") return { ok: false, status: 200, data: null, errors: [{ message: "CAS mismatch on dev" }] };
+          return { ok: true, status: 200, data: { updateRefs: { clientMutationId: null } } };
+        },
+        async upsertBotComment() { return { id: 1 }; },
+      },
+      config: queueCfg, prNumber: 90, prBody: "issues:\n- chore: sync main v0.5.7 (#89)", headRef: "chore/sync-main-v0-5-7", headSha: SHA_B, pollDelayMs: 0,
+    });
+    assert.equal(casFailRes.status, "skipped");
+    assert.ok(devReads >= 3);
+    assert.equal(casCalls.length, 3);
+    assert.equal(casCalls[2].refName, "refs/heads/chore/sync-main-v0-5-7");
+    assert.equal(casCalls[2].beforeOid, SHA_C);
+    assert.equal(casCalls[2].afterOid, SHA_B);
+
+    // [S-08.2] Retried check-run (older failure id=10, newer success id=20) passes verifyReleaseHeadChecks in runPrMergeMode
+    let mergedSyncDev = false;
+    await handlersMod.runPrMergeMode(
+      {
+        repository: "eggysh/gitops",
+        async rest(path) {
+          if (path.includes("/collaborators/mnrendra/permission")) return { ok: true, status: 200, data: { permission: "admin" } };
+          if (path === "/repos/eggysh/gitops/pulls/91") {
+            return {
+              ok: true, status: 200, data: {
+                number: 91, state: "open", draft: false, title: "chore: sync main v0.5.7", body: "issues:\n- chore: sync main v0.5.7 (#89)",
+                head: { ref: "chore/sync-main-v0-5-7", sha: SHA_A, repo: { full_name: "eggysh/gitops", fork: false } },
+                base: { ref: "dev", repo: { full_name: "eggysh/gitops" } },
+              },
+            };
+          }
+          if (path.endsWith(`/commits/${SHA_A}/check-runs?per_page=100&page=1`)) {
+            return {
+              ok: true, status: 200, data: {
+                check_runs: [
+                  { id: 20, name: "test", status: "completed", conclusion: "success", app: { slug: "github-actions" } },
+                  { id: 10, name: "test", status: "completed", conclusion: "failure", app: { slug: "github-actions" } },
+                  { id: 21, name: "validate", status: "completed", conclusion: "success", app: { slug: "github-actions" } },
+                ],
+              },
+            };
+          }
+          if (path.endsWith(`/commits/${SHA_A}/status`)) return { ok: true, status: 200, data: { statuses: [] } };
+          if (path === "/repos/eggysh/gitops") return { ok: true, status: 200, data: { node_id: "R_gitops" } };
+          if (path.endsWith("/git/ref/heads/main")) return { ok: true, status: 200, data: { object: { sha: SHA_A } } };
+          if (path.endsWith("/git/ref/heads/dev")) return { ok: true, status: 200, data: { object: { sha: SHA_B } } };
+          if (path.includes(`/compare/${SHA_A}...${SHA_A}`)) return { ok: true, status: 200, data: { behind_by: 0, ahead_by: 0, commits: [] } };
+          if (path.endsWith(`/git/commits/${SHA_A}`)) return { ok: true, status: 200, data: { tree: { sha: SHA_C } } };
+          return { ok: true, status: 200, data: [] };
+        },
+        async graphql(_q, vars = {}) {
+          if (vars.refName === "refs/heads/dev") mergedSyncDev = true;
+          return { ok: true, status: 200, data: { updateRefs: { clientMutationId: null } } };
+        },
+        async upsertBotComment() { return { id: 1 }; },
+      },
+      { action: "created", issue: { number: 91, pull_request: {} }, comment: { body: "/sync-dev", author_association: "OWNER", user: { login: "mnrendra" } } },
+      gitopsMod.resolveRepoEggyConfig(JSON.stringify({ mainBranch: "main", devBranch: "dev", requiredChecks: ["validate", "test"] }))
+    );
+    assert.equal(mergedSyncDev, true);
   });
 });

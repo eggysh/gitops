@@ -2181,6 +2181,7 @@ async function revalidateNextQueuedPrInAction(gh, config, baseBranch, closedPrNu
         item.number !== closedPrNumber &&
         isOpenPrItemSameRepo(item, gh.repository) &&
         !(Boolean(item.draft) && String(item.head?.ref || "") === config.mainBranch) &&
+        !(Boolean(item.draft) && isSystemMainToDevSyncBranch(String(item.head?.ref || ""), config.mainBranch)) &&
         !(Boolean(item.draft) && isOpenPrItemTrustedBot(item, baseRule, gh.repository))
     )
     .sort((a, b) => {
@@ -2581,6 +2582,24 @@ export async function runPrCloseMode(gh, event, config = null) {
   await unlockNextIfNeeded();
 }
 
+function checkRunConservativeRank(run) {
+  const st = String(run?.status ?? "").toLowerCase();
+  const conc = String(run?.conclusion ?? "").toLowerCase();
+  if (st && st !== "completed") return 3;
+  if (["failure", "action_required", "timed_out", "cancelled", "startup_failure"].includes(conc)) return 2;
+  return ["success", "neutral", "skipped"].includes(conc) ? 1 : 0;
+}
+
+function shouldReplaceDedupedCheckRun(prev, next) {
+  const prevTs = Date.parse(String(prev?.started_at ?? prev?.completed_at ?? ""));
+  const nextTs = Date.parse(String(next?.started_at ?? next?.completed_at ?? ""));
+  if (Number.isFinite(prevTs) && Number.isFinite(nextTs) && prevTs !== nextTs) return nextTs > prevTs;
+  const prevId = typeof prev?.id === "number" ? prev.id : typeof prev?.id === "string" && /^\d+$/.test(prev.id) ? Number(prev.id) : NaN;
+  const nextId = typeof next?.id === "number" ? next.id : typeof next?.id === "string" && /^\d+$/.test(next.id) ? Number(next.id) : NaN;
+  if (Number.isFinite(prevId) && Number.isFinite(nextId) && prevId !== nextId) return nextId > prevId;
+  return checkRunConservativeRank(next) >= checkRunConservativeRank(prev);
+}
+
 async function verifyReleaseHeadChecks(gh, prNumber, headSha, requiredChecks = []) {
   const allCheckRuns = [];
   for (let page = 1; page <= 10; page += 1) {
@@ -2603,12 +2622,23 @@ async function verifyReleaseHeadChecks(gh, prNumber, headSha, requiredChecks = [
     );
   }
 
+  const dedupedCheckRuns = new Map();
+  for (const run of allCheckRuns) {
+    const name = String(run?.name || "check").trim() || "check";
+    if (name === "merge-release") continue;
+    const appKey = String(run?.app?.slug ?? run?.app?.id ?? "").trim().toLowerCase();
+    const key = `${appKey}:${name.toLowerCase()}`;
+    const prev = dedupedCheckRuns.get(key);
+    if (!prev || shouldReplaceDedupedCheckRun(prev, run)) {
+      dedupedCheckRuns.set(key, run);
+    }
+  }
+
   const failingOrPendingNames = [];
   const passingNames = new Set();
 
-  for (const run of allCheckRuns) {
-    const name = String(run?.name || "check");
-    if (name === "merge-release") continue;
+  for (const run of dedupedCheckRuns.values()) {
+    const name = String(run?.name || "check").trim() || "check";
     const conclusion = String(run?.conclusion || "");
     if (run?.status !== "completed" || !["success", "skipped", "neutral"].includes(conclusion)) {
       failingOrPendingNames.push(name);
@@ -3856,6 +3886,13 @@ export async function promoteSyncBranchLinearlyOntoDev({
     }
   }
 
+  const expectedDevSha = liveDevSha || initialDevSha;
+  const casDevBeforeHead = await readDevSha();
+  if (!casDevBeforeHead || casDevBeforeHead !== expectedDevSha) {
+    return { status: "skipped", reason: `Concurrent update detected on '${config.devBranch}' during CAS check.` };
+  }
+
+  let syncHeadMutated = false;
   if (
     isSystemMainToDevSyncBranch(headRef, config.mainBranch) &&
     replayedCount > 0 &&
@@ -3875,6 +3912,7 @@ export async function promoteSyncBranchLinearlyOntoDev({
     if (!syncHeadUpdated) {
       return { status: "skipped", reason: `Concurrent update detected on '${headRef}' during promotion.` };
     }
+    syncHeadMutated = true;
     for (let p = 0; p < 3; p += 1) {
       const prCheck = await gh.rest(`${repoBase}/pulls/${prNumber}`);
       if (prCheck.ok && String(prCheck.data?.head?.sha ?? "").trim() === verifiedSyncTipSha) break;
@@ -3882,9 +3920,24 @@ export async function promoteSyncBranchLinearlyOntoDev({
     }
   }
 
-  const expectedDevSha = liveDevSha || initialDevSha;
+  const restoreMutatedSyncHead = async () => {
+    if (!syncHeadMutated) return true;
+    return patchBranchRefDirect({
+      repoBase,
+      owner: rawOwner,
+      repo: rawRepo,
+      rest: gh.rest,
+      graphql: gh.graphql,
+      targetBranch: headRef,
+      nextSha: headSha,
+      expectedOldSha: verifiedSyncTipSha,
+      force: true,
+    }).catch(() => false);
+  };
+
   const casDevNow = await readDevSha();
   if (!casDevNow || casDevNow !== expectedDevSha) {
+    await restoreMutatedSyncHead();
     return { status: "skipped", reason: `Concurrent update detected on '${config.devBranch}' during CAS check.` };
   }
 
@@ -3900,6 +3953,7 @@ export async function promoteSyncBranchLinearlyOntoDev({
     force: true,
   });
   if (!devUpdated) {
+    await restoreMutatedSyncHead();
     return { status: "skipped", reason: `Failed to update '${config.devBranch}' ref to ${finalDevSha.slice(0, 7)}.` };
   }
 

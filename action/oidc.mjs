@@ -3,6 +3,7 @@
  * @author Muhammad Rendra <https://github.com/mnrendra>
  * @license MIT
  */
+// @eggy-ssot-synced: @eggysh/core
 import {
   ActionRuntimeError,
   isDisallowedNonLoopbackHost,

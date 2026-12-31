@@ -3,6 +3,7 @@
  * @author Muhammad Rendra <https://github.com/mnrendra>
  * @license MIT
  */
+// @eggy-ssot-synced: @eggysh/core
 import { appendFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { pushSignedAnnotatedTagViaSmartHttp } from "./cloud-tag-signer.mjs";
@@ -437,12 +438,42 @@ export function extractLeadingBotMarkers(body) {
   return markers;
 }
 
-function isTrustedBotComment(comment, marker) {
+function normalizeBotLogin(raw) {
+  return typeof raw === "string" ? raw.trim().toLowerCase().replace(/\[bot\]$/, "") : "";
+}
+
+function isTrustedBotComment(comment, marker, options = undefined) {
   if (comment?.user?.type !== "Bot" || typeof comment?.body !== "string") {
     return false;
   }
   const markers = extractLeadingBotMarkers(comment.body);
-  return markers.some((m) => (marker.endsWith("-->") ? m === marker : m.startsWith(marker)));
+  const hasMarker = markers.some((m) =>
+    marker.endsWith("-->") ? m === marker : m.startsWith(marker)
+  );
+  if (!hasMarker) return false;
+
+  const actualLogin = normalizeBotLogin(comment.user?.login);
+  if (!actualLogin) return false;
+  if (options?.authorLogin?.trim()) {
+    const expectedLogin = normalizeBotLogin(options.authorLogin);
+    if (!expectedLogin || actualLogin !== expectedLogin) return false;
+  }
+  if (options?.authorLoginMustInclude?.trim()) {
+    const requiredToken = normalizeBotLogin(options.authorLoginMustInclude);
+    if (!requiredToken || !actualLogin.includes(requiredToken)) return false;
+  }
+  if (options?.excludeAuthorLogins?.length) {
+    const excluded = options.excludeAuthorLogins.some(
+      (entry) => normalizeBotLogin(entry) === actualLogin
+    );
+    if (excluded) return false;
+  }
+  if (options?.bodyMustInclude?.trim()) {
+    if (!comment.body.toLowerCase().includes(options.bodyMustInclude.trim().toLowerCase())) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function createGitHubClient({
@@ -566,12 +597,12 @@ export function createGitHubClient({
     return tags;
   }
 
-  async function findCommentWithMarker(issueNumber, marker) {
+  async function findCommentWithMarker(issueNumber, marker, findOptions = undefined) {
     for (let page = 1; page <= MAX_COMMENT_PAGES; page += 1) {
       const pageSuffix = page === 1 ? "" : `&page=${page}`;
       const res = await rest(`/repos/${repository}/issues/${issueNumber}/comments?per_page=100${pageSuffix}`);
       if (!res.ok || !Array.isArray(res.data)) return null;
-      const found = res.data.find((c) => isTrustedBotComment(c, marker));
+      const found = res.data.find((c) => isTrustedBotComment(c, marker, findOptions));
       if (found) return found;
       if (res.data.length < 100) break;
     }

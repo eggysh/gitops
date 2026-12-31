@@ -3,6 +3,7 @@
  * @author Muhammad Rendra <https://github.com/mnrendra>
  * @license MIT
  */
+// @eggy-ssot-synced: @eggysh/core
 /**
  * Pure, zero-dependency GitOps validation, configurable branch topology matrix,
  * trusted GitHub Bot rules, SemVer 2.0, and Conventional Commits changelog generator.
@@ -960,6 +961,8 @@ export function parseAuthorAssociations(raw) {
   return new Set(valid);
 }
 
+export const REVIEWER_PROVIDERS = ["coderabbit", "greptile", "cursor", "copilot", "gemini", "claude", "none"];
+
 const MAX_EGGY_CONFIG_BYTES = 16_384;
 const UTF8_ENCODER = new TextEncoder();
 const TRUSTED_PRE_RELEASE_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
@@ -973,6 +976,11 @@ const TRUSTED_PRE_RELEASE_BOTS = new Set([
   "renovate[bot]",
   "step-security-bot[bot]",
   "coderabbitai[bot]",
+  "greptile-apps[bot]",
+  "cursor[bot]",
+  "copilot-pull-request-reviewer[bot]",
+  "gemini-code-assist[bot]",
+  "claude[bot]",
   "codecov[bot]",
   "mergify[bot]",
   "github-actions[bot]",
@@ -1131,6 +1139,11 @@ export function resolveRepoEggyConfig(rawJson) {
           .filter(Boolean)
       : [];
 
+  const botReviewer = typeof parsed.botReviewer === "string" && parsed.botReviewer.trim() ? parsed.botReviewer.trim() : undefined;
+  const revRaw = parsed.reviewer && typeof parsed.reviewer === "object" && !Array.isArray(parsed.reviewer) ? parsed.reviewer.provider : undefined;
+  const reviewerProvider = typeof revRaw === "string" && REVIEWER_PROVIDERS.includes(revRaw.trim().toLowerCase()) ? revRaw.trim().toLowerCase() : undefined;
+  const mergerProv = parsed.merger && typeof parsed.merger === "object" && !Array.isArray(parsed.merger) ? parsed.merger.provider : undefined;
+  const autoMerge = typeof parsed.autoMerge === "boolean" ? parsed.autoMerge : mergerProv === "none" || mergerProv === "mergify" ? false : true;
   const accountType =
     parsed.accountType === "organization"
       ? "organization"
@@ -1163,7 +1176,10 @@ export function resolveRepoEggyConfig(rawJson) {
     syncFloatingTags: parsed.syncFloatingTags !== false,
     branchAuthorAssociations: parseAuthorAssociations(parsed.branchAuthorAssociations),
     requiredChecks,
+    autoMerge,
     dependabotMode,
+    ...(botReviewer ? { botReviewer } : {}),
+    ...(reviewerProvider ? { reviewerProvider } : {}),
     ...(dependabotPromote ? { dependabotPromote } : {}),
     ...(accountType ? { accountType } : {}),
     ...(gitopsMode ? { gitopsMode } : {}),
