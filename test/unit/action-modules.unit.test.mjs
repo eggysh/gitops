@@ -1512,23 +1512,24 @@ describe("action/main.mjs and action/post.mjs unit tests", () => {
             },
           };
         }
+        if (path.includes(`/actions/runs?head_sha=${SHA_A}`)) {
+          return { ok: true, status: 200, data: { workflow_runs: [{ id: 1, workflow_id: 77, event: "pull_request", check_suite_id: 501 }, { id: 2, workflow_id: 77, event: "push", check_suite_id: 502 }, { id: 3, workflow_id: 77, event: "pull_request", check_suite_id: 500 }] } };
+        }
         if (path.endsWith(`/commits/${SHA_A}/check-runs?per_page=100&page=1`)) {
-          return {
-            ok: true, status: 200, data: {
-              check_runs: crossWorkflowFailure
-                ? [
-                    { id: 30, name: "notify-slack", status: "completed", conclusion: "failure", app: { slug: "github-actions" }, check_suite: { id: 501 } },
-                    { id: 31, name: "notify-slack", status: "completed", conclusion: "success", app: { slug: "github-actions" }, check_suite: { id: 502 } },
-                    { id: 21, name: "validate", status: "completed", conclusion: "success", app: { slug: "github-actions" }, check_suite: { id: 501 } },
-                    { id: 22, name: "test", status: "completed", conclusion: "success", app: { slug: "github-actions" }, check_suite: { id: 501 } },
-                  ]
-                : [
-                    { id: 20, name: "test", status: "completed", conclusion: "success", app: { slug: "github-actions" }, check_suite: { id: 500 } },
-                    { id: 10, name: "test", status: "completed", conclusion: "failure", app: { slug: "github-actions" }, check_suite: { id: 500 } },
-                    { id: 21, name: "validate", status: "completed", conclusion: "success", app: { slug: "github-actions" }, check_suite: { id: 503 } },
-                  ],
-            },
-          };
+          return { ok: true, status: 200, data: {
+            check_runs: crossWorkflowFailure
+              ? [
+                  { id: 30, name: "notify-slack", status: "completed", conclusion: "failure", app: { slug: "github-actions" }, check_suite: { id: 501 } },
+                  { id: 31, name: "notify-slack", status: "completed", conclusion: "success", app: { slug: "github-actions" }, check_suite: { id: 502 } },
+                  { id: 21, name: "validate", status: "completed", conclusion: "success", app: { slug: "github-actions" }, check_suite: { id: 501 } },
+                  { id: 22, name: "test", status: "completed", conclusion: "success", app: { slug: "github-actions" }, check_suite: { id: 501 } },
+                ]
+              : [
+                  { id: 20, name: "test", status: "completed", conclusion: "success", app: { slug: "github-actions" }, check_suite: { id: 500 } },
+                  { id: 10, name: "test", status: "completed", conclusion: "failure", app: { slug: "github-actions" }, check_suite: { id: 500 } },
+                  { id: 21, name: "validate", status: "completed", conclusion: "success", app: { slug: "github-actions" }, check_suite: { id: 503 } },
+                ],
+          } };
         }
         if (path.endsWith(`/commits/${SHA_A}/status`)) return { ok: true, status: 200, data: { statuses: [] } };
         if (path === "/repos/eggysh/gitops") return { ok: true, status: 200, data: { node_id: "R_gitops" } };

@@ -2630,8 +2630,9 @@ async function verifyReleaseHeadChecks(gh, prNumber, headSha, requiredChecks = [
         `/repos/${gh.repository}/actions/runs?head_sha=${encodeURIComponent(headSha)}&per_page=100`
       );
       for (const wr of Array.isArray(wfRes?.data?.workflow_runs) ? wfRes.data.workflow_runs : []) {
-        const wfId = String(wr?.workflow_id ?? wr?.path ?? "").trim();
-        if (!wfId) continue;
+        const baseWfId = String(wr?.workflow_id ?? wr?.path ?? "").trim();
+        if (!baseWfId) continue;
+        const wfId = `${baseWfId}@${String(wr?.event ?? "").trim()}`;
         if (wr?.id !== undefined && wr?.id !== null) workflowByRunId.set(String(wr.id), wfId);
         if (wr?.check_suite_id !== undefined && wr?.check_suite_id !== null) {
           const sKey = String(wr.check_suite_id);
