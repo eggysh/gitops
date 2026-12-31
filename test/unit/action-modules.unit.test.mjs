@@ -1496,50 +1496,59 @@ describe("action/main.mjs and action/post.mjs unit tests", () => {
     assert.equal(casCalls[2].beforeOid, SHA_C);
     assert.equal(casCalls[2].afterOid, SHA_B);
 
-    // [S-08.2] Retried check-run (older failure id=10, newer success id=20) passes verifyReleaseHeadChecks in runPrMergeMode
+    // [S-08.2] Same-workflow retried check-run collapses, while cross-workflow same-name failure still blocks
     let mergedSyncDev = false;
-    await handlersMod.runPrMergeMode(
-      {
-        repository: "eggysh/gitops",
-        async rest(path) {
-          if (path.includes("/collaborators/mnrendra/permission")) return { ok: true, status: 200, data: { permission: "admin" } };
-          if (path === "/repos/eggysh/gitops/pulls/91") {
-            return {
-              ok: true, status: 200, data: {
-                number: 91, state: "open", draft: false, title: "chore: sync main v0.5.7", body: "issues:\n- chore: sync main v0.5.7 (#89)",
-                head: { ref: "chore/sync-main-v0-5-7", sha: SHA_A, repo: { full_name: "eggysh/gitops", fork: false } },
-                base: { ref: "dev", repo: { full_name: "eggysh/gitops" } },
-              },
-            };
-          }
-          if (path.endsWith(`/commits/${SHA_A}/check-runs?per_page=100&page=1`)) {
-            return {
-              ok: true, status: 200, data: {
-                check_runs: [
-                  { id: 20, name: "test", status: "completed", conclusion: "success", app: { slug: "github-actions" } },
-                  { id: 10, name: "test", status: "completed", conclusion: "failure", app: { slug: "github-actions" } },
-                  { id: 21, name: "validate", status: "completed", conclusion: "success", app: { slug: "github-actions" } },
-                ],
-              },
-            };
-          }
-          if (path.endsWith(`/commits/${SHA_A}/status`)) return { ok: true, status: 200, data: { statuses: [] } };
-          if (path === "/repos/eggysh/gitops") return { ok: true, status: 200, data: { node_id: "R_gitops" } };
-          if (path.endsWith("/git/ref/heads/main")) return { ok: true, status: 200, data: { object: { sha: SHA_A } } };
-          if (path.endsWith("/git/ref/heads/dev")) return { ok: true, status: 200, data: { object: { sha: SHA_B } } };
-          if (path.includes(`/compare/${SHA_A}...${SHA_A}`)) return { ok: true, status: 200, data: { behind_by: 0, ahead_by: 0, commits: [] } };
-          if (path.endsWith(`/git/commits/${SHA_A}`)) return { ok: true, status: 200, data: { tree: { sha: SHA_C } } };
-          return { ok: true, status: 200, data: [] };
-        },
-        async graphql(_q, vars = {}) {
-          if (vars.refName === "refs/heads/dev") mergedSyncDev = true;
-          return { ok: true, status: 200, data: { updateRefs: { clientMutationId: null } } };
-        },
-        async upsertBotComment() { return { id: 1 }; },
+    let crossWorkflowFailure = false;
+    const makeMergeGh = () => ({
+      repository: "eggysh/gitops",
+      async rest(path) {
+        if (path.includes("/collaborators/mnrendra/permission")) return { ok: true, status: 200, data: { permission: "admin" } };
+        if (path === "/repos/eggysh/gitops/pulls/91") {
+          return {
+            ok: true, status: 200, data: {
+              number: 91, state: "open", draft: false, title: "chore: sync main v0.5.7", body: "issues:\n- chore: sync main v0.5.7 (#89)",
+              head: { ref: "chore/sync-main-v0-5-7", sha: SHA_A, repo: { full_name: "eggysh/gitops", fork: false } },
+              base: { ref: "dev", repo: { full_name: "eggysh/gitops" } },
+            },
+          };
+        }
+        if (path.endsWith(`/commits/${SHA_A}/check-runs?per_page=100&page=1`)) {
+          return {
+            ok: true, status: 200, data: {
+              check_runs: crossWorkflowFailure
+                ? [
+                    { id: 30, name: "notify-slack", status: "completed", conclusion: "failure", app: { slug: "github-actions" }, check_suite: { id: 501 } },
+                    { id: 31, name: "notify-slack", status: "completed", conclusion: "success", app: { slug: "github-actions" }, check_suite: { id: 502 } },
+                    { id: 21, name: "validate", status: "completed", conclusion: "success", app: { slug: "github-actions" }, check_suite: { id: 501 } },
+                    { id: 22, name: "test", status: "completed", conclusion: "success", app: { slug: "github-actions" }, check_suite: { id: 501 } },
+                  ]
+                : [
+                    { id: 20, name: "test", status: "completed", conclusion: "success", app: { slug: "github-actions" }, check_suite: { id: 500 } },
+                    { id: 10, name: "test", status: "completed", conclusion: "failure", app: { slug: "github-actions" }, check_suite: { id: 500 } },
+                    { id: 21, name: "validate", status: "completed", conclusion: "success", app: { slug: "github-actions" }, check_suite: { id: 503 } },
+                  ],
+            },
+          };
+        }
+        if (path.endsWith(`/commits/${SHA_A}/status`)) return { ok: true, status: 200, data: { statuses: [] } };
+        if (path === "/repos/eggysh/gitops") return { ok: true, status: 200, data: { node_id: "R_gitops" } };
+        if (path.endsWith("/git/ref/heads/main")) return { ok: true, status: 200, data: { object: { sha: SHA_A } } };
+        if (path.endsWith("/git/ref/heads/dev")) return { ok: true, status: 200, data: { object: { sha: SHA_B } } };
+        if (path.includes(`/compare/${SHA_A}...${SHA_A}`)) return { ok: true, status: 200, data: { behind_by: 0, ahead_by: 0, commits: [] } };
+        if (path.endsWith(`/git/commits/${SHA_A}`)) return { ok: true, status: 200, data: { tree: { sha: SHA_C } } };
+        return { ok: true, status: 200, data: [] };
       },
-      { action: "created", issue: { number: 91, pull_request: {} }, comment: { body: "/sync-dev", author_association: "OWNER", user: { login: "mnrendra" } } },
-      gitopsMod.resolveRepoEggyConfig(JSON.stringify({ mainBranch: "main", devBranch: "dev", requiredChecks: ["validate", "test"] }))
-    );
+      async graphql(_q, vars = {}) {
+        if (vars.refName === "refs/heads/dev") mergedSyncDev = true;
+        return { ok: true, status: 200, data: { updateRefs: { clientMutationId: null } } };
+      },
+      async upsertBotComment() { return { id: 1 }; },
+    });
+    const mergeEvent = { action: "created", issue: { number: 91, pull_request: {} }, comment: { body: "/sync-dev", author_association: "OWNER", user: { login: "mnrendra" } } };
+    const mergeCfg = gitopsMod.resolveRepoEggyConfig(JSON.stringify({ mainBranch: "main", devBranch: "dev", requiredChecks: ["validate", "test"] }));
+    await handlersMod.runPrMergeMode(makeMergeGh(), mergeEvent, mergeCfg);
     assert.equal(mergedSyncDev, true);
+    crossWorkflowFailure = true;
+    await assert.rejects(() => handlersMod.runPrMergeMode(makeMergeGh(), mergeEvent, mergeCfg), /notify-slack/);
   });
 });

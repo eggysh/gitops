@@ -2622,12 +2622,39 @@ async function verifyReleaseHeadChecks(gh, prNumber, headSha, requiredChecks = [
     );
   }
 
+  const workflowByRunId = new Map();
+  const workflowsBySuiteId = new Map();
+  if (allCheckRuns.length > 1) {
+    try {
+      const wfRes = await gh.rest(
+        `/repos/${gh.repository}/actions/runs?head_sha=${encodeURIComponent(headSha)}&per_page=100`
+      );
+      for (const wr of Array.isArray(wfRes?.data?.workflow_runs) ? wfRes.data.workflow_runs : []) {
+        const wfId = String(wr?.workflow_id ?? wr?.path ?? "").trim();
+        if (!wfId) continue;
+        if (wr?.id !== undefined && wr?.id !== null) workflowByRunId.set(String(wr.id), wfId);
+        if (wr?.check_suite_id !== undefined && wr?.check_suite_id !== null) {
+          const sKey = String(wr.check_suite_id);
+          if (!workflowsBySuiteId.has(sKey)) workflowsBySuiteId.set(sKey, new Set());
+          workflowsBySuiteId.get(sKey).add(wfId);
+        }
+      }
+    } catch { /* fall back to check_suite / action run identity */ }
+  }
+
   const dedupedCheckRuns = new Map();
-  for (const run of allCheckRuns) {
+  for (let idx = 0; idx < allCheckRuns.length; idx += 1) {
+    const run = allCheckRuns[idx];
     const name = String(run?.name || "check").trim() || "check";
     if (name === "merge-release") continue;
     const appKey = String(run?.app?.slug ?? run?.app?.id ?? "").trim().toLowerCase();
-    const key = `${appKey}:${name.toLowerCase()}`;
+    const runIdMatch = /\/actions\/runs\/(\d+)(?:\/|$)/.exec(String(run?.details_url ?? run?.html_url ?? ""));
+    const actionRunId = runIdMatch?.[1] || "";
+    const suiteId = run?.check_suite?.id !== undefined && run?.check_suite?.id !== null ? String(run.check_suite.id).trim() : "";
+    const suiteWfs = suiteId ? workflowsBySuiteId.get(suiteId) : null;
+    const wfId = (actionRunId && workflowByRunId.get(actionRunId)) || (suiteWfs?.size === 1 ? [...suiteWfs][0] : "");
+    const scopeKey = wfId ? `wf:${wfId}` : actionRunId ? `run:${actionRunId}` : suiteId ? `suite:${suiteId}` : `unscoped:${run?.id ?? idx}`;
+    const key = `${appKey}:${scopeKey}:${name.toLowerCase()}`;
     const prev = dedupedCheckRuns.get(key);
     if (!prev || shouldReplaceDedupedCheckRun(prev, run)) {
       dedupedCheckRuns.set(key, run);
