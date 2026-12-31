@@ -2621,6 +2621,7 @@ async function filterSupersededActionCheckRuns(gh, headSha, allCheckRuns) {
     };
 
     const observedRunIds = new Set(allCheckRuns.map(resolveRunId).filter(Boolean));
+    const collectedCheckIds = new Set(allCheckRuns.map((run) => (run?.id !== undefined && run?.id !== null ? String(run.id) : "")).filter(Boolean));
     const supersededRunIds = new Set();
     const latestJobIdsByRun = new Map();
 
@@ -2639,7 +2640,10 @@ async function filterSupersededActionCheckRuns(gh, headSha, allCheckRuns) {
         const jobsRes = await gh.rest(`/repos/${gh.repository}/actions/runs/${encodeURIComponent(latestId)}/jobs?filter=latest&per_page=100`);
         const jobs = jobsRes?.ok && Array.isArray(jobsRes.data?.jobs) ? jobsRes.data.jobs : null;
         if (jobs && jobs.length > 0 && Number(jobsRes.data?.total_count ?? jobs.length) <= jobs.length) {
-          latestJobIdsByRun.set(latestId, new Set(jobs.map((j) => (j?.id !== undefined && j?.id !== null ? String(j.id) : "")).filter(Boolean)));
+          const latestJobIds = new Set(jobs.map((j) => (j?.id !== undefined && j?.id !== null ? String(j.id) : "")).filter(Boolean));
+          if (latestJobIds.size === jobs.length && [...latestJobIds].every((id) => collectedCheckIds.has(id))) {
+            latestJobIdsByRun.set(latestId, latestJobIds);
+          }
         }
       }
     }
