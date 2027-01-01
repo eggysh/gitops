@@ -86,9 +86,9 @@ All inputs are optional and automatically inherit defaults from `.github/eggy.js
 | Output | Available In | Description |
 | :--- | :--- | :--- |
 | **`mode`** | All modes | Resolved execution mode that ran. |
-| **`token`** | `token` / OIDC enabled | Short-lived GitHub App installation access token when minted via OIDC (masked in logs). |
-| **`expires-at`** | `token` / OIDC enabled | ISO 8601 expiration timestamp of the OIDC-minted token. |
-| **`repository`** | `token` / OIDC enabled | Repository (`owner/repo`) the OIDC-minted token is scoped to. |
+| **`token`** | `token` | Short-lived GitHub App installation access token when minted in `token` mode (masked in logs). |
+| **`expires-at`** | `token` | ISO 8601 expiration timestamp of the OIDC-minted token. |
+| **`repository`** | `token` | Repository (`owner/repo`) the OIDC-minted token is scoped to. |
 | **`branch`** | `issue` | Branch name provisioned from `dev-branch`. |
 | **`version`** | `release`, `pr-merge` | Published SemVer version without the `v` prefix (e.g. `1.2.0`). |
 | **`tag`** | `release`, `pr-merge` | Published Git tag name (e.g. `v1.2.0`). |

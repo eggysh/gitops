@@ -24,9 +24,9 @@ resolve_expected_origin_sha() {
   git rev-parse --verify --quiet "refs/remotes/origin/$target_branch" 2>/dev/null || echo ""
 }
 
-while read -r old_val new_val ref_name; do
+printf '%s\n' "$tx_lines" | while IFS=' ' read -r old_val new_val ref_name; do
   [ -z "$ref_name" ] && continue
-  for locked in dev hotfix; do
+  for locked in main dev hotfix release; do
     if [ "$ref_name" = "refs/heads/$locked" ]; then
       case "$old_val" in
         ""|*[!0]*) ;;
@@ -46,8 +46,6 @@ while read -r old_val new_val ref_name; do
       fi
     fi
   done
-done <<EOF
-$tx_lines
-EOF
+done
 
 exit 0

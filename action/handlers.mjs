@@ -1673,7 +1673,7 @@ async function fetchPullRequestCommits(gh, prNumber) {
 async function verifyDependabotFastTrackSafety(
   gh,
   pr,
-  { title = "", body = "", allowMajorVersionBump = false } = {}
+  { title = "", body = "", allowMajorVersionBump = false, allowedBotLogins } = {}
 ) {
   const prNum = pr?.number;
   if (typeof prNum !== "number") {
@@ -1688,12 +1688,36 @@ async function verifyDependabotFastTrackSafety(
   ) {
     return { safeForAutoMerge: false, reasons: ["changed-files-unavailable-or-truncated"] };
   }
+  const commitsRes = await gh.rest(`/repos/${gh.repository}/pulls/${prNum}/commits?per_page=100`);
+  if (
+    !commitsRes.ok ||
+    !Array.isArray(commitsRes.data) ||
+    commitsRes.data.length === 0 ||
+    commitsRes.data.length >= 100
+  ) {
+    return { safeForAutoMerge: false, reasons: ["commits-unavailable-or-truncated"] };
+  }
+  const commitAuthors = commitsRes.data.map((c) => ({
+    login: typeof c?.author?.login === "string" ? c.author.login : "",
+    type: typeof c?.author?.type === "string" ? c.author.type : "",
+    ...(typeof c?.commit?.verification?.verified === "boolean"
+      ? { verified: c.commit.verification.verified }
+      : {}),
+  }));
+  const rawCommitMessages = commitsRes.data
+    .map((c) => (typeof c?.commit?.message === "string" ? c.commit.message.trim() : ""))
+    .filter(Boolean);
   const labels = Array.isArray(pr?.labels)
     ? pr.labels.map((l) => (typeof l === "string" ? l : String(l?.name ?? "")))
     : [];
   return evaluateDependabotPromoteSafetyGuard({
     changedFiles: filesRes.data,
-    commitMessages: [`${String(title ?? "").trim()}\n${String(body ?? "").trim()}`],
+    commitMessages: [
+      `${String(title ?? "").trim()}\n${String(body ?? "").trim()}`,
+      ...rawCommitMessages,
+    ],
+    commitAuthors,
+    ...(Array.isArray(allowedBotLogins) ? { allowedBotLogins } : {}),
     labels,
     policy: {
       blockOnWorkflowScriptChange: true,
@@ -1777,6 +1801,7 @@ export async function runPrValidateMode(gh, event, config) {
           body: effectivePrBody,
           allowMajorVersionBump:
             effectiveConfig.dependabotMode === "auto-merge" || isEggyFirstPartySecurityPr,
+          allowedBotLogins: resolveTargetBranchRule(matrix, effectiveBaseRef)?.allowedBots,
         });
         verifiedFastTrackSecurity = guard.safeForAutoMerge;
       }
@@ -1866,6 +1891,7 @@ export async function runPrValidateMode(gh, event, config) {
       body: effectivePrBody,
       allowMajorVersionBump:
         effectiveConfig.dependabotMode === "auto-merge" || isEggyFirstPartyTitle,
+      allowedBotLogins: targetRule?.allowedBots,
     });
     verifiedUnparkedBot = guard.safeForAutoMerge;
   }
