@@ -498,11 +498,44 @@ function splitCommitTitleAndBody(message) {
 export function evaluateDependabotPromoteSafetyGuard(input = {}) {
   const changedFiles = Array.isArray(input.changedFiles) ? input.changedFiles : [];
   const commitMessages = Array.isArray(input.commitMessages) ? input.commitMessages : [];
+  const commitAuthors = Array.isArray(input.commitAuthors) ? input.commitAuthors : [];
+  const rawAllowedBots = Array.isArray(input.allowedBotLogins)
+    ? input.allowedBotLogins
+    : DEFAULT_DEV_ALLOWED_BOTS;
+  const allowedBotLoginSet = new Set(
+    rawAllowedBots
+      .map((entry) => {
+        const str = String(entry ?? "").trim().toLowerCase();
+        const colonIdx = str.indexOf(":");
+        return colonIdx === -1 ? str : str.slice(0, colonIdx).trim();
+      })
+      .filter((login) => login.length > 0 && !login.endsWith("/"))
+  );
   const policy = {
     blockOnWorkflowScriptChange: input.policy?.blockOnWorkflowScriptChange !== false,
     autoMergeOnlyMinorPatch: input.policy?.autoMergeOnlyMinorPatch !== false,
   };
   const reasons = [];
+  for (const authorEntry of commitAuthors) {
+    const login =
+      typeof authorEntry === "string"
+        ? authorEntry.trim()
+        : typeof authorEntry?.login === "string"
+          ? authorEntry.login.trim()
+          : "";
+    const lowerLogin = login.toLowerCase();
+    const explicitType =
+      typeof authorEntry === "object" && authorEntry !== null && typeof authorEntry.type === "string"
+        ? authorEntry.type.trim()
+        : "";
+    if (
+      !lowerLogin ||
+      !allowedBotLoginSet.has(lowerLogin) ||
+      (explicitType && explicitType.toLowerCase() !== "bot")
+    ) {
+      reasons.push(`untrusted-commit-author:${login || "unknown"}`);
+    }
+  }
   const labelsLower = new Set(
     (Array.isArray(input.labels) ? input.labels : [])
       .map((l) => String(l ?? "").trim().toLowerCase())
@@ -543,13 +576,23 @@ export function evaluateDependabotPromoteSafetyGuard(input = {}) {
           }
           continue;
         }
-        const addedLines = file.patch
-          .split(/\r?\n/)
-          .filter((line) => line.startsWith("+") && !line.startsWith("+++"));
+        const rawLines = file.patch.split(/\r?\n/);
+        const addedLines = rawLines.filter(
+          (line) => line.startsWith("+") && !line.startsWith("+++")
+        );
         if (WORKFLOW_FILE_PATH_RE.test(filename)) {
           for (const line of addedLines) {
-            if (/^\+\s*(?:-\s*)?run\s*:/.test(line)) {
+            if (/^\+\s*(?:-\s*)?(?:run|script)\s*:/.test(line)) {
               reasons.push(`workflow-script-added:${filename}`);
+              break;
+            }
+            if (
+              /^\+\s*pull_request_target\s*:/.test(line) ||
+              /^\+\s*(?:permissions\s*:\s*['"]?write-all['"]?|(?:contents|actions|id-token|packages|deployments|security-events|statuses|checks|pull-requests|issues)\s*:\s*['"]?write['"]?)/.test(
+                line
+              )
+            ) {
+              reasons.push(`workflow-privilege-escalation:${filename}`);
               break;
             }
             const usesMatch = line.match(/^\+\s*(?:-\s*)?uses:\s*([^\s#]+)/);
@@ -567,6 +610,37 @@ export function evaluateDependabotPromoteSafetyGuard(input = {}) {
         } else if (PACKAGE_JSON_PATH_RE.test(filename)) {
           if (addedLines.some((line) => LIFECYCLE_SCRIPT_RE.test(line))) {
             reasons.push(`package-lifecycle-script-modified:${filename}`);
+          } else {
+            let inScriptsOrBinBlock = false;
+            let scriptModified = false;
+            for (const rawLine of rawLines) {
+              if (rawLine.startsWith("@@")) {
+                inScriptsOrBinBlock = /"(?:scripts|bin)"\s*:\s*\{/.test(rawLine);
+                continue;
+              }
+              if (rawLine.startsWith("+++") || rawLine.startsWith("---")) continue;
+              const contentLine = rawLine.slice(1);
+              if (/^\s*"(?:scripts|bin)"\s*:/.test(contentLine)) {
+                if (rawLine.startsWith("+")) {
+                  scriptModified = true;
+                  break;
+                }
+                inScriptsOrBinBlock = /\{\s*$/.test(contentLine) || !/\}/.test(contentLine);
+                continue;
+              }
+              if (inScriptsOrBinBlock) {
+                if (rawLine.startsWith("+") && /\S/.test(contentLine)) {
+                  scriptModified = true;
+                  break;
+                }
+                if (/^\s*\}/.test(contentLine)) {
+                  inScriptsOrBinBlock = false;
+                }
+              }
+            }
+            if (scriptModified) {
+              reasons.push(`package-script-modified:${filename}`);
+            }
           }
         }
       }

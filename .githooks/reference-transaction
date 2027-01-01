@@ -26,7 +26,7 @@ resolve_expected_origin_sha() {
 
 while read -r old_val new_val ref_name; do
   [ -z "$ref_name" ] && continue
-  for locked in dev hotfix; do
+  for locked in main dev hotfix release; do
     if [ "$ref_name" = "refs/heads/$locked" ]; then
       case "$old_val" in
         ""|*[!0]*) ;;

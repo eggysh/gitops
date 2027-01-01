@@ -118,7 +118,7 @@ outputs:
   mode:
     description: "Resolved execution mode that ran."
   token:
-    description: "Short-lived GitHub App installation access token when minted via OIDC (masked in logs)."
+    description: "Short-lived GitHub App installation access token when minted in 'token' mode (masked in logs)."
   expires-at:
     description: "ISO 8601 expiration timestamp of the OIDC-minted token."
   repository:
