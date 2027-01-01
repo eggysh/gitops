@@ -1658,7 +1658,16 @@ export function resolveTargetBranchRule(matrix, baseRef) {
   return undefined;
 }
 
+const PRESERVED_EGGY_HTML_MARKERS_RE =
+  /<!--\s*(?:eggy-sync-meta\s*:[^\n>]*?|eggy-tier3-parked-alert)\s*-->/gi;
+
 export function buildPrDescription({ issue, commits = [], existingBody = "" }) {
+  const preservedMarkers = [];
+  for (const match of boundedBody(existingBody).matchAll(PRESERVED_EGGY_HTML_MARKERS_RE)) {
+    const marker = match[0].trim();
+    if (marker && !preservedMarkers.includes(marker)) preservedMarkers.push(marker);
+  }
+
   const breakingSet = [];
   for (const note of extractBreakingNotes(existingBody)) {
     const cleanNote = singleLine(note);
@@ -1712,7 +1721,7 @@ export function buildPrDescription({ issue, commits = [], existingBody = "" }) {
     metaSections.push(`commits:\n${commitLines.join("\n")}`);
   }
 
-  return [...topSections, ...metaSections].filter(Boolean).join("\n\n");
+  return [...topSections, ...metaSections, ...preservedMarkers].filter(Boolean).join("\n\n");
 }
 
 function matchesAnyPrefix(branchName, prefixes) {

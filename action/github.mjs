@@ -508,27 +508,59 @@ export function createGitHubClient({
   });
   const [owner, repo] = repository.split("/");
 
+  const MAX_TRANSIENT_RETRIES = 2;
+  const retryBaseDelayMs = Math.min(200, Math.max(10, Math.floor((timeoutMs || 15000) / 100)));
+
+  function isRetryableStatus(status, method) {
+    if (status === 429 || status === 502 || status === 503 || status === 504) return true;
+    const upper = String(method || "GET").toUpperCase();
+    return status === 500 && (upper === "GET" || upper === "HEAD");
+  }
+
+  function computeRetryDelayMs(res, attempt) {
+    const retryAfter = res?.headers?.get?.("retry-after");
+    if (retryAfter) {
+      const secs = Number.parseInt(retryAfter, 10);
+      if (Number.isFinite(secs) && secs >= 0) {
+        return Math.min(2000, Math.max(10, secs * 1000));
+      }
+    }
+    return Math.min(2000, retryBaseDelayMs * 2 ** attempt);
+  }
+
   async function rest(path, { method = "GET", body } = {}) {
     if (typeof path !== "string" || !path.startsWith("/") || path.startsWith("//")) {
       throw new ActionRuntimeError(`Invalid GitHub API path: '${path}'.`);
     }
     let res;
-    try {
-      res = await fetch(`${baseApi}${path}`, {
-        method,
-        redirect: "error",
-        signal: AbortSignal.timeout(timeoutMs),
-        headers: {
-          Authorization: `Bearer ${token}`,
-          Accept: "application/vnd.github+json",
-          "X-GitHub-Api-Version": "2022-11-28",
-          "User-Agent": USER_AGENT,
-          ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
-        },
-        body: body !== undefined ? JSON.stringify(body) : undefined,
-      });
-    } catch (err) {
-      throw new ActionRuntimeError(`GitHub API request failed (${method} ${path}): ${err?.message || err}`);
+    for (let attempt = 0; attempt <= MAX_TRANSIENT_RETRIES; attempt += 1) {
+      try {
+        res = await fetch(`${baseApi}${path}`, {
+          method,
+          redirect: "error",
+          signal: AbortSignal.timeout(timeoutMs),
+          headers: {
+            Authorization: `Bearer ${token}`,
+            Accept: "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": USER_AGENT,
+            ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+          },
+          body: body !== undefined ? JSON.stringify(body) : undefined,
+        });
+      } catch (err) {
+        if (attempt < MAX_TRANSIENT_RETRIES && (String(method).toUpperCase() === "GET" || String(method).toUpperCase() === "HEAD")) {
+          await new Promise((r) => setTimeout(r, computeRetryDelayMs(null, attempt)));
+          continue;
+        }
+        throw new ActionRuntimeError(`GitHub API request failed (${method} ${path}): ${err?.message || err}`);
+      }
+      if (attempt < MAX_TRANSIENT_RETRIES && isRetryableStatus(res.status, method)) {
+        await res.body?.cancel?.().catch(() => undefined);
+        await new Promise((r) => setTimeout(r, computeRetryDelayMs(res, attempt)));
+        continue;
+      }
+      break;
     }
 
     const text = await readBoundedResponseText(res);
@@ -543,21 +575,33 @@ export function createGitHubClient({
 
   async function graphql(query, variables = {}) {
     let res;
-    try {
-      res = await fetch(baseGraphql, {
-        method: "POST",
-        redirect: "error",
-        signal: AbortSignal.timeout(timeoutMs),
-        headers: {
-          Authorization: `Bearer ${token}`,
-          Accept: "application/json",
-          "Content-Type": "application/json",
-          "User-Agent": USER_AGENT,
-        },
-        body: JSON.stringify({ query, variables }),
-      });
-    } catch (err) {
-      return { status: 0, ok: false, data: null, errors: [{ message: String(err?.message || err) }] };
+    for (let attempt = 0; attempt <= MAX_TRANSIENT_RETRIES; attempt += 1) {
+      try {
+        res = await fetch(baseGraphql, {
+          method: "POST",
+          redirect: "error",
+          signal: AbortSignal.timeout(timeoutMs),
+          headers: {
+            Authorization: `Bearer ${token}`,
+            Accept: "application/json",
+            "Content-Type": "application/json",
+            "User-Agent": USER_AGENT,
+          },
+          body: JSON.stringify({ query, variables }),
+        });
+      } catch (err) {
+        if (attempt < MAX_TRANSIENT_RETRIES) {
+          await new Promise((r) => setTimeout(r, computeRetryDelayMs(null, attempt)));
+          continue;
+        }
+        return { status: 0, ok: false, data: null, errors: [{ message: String(err?.message || err) }] };
+      }
+      if (attempt < MAX_TRANSIENT_RETRIES && isRetryableStatus(res.status, "POST")) {
+        await res.body?.cancel?.().catch(() => undefined);
+        await new Promise((r) => setTimeout(r, computeRetryDelayMs(res, attempt)));
+        continue;
+      }
+      break;
     }
     let text;
     try {
@@ -617,11 +661,14 @@ export function createGitHubClient({
         method: "PATCH",
         body: { body: fullBody },
       });
-      if (!patchRes.ok) {
+      if (patchRes.ok) {
+        return patchRes.data;
+      }
+      if (patchRes.status !== 403) {
         logWarning(`Could not update bot comment on #${issueNumber} (HTTP ${patchRes.status}).`);
         return null;
       }
-      return patchRes.data;
+      // Cross-bot comment ownership (HTTP 403 on PATCH): fall through to POST a fresh bot comment
     }
     const createRes = await rest(`/repos/${repository}/issues/${issueNumber}/comments`, {
       method: "POST",

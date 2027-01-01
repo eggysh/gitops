@@ -726,11 +726,16 @@ function isTrustedAuthorAssociation(association, allowedSet) {
 
 async function resolveEffectiveAuthorAssociation(gh, rawAssociation, authorLogin, allowedSet) {
   const norm = String(rawAssociation || "NONE").trim().toUpperCase();
-  if (!allowedSet || allowedSet.has("*") || allowedSet.has(norm)) {
+  if (!allowedSet || allowedSet.has("*")) {
+    return norm;
+  }
+  // GitHub reports COLLABORATOR for Read-only and Triage outside collaborators as well;
+  // always verify live write/maintain/admin permission before trusting COLLABORATOR.
+  if (allowedSet.has(norm) && norm !== "COLLABORATOR") {
     return norm;
   }
   const cleanLogin = typeof authorLogin === "string" ? authorLogin.trim() : "";
-  if (!cleanLogin) return norm;
+  if (!cleanLogin) return norm === "COLLABORATOR" ? "NONE" : norm;
   try {
     const permRes = await gh.rest(
       `/repos/${gh.repository}/collaborators/${encodeURIComponent(cleanLogin)}/permission`
@@ -740,11 +745,12 @@ async function resolveEffectiveAuthorAssociation(gh, rawAssociation, authorLogin
       if (level === "admin" || level === "maintain" || level === "write") {
         return "COLLABORATOR";
       }
+      return "NONE";
     }
   } catch {
-    // Fall back to raw author_association fail-closed
+    // Fall back fail-closed when permission lookup fails
   }
-  return norm;
+  return norm === "COLLABORATOR" ? "NONE" : norm;
 }
 
 function renderIssueBranchComment({ branchName, devBranch, issueTitle }) {
@@ -2762,6 +2768,128 @@ async function verifyReleaseHeadChecks(gh, prNumber, headSha, requiredChecks = [
   }
 }
 
+async function verifyReleasePrReviewsAndDrift(gh, { prNumber, headRef, headSha, authorLogin, config }) {
+  // 1. Base-drift gate: refuse merging a release PR that is behind live mainBranch
+  const mainRefRes = await gh.rest(
+    `/repos/${gh.repository}/git/ref/heads/${encodeRef(config.mainBranch)}`
+  );
+  const liveMainSha =
+    mainRefRes.ok && typeof mainRefRes.data?.object?.sha === "string"
+      ? mainRefRes.data.object.sha.trim()
+      : "";
+  if (liveMainSha && liveMainSha !== headSha) {
+    const cmpRes = await gh.rest(
+      `/repos/${gh.repository}/compare/${encodeURIComponent(liveMainSha)}...${encodeURIComponent(headSha)}`
+    );
+    if (!cmpRes.ok) {
+      throw new ActionRuntimeError(
+        `Failed to verify base drift against '${config.mainBranch}' (HTTP ${cmpRes.status}).`
+      );
+    }
+    const behindBy = Number(cmpRes.data?.behind_by ?? 0);
+    if (behindBy > 0) {
+      const msg = `Cannot merge release: Pull Request #${prNumber} (${headRef}) is behind '${config.mainBranch}' by ${behindBy} commit(s). Sync '${headRef}' with '${config.mainBranch}' first.`;
+      await gh.upsertBotComment(prNumber, PR_GUARD_MARKER, `⛔ **Release Merge Blocked**\n\n- ${msg}`);
+      throw new ActionRuntimeError(msg);
+    }
+  }
+
+  // 2. Pull Request review gate: block unresolved CHANGES_REQUESTED & require human approval on org repos
+  const allReviews = [];
+  for (let page = 1; page <= 5; page += 1) {
+    const revRes = await gh.rest(
+      `/repos/${gh.repository}/pulls/${prNumber}/reviews?per_page=100&page=${page}`
+    );
+    if (!revRes.ok || !Array.isArray(revRes.data)) {
+      throw new ActionRuntimeError(
+        `Failed to verify Pull Request #${prNumber} reviews (HTTP ${revRes.status}).`
+      );
+    }
+    allReviews.push(...revRes.data);
+    if (revRes.data.length < 100) break;
+  }
+
+  const latestByReviewer = new Map();
+  for (const rv of allReviews) {
+    const state = String(rv?.state || "").toUpperCase();
+    const login = String(rv?.user?.login || "").trim();
+    if (!login) continue;
+    if (state === "APPROVED" || state === "CHANGES_REQUESTED") {
+      latestByReviewer.set(login.toLowerCase(), {
+        login,
+        state,
+        commitId: typeof rv?.commit_id === "string" ? rv.commit_id.trim() : "",
+        isBot: rv?.user?.type === "Bot" || login.toLowerCase().endsWith("[bot]"),
+      });
+    } else if (state === "DISMISSED") {
+      latestByReviewer.delete(login.toLowerCase());
+    }
+  }
+
+  const blockingReviewers = [...latestByReviewer.values()]
+    .filter((r) => r.state === "CHANGES_REQUESTED")
+    .map((r) => r.login);
+  if (blockingReviewers.length > 0) {
+    const msg = `Cannot merge release: Pull Request #${prNumber} has active CHANGES_REQUESTED review(s) from ${blockingReviewers.join(", ")}.`;
+    await gh.upsertBotComment(prNumber, PR_GUARD_MARKER, `⛔ **Release Merge Blocked**\n\n- ${msg}`);
+    throw new ActionRuntimeError(msg);
+  }
+
+  if (config.accountType === "organization") {
+    const authorLower = String(authorLogin || "").trim().toLowerCase();
+    const hasHumanApproval = [...latestByReviewer.values()].some(
+      (r) =>
+        r.state === "APPROVED" &&
+        !r.isBot &&
+        r.login.toLowerCase() !== authorLower &&
+        (!r.commitId || r.commitId === headSha)
+    );
+    if (!hasHumanApproval) {
+      const msg = `Cannot merge release: organization Pull Request #${prNumber} requires at least 1 non-author human APPROVED review.`;
+      await gh.upsertBotComment(prNumber, PR_GUARD_MARKER, `⛔ **Release Merge Blocked**\n\n- ${msg}`);
+      throw new ActionRuntimeError(msg);
+    }
+  }
+
+  // 3. Unresolved review threads gate (paginated GraphQL inspection when available)
+  if (typeof gh.graphql === "function") {
+    const [owner = "", name = ""] = String(gh.repository || "").split("/");
+    if (owner && name) {
+      let unresolvedThreads = 0;
+      let cursor = null;
+      for (let page = 1; page <= 5; page += 1) {
+        const threadRes = await gh.graphql(
+          `query($owner: String!, $name: String!, $pr: Int!, $after: String) {
+            repository(owner: $owner, name: $name) {
+              pullRequest(number: $pr) {
+                reviewThreads(first: 100, after: $after) {
+                  nodes { isResolved isOutdated }
+                  pageInfo { hasNextPage endCursor }
+                }
+              }
+            }
+          }`,
+          { owner, name, pr: prNumber, after: cursor }
+        );
+        const rt = threadRes?.ok ? threadRes.data?.repository?.pullRequest?.reviewThreads : null;
+        if (!rt || !Array.isArray(rt.nodes)) break;
+        for (const node of rt.nodes) {
+          if (node && node.isResolved === false && node.isOutdated === false) {
+            unresolvedThreads += 1;
+          }
+        }
+        if (!rt.pageInfo?.hasNextPage || !rt.pageInfo?.endCursor) break;
+        cursor = rt.pageInfo.endCursor;
+      }
+      if (unresolvedThreads > 0) {
+        const msg = `Cannot merge release: Pull Request #${prNumber} has ${unresolvedThreads} unresolved review thread(s).`;
+        await gh.upsertBotComment(prNumber, PR_GUARD_MARKER, `⛔ **Release Merge Blocked**\n\n- ${msg}`);
+        throw new ActionRuntimeError(msg);
+      }
+    }
+  }
+}
+
 export async function runPrMergeMode(gh, event, config) {
   const outputEnv = config?.env || process.env;
   if (event?.action && event.action !== "created") {
@@ -3074,6 +3202,13 @@ export async function runPrMergeMode(gh, event, config) {
   }
 
   await verifyReleaseHeadChecks(gh, prNumber, headSha, config.requiredChecks);
+  await verifyReleasePrReviewsAndDrift(gh, {
+    prNumber,
+    headRef,
+    headSha,
+    authorLogin,
+    config,
+  });
 
   const commitTitle = `${validation.parsedTitle.title} (#${prNumber})`;
   const mergeRes = await gh.rest(`/repos/${gh.repository}/pulls/${prNumber}/merge`, {
@@ -3893,6 +4028,23 @@ export async function promoteSyncBranchLinearlyOntoDev({
   }
 
   const liveDevSha = await readDevSha();
+  if (
+    isSystemMainToDevSyncBranch(headRef, config.mainBranch) &&
+    !meta?.baseDevSha &&
+    liveDevSha &&
+    liveDevSha !== mainSha &&
+    liveDevSha !== headSha
+  ) {
+    const ancestorCmp = await gh.rest(
+      `${repoBase}/compare/${encodeURIComponent(liveDevSha)}...${encodeURIComponent(headSha)}`
+    );
+    if (!ancestorCmp.ok || Number(ancestorCmp.data?.behind_by ?? 1) > 0) {
+      return {
+        status: "conflict",
+        reason: `Missing 'eggy-sync-meta' baseDevSha while '${config.devBranch}' (${liveDevSha.slice(0, 7)}) has commits not present in '${headRef}'; refusing destructive force-update.`,
+      };
+    }
+  }
   let finalDevSha = verifiedSyncTipSha;
   if (meta?.baseDevSha && liveDevSha && liveDevSha !== meta.baseDevSha) {
     const driftCmp = await gh.rest(

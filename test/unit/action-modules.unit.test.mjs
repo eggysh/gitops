@@ -1482,7 +1482,7 @@ describe("action/main.mjs and action/post.mjs unit tests", () => {
     // [S-08.2] Re-attempt (`run_attempt: 2` + `jobs?filter=latest`) & cancelled concurrency run collapse; same-named matrix leg failure or cross-event failure blocks
     let mergedSyncDev = false;
     let checkScenario = "rerun-pass";
-    const syncPr91 = { number: 91, state: "open", draft: false, title: "chore: sync main v0.5.7", body: "issues:\n- chore: sync main v0.5.7 (#89)", head: { ref: "chore/sync-main-v0-5-7", sha: SHA_A, repo: { full_name: "eggysh/gitops", fork: false } }, base: sameRepoBase };
+    const syncPr91 = { number: 91, state: "open", draft: false, title: "chore: sync main v0.5.7", body: `issues:\n- chore: sync main v0.5.7 (#89)\n\n${gitopsMod.encodeTier3SyncMetaComment({ mainSha: SHA_A, baseDevSha: SHA_B, tag: "v0.5.7" })}`, head: { ref: "chore/sync-main-v0-5-7", sha: SHA_A, repo: { full_name: "eggysh/gitops", fork: false } }, base: sameRepoBase };
     const mkRun = (id, name, conclusion, sid) => ({ id, name, status: "completed", conclusion, app: { slug: "github-actions" }, check_suite: { id: sid } });
     const makeMergeGh = () => ({
       repository: "eggysh/gitops",
