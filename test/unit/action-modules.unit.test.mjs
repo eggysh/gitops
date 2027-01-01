@@ -1520,4 +1520,13 @@ describe("action/main.mjs and action/post.mjs unit tests", () => {
     checkScenario = "cross-branch-fail";
     await assert.rejects(() => handlersMod.runPrMergeMode(makeMergeGh(), mergeEvent, mergeCfg), /release-tests/);
   });
+
+  it("enforces canonical SECRET_ENV_POLICY.md parity with @eggysh/core SSoT (H-26)", async () => {
+    const { readFileSync } = await import("node:fs");
+    const policy = readFileSync(new URL("../../eggy/SECRET_ENV_POLICY.md", import.meta.url), "utf8");
+    assert.ok(policy.includes("Allowlist-Only Plaintext (`PUBLIC_PLAIN_ENV_KEYS`)"));
+    assert.ok(policy.includes("assertNoClientExposedSecret"));
+    assert.ok(policy.includes("https://github.com/eggysh/core/blob/main/src/blueprints/secret-env-policy.ts"));
+    assert.ok(policy.includes("synced to `@eggysh/cli` and `@eggysh/platform`"));
+  });
 });
