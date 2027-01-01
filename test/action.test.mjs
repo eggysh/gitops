@@ -4675,6 +4675,9 @@ test("PR-G1 hardening: C-03 marker preservation & drift guard, C-04 pr-merge rev
     reviews = [],
     threads = [],
     accountType = "personal",
+    baseOwnerType = "User",
+    mainRefOk = true,
+    graphqlError = null,
   }) => {
     const mergeCalls = [];
     const gh = {
@@ -4700,7 +4703,7 @@ test("PR-G1 hardening: C-03 marker preservation & drift guard, C-04 pr-merge rev
               body: "issues:\n- release: v1.2.0 (#49)",
               user: { login: "author1", type: "User" },
               head: { ref: "release/v1.2.0", sha: SHA_HEAD, repo: { full_name: "eggysh/gitops", fork: false } },
-              base: { ref: "main", repo: { full_name: "eggysh/gitops" } },
+              base: { ref: "main", repo: { full_name: "eggysh/gitops", owner: { type: baseOwnerType } } },
             },
           };
         }
@@ -4715,7 +4718,11 @@ test("PR-G1 hardening: C-03 marker preservation & drift guard, C-04 pr-merge rev
           return { ok: true, status: 200, data: { check_runs: [{ id: 1, name: "test", status: "completed", conclusion: "success" }] } };
         }
         if (path.includes(`/commits/${SHA_HEAD}/status`)) return { ok: true, status: 200, data: { statuses: [] } };
-        if (path.endsWith("/git/ref/heads/main")) return { ok: true, status: 200, data: { object: { sha: SHA_MAIN } } };
+        if (path.endsWith("/git/ref/heads/main")) {
+          return mainRefOk
+            ? { ok: true, status: 200, data: { object: { sha: SHA_MAIN } } }
+            : { ok: false, status: 503, data: null };
+        }
         if (path.includes(`/compare/${SHA_MAIN}...${SHA_HEAD}`)) {
           return { ok: true, status: 200, data: { behind_by: behindBy, ahead_by: 1, commits: [] } };
         }
@@ -4723,6 +4730,9 @@ test("PR-G1 hardening: C-03 marker preservation & drift guard, C-04 pr-merge rev
         return { ok: true, status: 200, data: [] };
       },
       async graphql() {
+        if (graphqlError) {
+          return { ok: false, status: 502, errors: [{ message: graphqlError }], data: null };
+        }
         return {
           ok: true,
           status: 200,
@@ -4804,6 +4814,106 @@ test("PR-G1 hardening: C-03 marker preservation & drift guard, C-04 pr-merge rev
     });
     await assert.rejects(() => runPrMergeMode(gh, ev, cfg), /unresolved review thread/i);
     assert.equal(mergeCalls.length, 0);
+  }
+  {
+    // [PR-G3] mainRefRes HTTP failure fails closed (never skips drift check)
+    const { gh, cfg, ev, mergeCalls } = makeReleaseMergeMock({ mainRefOk: false });
+    await assert.rejects(() => runPrMergeMode(gh, ev, cfg), /Failed to resolve 'main' branch ref/i);
+    assert.equal(mergeCalls.length, 0);
+  }
+  {
+    // [PR-G3] GraphQL reviewThreads failure fails closed (never merges with unchecked threads)
+    const { gh, cfg, ev, mergeCalls } = makeReleaseMergeMock({
+      graphqlError: "Resource not accessible by integration",
+    });
+    await assert.rejects(() => runPrMergeMode(gh, ev, cfg), /reviewThreads via GraphQL/i);
+    assert.equal(mergeCalls.length, 0);
+  }
+  {
+    // [PR-G3] pr.base.repo.owner.type === "Organization" enforces human approval even when accountType defaults to "personal"
+    const { gh, cfg, ev, mergeCalls } = makeReleaseMergeMock({
+      accountType: "personal",
+      baseOwnerType: "Organization",
+      reviews: [{ state: "APPROVED", commit_id: SHA_HEAD, user: { login: "author1", type: "User" } }],
+    });
+    await assert.rejects(() => runPrMergeMode(gh, ev, cfg), /non-author human APPROVED/i);
+    assert.equal(mergeCalls.length, 0);
+  }
+  {
+    // PR-G3: Fail closed when GET /git/ref/heads/main fails (never skip base-drift check)
+    const baseMock = makeReleaseMergeMock({});
+    const origRest = baseMock.gh.rest;
+    baseMock.gh.rest = async (path, init) => {
+      if (path.endsWith("/git/ref/heads/main")) return { ok: false, status: 503, data: null };
+      return origRest(path, init);
+    };
+    await assert.rejects(
+      () => runPrMergeMode(baseMock.gh, baseMock.ev, baseMock.cfg),
+      /Failed to resolve 'main' branch SHA/i
+    );
+    assert.equal(baseMock.mergeCalls.length, 0);
+  }
+  {
+    // PR-G3: Fail closed when GraphQL reviewThreads fails or truncates without cursor
+    const gqlFailMock = makeReleaseMergeMock({});
+    gqlFailMock.gh.graphql = async () => ({
+      ok: false,
+      status: 502,
+      data: null,
+      errors: [{ message: "Bad Gateway" }],
+    });
+    await assert.rejects(
+      () => runPrMergeMode(gqlFailMock.gh, gqlFailMock.ev, gqlFailMock.cfg),
+      /Failed to verify Pull Request #50 review threads via GraphQL/i
+    );
+    assert.equal(gqlFailMock.mergeCalls.length, 0);
+
+    const gqlTruncMock = makeReleaseMergeMock({});
+    gqlTruncMock.gh.graphql = async () => ({
+      ok: true,
+      status: 200,
+      data: {
+        repository: {
+          pullRequest: {
+            reviewThreads: {
+              nodes: [{ isResolved: true, isOutdated: false }],
+              pageInfo: { hasNextPage: true, endCursor: null },
+            },
+          },
+        },
+      },
+    });
+    await assert.rejects(
+      () => runPrMergeMode(gqlTruncMock.gh, gqlTruncMock.ev, gqlTruncMock.cfg),
+      /reviewThreads pagination truncated/i
+    );
+    assert.equal(gqlTruncMock.mergeCalls.length, 0);
+  }
+  {
+    // PR-G3: Enforce Organization human approval when pr.base.repo.owner.type === "Organization" even if config.accountType is "personal"
+    const orgPayloadMock = makeReleaseMergeMock({ accountType: "personal", reviews: [] });
+    const origRest = orgPayloadMock.gh.rest;
+    orgPayloadMock.gh.rest = async (path, init) => {
+      const res = await origRest(path, init);
+      if (path === "/repos/eggysh/gitops/pulls/50" && res.data) {
+        return {
+          ...res,
+          data: {
+            ...res.data,
+            base: {
+              ...res.data.base,
+              repo: { full_name: "eggysh/gitops", owner: { type: "Organization" } },
+            },
+          },
+        };
+      }
+      return res;
+    };
+    await assert.rejects(
+      () => runPrMergeMode(orgPayloadMock.gh, orgPayloadMock.ev, orgPayloadMock.cfg),
+      /non-author human APPROVED review/i
+    );
+    assert.equal(orgPayloadMock.mergeCalls.length, 0);
   }
 
   // 3. [H-13] gitopsMode="app" skips explicit non-token modes (e.g. mode="pr-merge")

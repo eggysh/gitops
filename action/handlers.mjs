@@ -2768,8 +2768,11 @@ async function verifyReleaseHeadChecks(gh, prNumber, headSha, requiredChecks = [
   }
 }
 
-async function verifyReleasePrReviewsAndDrift(gh, { prNumber, headRef, headSha, authorLogin, config }) {
-  // 1. Base-drift gate: refuse merging a release PR that is behind live mainBranch
+async function verifyReleasePrReviewsAndDrift(
+  gh,
+  { prNumber, headRef, headSha, authorLogin, baseOwnerType, config }
+) {
+  // 1. Base-drift gate: refuse merging a release PR that is behind live mainBranch (fail closed on ref error)
   const mainRefRes = await gh.rest(
     `/repos/${gh.repository}/git/ref/heads/${encodeRef(config.mainBranch)}`
   );
@@ -2777,7 +2780,12 @@ async function verifyReleasePrReviewsAndDrift(gh, { prNumber, headRef, headSha, 
     mainRefRes.ok && typeof mainRefRes.data?.object?.sha === "string"
       ? mainRefRes.data.object.sha.trim()
       : "";
-  if (liveMainSha && liveMainSha !== headSha) {
+  if (!liveMainSha) {
+    throw new ActionRuntimeError(
+      `Failed to resolve '${config.mainBranch}' branch SHA before release merge (HTTP ${mainRefRes.status}).`
+    );
+  }
+  if (liveMainSha !== headSha) {
     const cmpRes = await gh.rest(
       `/repos/${gh.repository}/compare/${encodeURIComponent(liveMainSha)}...${encodeURIComponent(headSha)}`
     );
@@ -2795,8 +2803,9 @@ async function verifyReleasePrReviewsAndDrift(gh, { prNumber, headRef, headSha, 
   }
 
   // 2. Pull Request review gate: block unresolved CHANGES_REQUESTED & require human approval on org repos
+  const MAX_REVIEW_PAGES = 20;
   const allReviews = [];
-  for (let page = 1; page <= 5; page += 1) {
+  for (let page = 1; page <= MAX_REVIEW_PAGES; page += 1) {
     const revRes = await gh.rest(
       `/repos/${gh.repository}/pulls/${prNumber}/reviews?per_page=100&page=${page}`
     );
@@ -2807,6 +2816,11 @@ async function verifyReleasePrReviewsAndDrift(gh, { prNumber, headRef, headSha, 
     }
     allReviews.push(...revRes.data);
     if (revRes.data.length < 100) break;
+    if (page === MAX_REVIEW_PAGES) {
+      throw new ActionRuntimeError(
+        `Pull Request #${prNumber} exceeded ${MAX_REVIEW_PAGES * 100} reviews pagination limit; refusing fail-open release merge.`
+      );
+    }
   }
 
   const latestByReviewer = new Map();
@@ -2835,29 +2849,33 @@ async function verifyReleasePrReviewsAndDrift(gh, { prNumber, headRef, headSha, 
     throw new ActionRuntimeError(msg);
   }
 
-  if (config.accountType === "organization") {
+  const isOrganizationRepo =
+    config.accountType === "organization" ||
+    String(baseOwnerType || "").trim().toLowerCase() === "organization";
+  if (isOrganizationRepo) {
     const authorLower = String(authorLogin || "").trim().toLowerCase();
     const hasHumanApproval = [...latestByReviewer.values()].some(
       (r) =>
         r.state === "APPROVED" &&
         !r.isBot &&
         r.login.toLowerCase() !== authorLower &&
-        (!r.commitId || r.commitId === headSha)
+        Boolean(r.commitId) &&
+        r.commitId === headSha
     );
     if (!hasHumanApproval) {
-      const msg = `Cannot merge release: organization Pull Request #${prNumber} requires at least 1 non-author human APPROVED review.`;
+      const msg = `Cannot merge release: organization Pull Request #${prNumber} requires at least 1 non-author human APPROVED review on current HEAD (${headSha.slice(0, 7)}).`;
       await gh.upsertBotComment(prNumber, PR_GUARD_MARKER, `⛔ **Release Merge Blocked**\n\n- ${msg}`);
       throw new ActionRuntimeError(msg);
     }
   }
 
-  // 3. Unresolved review threads gate (paginated GraphQL inspection when available)
+  // 3. Unresolved review threads gate (paginated fail-closed GraphQL inspection when available)
   if (typeof gh.graphql === "function") {
     const [owner = "", name = ""] = String(gh.repository || "").split("/");
     if (owner && name) {
       let unresolvedThreads = 0;
       let cursor = null;
-      for (let page = 1; page <= 5; page += 1) {
+      for (let page = 1; page <= MAX_REVIEW_PAGES; page += 1) {
         const threadRes = await gh.graphql(
           `query($owner: String!, $name: String!, $pr: Int!, $after: String) {
             repository(owner: $owner, name: $name) {
@@ -2871,15 +2889,31 @@ async function verifyReleasePrReviewsAndDrift(gh, { prNumber, headRef, headSha, 
           }`,
           { owner, name, pr: prNumber, after: cursor }
         );
-        const rt = threadRes?.ok ? threadRes.data?.repository?.pullRequest?.reviewThreads : null;
-        if (!rt || !Array.isArray(rt.nodes)) break;
+        if (!threadRes?.ok || (Array.isArray(threadRes.errors) && threadRes.errors.length > 0)) {
+          throw new ActionRuntimeError(
+            `Failed to verify Pull Request #${prNumber} review threads via GraphQL.`
+          );
+        }
+        const rt = threadRes.data?.repository?.pullRequest?.reviewThreads;
+        if (!rt || !Array.isArray(rt.nodes)) {
+          throw new ActionRuntimeError(
+            `Malformed GraphQL reviewThreads response for Pull Request #${prNumber}.`
+          );
+        }
         for (const node of rt.nodes) {
           if (node && node.isResolved === false && node.isOutdated === false) {
             unresolvedThreads += 1;
           }
         }
-        if (!rt.pageInfo?.hasNextPage || !rt.pageInfo?.endCursor) break;
-        cursor = rt.pageInfo.endCursor;
+        if (!rt.pageInfo?.hasNextPage) break;
+        const nextCursor =
+          typeof rt.pageInfo?.endCursor === "string" ? rt.pageInfo.endCursor.trim() : "";
+        if (!nextCursor || page === MAX_REVIEW_PAGES) {
+          throw new ActionRuntimeError(
+            `Pull Request #${prNumber} reviewThreads pagination truncated; refusing fail-open release merge.`
+          );
+        }
+        cursor = nextCursor;
       }
       if (unresolvedThreads > 0) {
         const msg = `Cannot merge release: Pull Request #${prNumber} has ${unresolvedThreads} unresolved review thread(s).`;
@@ -3207,6 +3241,7 @@ export async function runPrMergeMode(gh, event, config) {
     headRef,
     headSha,
     authorLogin,
+    baseOwnerType: pr?.base?.repo?.owner?.type,
     config,
   });
 
