@@ -498,6 +498,7 @@ function splitCommitTitleAndBody(message) {
 export function evaluateDependabotPromoteSafetyGuard(input = {}) {
   const changedFiles = Array.isArray(input.changedFiles) ? input.changedFiles : [];
   const commitMessages = Array.isArray(input.commitMessages) ? input.commitMessages : [];
+  const hasExplicitCommitAuthors = input.commitAuthors !== undefined;
   const commitAuthors = Array.isArray(input.commitAuthors) ? input.commitAuthors : [];
   const rawAllowedBots = Array.isArray(input.allowedBotLogins)
     ? input.allowedBotLogins
@@ -505,6 +506,15 @@ export function evaluateDependabotPromoteSafetyGuard(input = {}) {
   const allowedBotLoginSet = new Set(
     rawAllowedBots
       .map((entry) => {
+        if (typeof entry === "object" && entry !== null) {
+          const objLogin =
+            typeof entry.actor === "string"
+              ? entry.actor
+              : typeof entry.login === "string"
+                ? entry.login
+                : "";
+          return objLogin.trim().toLowerCase();
+        }
         const str = String(entry ?? "").trim().toLowerCase();
         const colonIdx = str.indexOf(":");
         return colonIdx === -1 ? str : str.slice(0, colonIdx).trim();
@@ -516,6 +526,9 @@ export function evaluateDependabotPromoteSafetyGuard(input = {}) {
     autoMergeOnlyMinorPatch: input.policy?.autoMergeOnlyMinorPatch !== false,
   };
   const reasons = [];
+  if (hasExplicitCommitAuthors && commitAuthors.length === 0) {
+    reasons.push("no-commit-authors");
+  }
   for (const authorEntry of commitAuthors) {
     const login =
       typeof authorEntry === "string"
@@ -528,12 +541,20 @@ export function evaluateDependabotPromoteSafetyGuard(input = {}) {
       typeof authorEntry === "object" && authorEntry !== null && typeof authorEntry.type === "string"
         ? authorEntry.type.trim()
         : "";
+    const explicitVerified =
+      typeof authorEntry === "object" &&
+      authorEntry !== null &&
+      typeof authorEntry.verified === "boolean"
+        ? authorEntry.verified
+        : undefined;
     if (
       !lowerLogin ||
       !allowedBotLoginSet.has(lowerLogin) ||
       (explicitType && explicitType.toLowerCase() !== "bot")
     ) {
       reasons.push(`untrusted-commit-author:${login || "unknown"}`);
+    } else if (explicitVerified === false) {
+      reasons.push(`unverified-commit-author:${login}`);
     }
   }
   const labelsLower = new Set(
@@ -582,12 +603,9 @@ export function evaluateDependabotPromoteSafetyGuard(input = {}) {
         );
         if (WORKFLOW_FILE_PATH_RE.test(filename)) {
           for (const line of addedLines) {
-            if (/^\+\s*(?:-\s*)?(?:run|script)\s*:/.test(line)) {
-              reasons.push(`workflow-script-added:${filename}`);
-              break;
-            }
+            if (/^\+\s*(?:#|$)/.test(line)) continue;
             if (
-              /^\+\s*pull_request_target\s*:/.test(line) ||
+              /\bpull_request_target\b/.test(line) ||
               /^\+\s*(?:permissions\s*:\s*['"]?write-all['"]?|(?:contents|actions|id-token|packages|deployments|security-events|statuses|checks|pull-requests|issues)\s*:\s*['"]?write['"]?)/.test(
                 line
               )
@@ -596,7 +614,11 @@ export function evaluateDependabotPromoteSafetyGuard(input = {}) {
               break;
             }
             const usesMatch = line.match(/^\+\s*(?:-\s*)?uses:\s*([^\s#]+)/);
-            const refSpec = usesMatch?.[1]?.replace(/^['"]|['"]$/g, "") || "";
+            if (!usesMatch) {
+              reasons.push(`workflow-script-added:${filename}`);
+              break;
+            }
+            const refSpec = usesMatch[1]?.replace(/^['"]|['"]$/g, "") || "";
             if (
               refSpec &&
               !refSpec.startsWith("./") &&
@@ -637,6 +659,14 @@ export function evaluateDependabotPromoteSafetyGuard(input = {}) {
                   inScriptsOrBinBlock = false;
                 }
               }
+            }
+            if (!scriptModified) {
+              const shellValueRe =
+                /\$\(|`|&&|;\s*\w|\|\s*(?:sh|bash|zsh|node|python3?|curl|wget)\b|\b(?:curl|wget|bash|sh|nc|python3?|node|npx|pnpm\s+exec|eval)\s+/i;
+              scriptModified = addedLines.some((line) => {
+                const kv = line.match(/^\+\s*"[^"]+"\s*:\s*"((?:\\.|[^"\\])*)"/);
+                return Boolean(kv?.[1] && shellValueRe.test(kv[1]));
+              });
             }
             if (scriptModified) {
               reasons.push(`package-script-modified:${filename}`);
