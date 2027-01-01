@@ -4777,6 +4777,28 @@ test("PR-G1 hardening: C-03 marker preservation & drift guard, C-04 pr-merge rev
     assert.equal(mergeCalls.length, 0);
   }
   {
+    // Stale APPROVED on an older commit_id must not satisfy organization approval on headSha
+    const { gh, cfg, ev, mergeCalls } = makeReleaseMergeMock({
+      accountType: "organization",
+      reviews: [{ state: "APPROVED", commit_id: SHA_DEV_OLD, user: { login: "reviewer2", type: "User" } }],
+    });
+    await assert.rejects(() => runPrMergeMode(gh, ev, cfg), /non-author human APPROVED/i);
+    assert.equal(mergeCalls.length, 0);
+  }
+  {
+    // DISMISSED clears a prior CHANGES_REQUESTED review so a valid headSha approval succeeds
+    const { gh, cfg, ev, mergeCalls } = makeReleaseMergeMock({
+      accountType: "organization",
+      reviews: [
+        { state: "CHANGES_REQUESTED", commit_id: SHA_DEV_OLD, user: { login: "reviewer2", type: "User" } },
+        { state: "DISMISSED", commit_id: SHA_DEV_OLD, user: { login: "reviewer2", type: "User" } },
+        { state: "APPROVED", commit_id: SHA_HEAD, user: { login: "reviewer3", type: "User" } },
+      ],
+    });
+    await runPrMergeMode(gh, ev, cfg);
+    assert.equal(mergeCalls.length, 1);
+  }
+  {
     const { gh, cfg, ev, mergeCalls } = makeReleaseMergeMock({
       threads: [{ isResolved: false, isOutdated: false }],
     });

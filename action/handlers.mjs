@@ -2818,8 +2818,11 @@ async function verifyReleasePrReviewsAndDrift(gh, { prNumber, headRef, headSha, 
       latestByReviewer.set(login.toLowerCase(), {
         login,
         state,
+        commitId: typeof rv?.commit_id === "string" ? rv.commit_id.trim() : "",
         isBot: rv?.user?.type === "Bot" || login.toLowerCase().endsWith("[bot]"),
       });
+    } else if (state === "DISMISSED") {
+      latestByReviewer.delete(login.toLowerCase());
     }
   }
 
@@ -2835,7 +2838,11 @@ async function verifyReleasePrReviewsAndDrift(gh, { prNumber, headRef, headSha, 
   if (config.accountType === "organization") {
     const authorLower = String(authorLogin || "").trim().toLowerCase();
     const hasHumanApproval = [...latestByReviewer.values()].some(
-      (r) => r.state === "APPROVED" && !r.isBot && r.login.toLowerCase() !== authorLower
+      (r) =>
+        r.state === "APPROVED" &&
+        !r.isBot &&
+        r.login.toLowerCase() !== authorLower &&
+        (!r.commitId || r.commitId === headSha)
     );
     if (!hasHumanApproval) {
       const msg = `Cannot merge release: organization Pull Request #${prNumber} requires at least 1 non-author human APPROVED review.`;
