@@ -2487,6 +2487,21 @@ test("Hardening: canonical IPv6 trusted-api-host, mutual queue cycle tie-break, 
           data: [
             {
               author: { login: "dependabot[bot]", type: "Bot" },
+              commit: {
+                message: "chore(deps): bump vitest from 2.1.0 to 2.1.2",
+                verification: { verified: true },
+              },
+            },
+          ],
+        };
+      }
+      if (path === "/repos/mnrendra/demo/pulls/37/commits?per_page=100") {
+        return {
+          ok: true,
+          status: 200,
+          data: [
+            {
+              author: { login: "dependabot[bot]", type: "Bot" },
               commit: { message: "chore(deps): bump vitest from 2.1.0 to 2.1.2" },
             },
           ],

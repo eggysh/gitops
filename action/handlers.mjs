@@ -1689,7 +1689,12 @@ async function verifyDependabotFastTrackSafety(
     return { safeForAutoMerge: false, reasons: ["changed-files-unavailable-or-truncated"] };
   }
   const commitsRes = await gh.rest(`/repos/${gh.repository}/pulls/${prNum}/commits?per_page=100`);
-  if (!commitsRes.ok || !Array.isArray(commitsRes.data) || commitsRes.data.length >= 100) {
+  if (
+    !commitsRes.ok ||
+    !Array.isArray(commitsRes.data) ||
+    commitsRes.data.length === 0 ||
+    commitsRes.data.length >= 100
+  ) {
     return { safeForAutoMerge: false, reasons: ["commits-unavailable-or-truncated"] };
   }
   const commitAuthors = commitsRes.data.map((c) => ({
