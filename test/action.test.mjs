@@ -4942,6 +4942,19 @@ test("PR-G1 hardening: C-03 marker preservation & drift guard, C-04 pr-merge rev
     assert.equal(probe1Bin.safeForAutoMerge, false);
     assert.ok(probe1Bin.reasons.includes("package-script-modified:package.json"));
 
+    const probe1NextScript = evaluateDependabotPromoteSafetyGuard({
+      changedFiles: [
+        {
+          filename: "package.json",
+          status: "modified",
+          patch: '@@ -30,2 +30,2 @@\n-    "dev": "vite"\n+    "dev": "next"',
+        },
+      ],
+      commitMessages: ["chore(deps): bump lodash from 4.17.20 to 4.17.21"],
+    });
+    assert.equal(probe1NextScript.safeForAutoMerge, false);
+    assert.ok(probe1NextScript.reasons.includes("package-script-modified:package.json"));
+
     const probe2DockerMutable = evaluateDependabotPromoteSafetyGuard({
       changedFiles: [
         {

@@ -478,7 +478,7 @@ const LIFECYCLE_SCRIPT_RE =
 const ALLOWED_DEPENDABOT_DEP_BLOCK_KEY_RE =
   /^\s*"(?:dependencies|devDependencies|peerDependencies|optionalDependencies|overrides|resolutions)"\s*:\s*\{\s*$/;
 const SEMVER_COMPARATOR_TOKEN_RE =
-  /^(?:\*|[xX]|latest|next|canary|(?:\^|~|>=?|<=?|=)?v?\d+(?:\.(?:\d+|[xX*])){0,2}(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$/;
+  /^(?:\*|[xX]|(?:\^|~|>=?|<=?|=)?v?\d+(?:\.(?:\d+|[xX*])){0,2}(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$/;
 
 function isAllowedDependabotPackageJsonValue(key, rawVal) {
   const val = String(rawVal ?? "").trim();
