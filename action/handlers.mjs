@@ -1706,9 +1706,9 @@ async function verifyDependabotFastTrackSafety(
   const commitAuthors = commitsRes.data.map((c) => ({
     login: typeof c?.author?.login === "string" ? c.author.login : "",
     type: typeof c?.author?.type === "string" ? c.author.type : "",
-    ...(typeof c?.commit?.verification?.verified === "boolean"
-      ? { verified: c.commit.verification.verified }
-      : {}),
+    verified: c?.commit?.verification?.verified === true,
+    committerLogin: typeof c?.committer?.login === "string" ? c.committer.login : "",
+    committerType: typeof c?.committer?.type === "string" ? c.committer.type : "",
   }));
   const rawCommitMessages = commitsRes.data
     .map((c) => (typeof c?.commit?.message === "string" ? c.commit.message.trim() : ""))
@@ -2789,12 +2789,17 @@ async function verifyReleasePrReviewsAndDrift(
     const cmpRes = await gh.rest(
       `/repos/${gh.repository}/compare/${encodeURIComponent(liveMainSha)}...${encodeURIComponent(headSha)}`
     );
-    if (!cmpRes.ok) {
+    if (
+      !cmpRes.ok ||
+      typeof cmpRes.data?.behind_by !== "number" ||
+      !Number.isInteger(cmpRes.data.behind_by) ||
+      cmpRes.data.behind_by < 0
+    ) {
       throw new ActionRuntimeError(
         `Failed to verify base drift against '${config.mainBranch}' (HTTP ${cmpRes.status}).`
       );
     }
-    const behindBy = Number(cmpRes.data?.behind_by ?? 0);
+    const behindBy = cmpRes.data.behind_by;
     if (behindBy > 0) {
       const msg = `Cannot merge release: Pull Request #${prNumber} (${headRef}) is behind '${config.mainBranch}' by ${behindBy} commit(s). Sync '${headRef}' with '${config.mainBranch}' first.`;
       await gh.upsertBotComment(prNumber, PR_GUARD_MARKER, `⛔ **Release Merge Blocked**\n\n- ${msg}`);
@@ -3241,7 +3246,7 @@ export async function runPrMergeMode(gh, event, config) {
     headRef,
     headSha,
     authorLogin,
-    baseOwnerType: pr?.base?.repo?.owner?.type,
+    baseOwnerType: pr?.base?.repo?.owner?.type || event?.repository?.owner?.type,
     config,
   });
 
