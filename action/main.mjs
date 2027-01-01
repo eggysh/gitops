@@ -235,9 +235,9 @@ export async function run(env = process.env) {
     }
   }
 
-  if (rawMode === "auto" && repoConfig?.gitopsMode === "app") {
+  if (mode !== "token" && repoConfig?.gitopsMode === "app") {
     console.log(
-      "Repository '.github/eggy.json' sets gitopsMode='app'; skipping duplicate GitHub Action execution."
+      `Repository '.github/eggy.json' sets gitopsMode='app'; skipping duplicate GitHub Action execution for mode '${mode}'.`
     );
     setOutput("skipped", "gitops-mode-app", env);
     return;

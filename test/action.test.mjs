@@ -4599,3 +4599,297 @@ test("PR-G2: OIDC mustFailClosed & explicit use-oidc fail-closed, Dependabot com
   }
 });
 
+test("PR-G1 hardening: C-03 marker preservation & drift guard, C-04 pr-merge review/drift gate, H-13 gitopsMode=app explicit skip, and H-15 COLLABORATOR/403/retry", async () => {
+  const { buildPrDescription, encodeTier3SyncMetaComment, resolveRepoEggyConfig } = await import(
+    "../action/gitops.mjs"
+  );
+  const { createGitHubClient } = await import("../action/github.mjs");
+  const {
+    promoteSyncBranchLinearlyOntoDev,
+    runIssueMode,
+    runPrMergeMode,
+  } = await import("../action/handlers.mjs");
+  const { run: runMain } = await import("../action/main.mjs");
+
+  const SHA_MAIN = "a".repeat(40);
+  const SHA_DEV_OLD = "b".repeat(40);
+  const SHA_DEV_DRIFT = "c".repeat(40);
+  const SHA_HEAD = "d".repeat(40);
+
+  // 1. [C-03] buildPrDescription preserves BOTH eggy-sync-meta and eggy-tier3-parked-alert HTML comments
+  const metaComment = encodeTier3SyncMetaComment({
+    mainSha: SHA_MAIN,
+    baseDevSha: SHA_DEV_OLD,
+    tag: "v1.0.0",
+  });
+  const builtBody = buildPrDescription({
+    issue: { number: 77, title: "chore: sync main v1.0.0" },
+    commits: [{ sha: SHA_HEAD, message: "chore: sync main v1.0.0" }],
+    existingBody: `Sync summary\n\n<!-- eggy-tier3-parked-alert -->\n${metaComment}\n<!-- random user comment -->`,
+  });
+  assert.ok(builtBody.includes("<!-- eggy-tier3-parked-alert -->"));
+  assert.ok(builtBody.includes(metaComment));
+  assert.equal(builtBody.includes("random user comment"), false);
+
+  // 1b. [C-03] promoteSyncBranchLinearlyOntoDev refuses destructive force-update when eggy-sync-meta is missing & dev drifted
+  const baseCfg = resolveRepoEggyConfig(
+    JSON.stringify({
+      mainBranch: "main",
+      devBranch: "dev",
+      releaseBranch: "release/v*",
+      hotfixBranch: "hotfix/v*",
+    })
+  );
+  const missingMetaRes = await promoteSyncBranchLinearlyOntoDev({
+    gh: {
+      repository: "eggysh/gitops",
+      async rest(path, init = {}) {
+        const m = (init.method || "GET").toUpperCase();
+        if (m === "GET" && path.endsWith("/git/ref/heads/main")) return { ok: true, status: 200, data: { object: { sha: SHA_MAIN } } };
+        if (m === "GET" && path.endsWith("/git/ref/heads/dev")) return { ok: true, status: 200, data: { object: { sha: SHA_DEV_DRIFT } } };
+        if (m === "GET" && path.includes(`/compare/${SHA_MAIN}...${SHA_HEAD}`)) {
+          return { ok: true, status: 200, data: { behind_by: 0, ahead_by: 1, commits: [{ sha: SHA_HEAD, parents: [{ sha: SHA_MAIN }], commit: { message: "feat: work", tree: { sha: "e".repeat(40) } } }] } };
+        }
+        if (m === "GET" && path.includes(`/compare/${SHA_DEV_DRIFT}...${SHA_HEAD}`)) {
+          return { ok: true, status: 200, data: { behind_by: 2, ahead_by: 1, commits: [] } };
+        }
+        if (m === "GET" && path.endsWith(`/git/commits/${SHA_MAIN}`)) return { ok: true, status: 200, data: { tree: { sha: "f".repeat(40) } } };
+        if (m === "POST" && path.endsWith("/git/commits")) return { ok: true, status: 201, data: { sha: SHA_HEAD, verification: { verified: true } } };
+        return { ok: true, status: 200, data: [] };
+      },
+      async upsertBotComment() { return { id: 1 }; },
+    },
+    config: baseCfg,
+    prNumber: 88,
+    prBody: "issues:\n- chore: sync main v1.0.0 (#77)",
+    headRef: "chore/sync-main-v1-0-0",
+    headSha: SHA_HEAD,
+    pollDelayMs: 0,
+  });
+  assert.equal(missingMetaRes.status, "conflict");
+  assert.match(missingMetaRes.reason, /eggy-sync-meta/i);
+
+  // 2. [C-04] runPrMergeMode blocks release merge on base drift, CHANGES_REQUESTED, org missing human approval, and unresolved reviewThreads
+  const makeReleaseMergeMock = ({
+    behindBy = 0,
+    reviews = [],
+    threads = [],
+    accountType = "personal",
+  }) => {
+    const mergeCalls = [];
+    const gh = {
+      repository: "eggysh/gitops",
+      async rest(path, init = {}) {
+        const m = (init.method || "GET").toUpperCase();
+        if (path.includes("/collaborators/mnrendra/permission")) {
+          return { ok: true, status: 200, data: { permission: "admin" } };
+        }
+        if (path.includes("/pulls/50/merge") && m === "PUT") {
+          mergeCalls.push(init.body);
+          return { ok: true, status: 200, data: { merged: true, sha: SHA_HEAD } };
+        }
+        if (path === "/repos/eggysh/gitops/pulls/50") {
+          return {
+            ok: true,
+            status: 200,
+            data: {
+              number: 50,
+              state: "open",
+              draft: false,
+              title: "release: v1.2.0",
+              body: "issues:\n- release: v1.2.0 (#49)",
+              user: { login: "author1", type: "User" },
+              head: { ref: "release/v1.2.0", sha: SHA_HEAD, repo: { full_name: "eggysh/gitops", fork: false } },
+              base: { ref: "main", repo: { full_name: "eggysh/gitops" } },
+            },
+          };
+        }
+        if (path === "/repos/eggysh/gitops/issues/49") {
+          return { ok: true, status: 200, data: { number: 49, title: "release: v1.2.0", state: "open", author_association: "OWNER" } };
+        }
+        if (path.includes("/pulls/50/commits")) {
+          return { ok: true, status: 200, data: [{ sha: SHA_HEAD, commit: { message: "feat: ship" } }] };
+        }
+        if (path.includes("/pulls?state=open")) return { ok: true, status: 200, data: [] };
+        if (path.includes(`/commits/${SHA_HEAD}/check-runs`)) {
+          return { ok: true, status: 200, data: { check_runs: [{ id: 1, name: "test", status: "completed", conclusion: "success" }] } };
+        }
+        if (path.includes(`/commits/${SHA_HEAD}/status`)) return { ok: true, status: 200, data: { statuses: [] } };
+        if (path.endsWith("/git/ref/heads/main")) return { ok: true, status: 200, data: { object: { sha: SHA_MAIN } } };
+        if (path.includes(`/compare/${SHA_MAIN}...${SHA_HEAD}`)) {
+          return { ok: true, status: 200, data: { behind_by: behindBy, ahead_by: 1, commits: [] } };
+        }
+        if (path.includes("/pulls/50/reviews")) return { ok: true, status: 200, data: reviews };
+        return { ok: true, status: 200, data: [] };
+      },
+      async graphql() {
+        return {
+          ok: true,
+          status: 200,
+          data: {
+            repository: {
+              pullRequest: {
+                reviewThreads: { nodes: threads, pageInfo: { hasNextPage: false, endCursor: null } },
+              },
+            },
+          },
+        };
+      },
+      async listAllTags() { return [{ name: "v1.1.0", sha: SHA_MAIN }]; },
+      async findCommentWithMarker() { return null; },
+      async upsertBotComment() { return { id: 1 }; },
+    };
+    const cfg = resolveRepoEggyConfig(
+      JSON.stringify({
+        mainBranch: "main",
+        devBranch: "dev",
+        releaseBranch: "release/v*",
+        hotfixBranch: "hotfix/v*",
+        accountType,
+      })
+    );
+    const ev = {
+      action: "created",
+      issue: { number: 50, pull_request: {} },
+      comment: { body: "/production", author_association: "OWNER", user: { login: "mnrendra" } },
+    };
+    return { gh, cfg, ev, mergeCalls };
+  };
+
+  {
+    const { gh, cfg, ev, mergeCalls } = makeReleaseMergeMock({ behindBy: 2 });
+    await assert.rejects(() => runPrMergeMode(gh, ev, cfg), /behind 'main' by 2/i);
+    assert.equal(mergeCalls.length, 0);
+  }
+  {
+    const { gh, cfg, ev, mergeCalls } = makeReleaseMergeMock({
+      reviews: [{ state: "CHANGES_REQUESTED", user: { login: "coderabbitai[bot]", type: "Bot" } }],
+    });
+    await assert.rejects(() => runPrMergeMode(gh, ev, cfg), /CHANGES_REQUESTED/i);
+    assert.equal(mergeCalls.length, 0);
+  }
+  {
+    const { gh, cfg, ev, mergeCalls } = makeReleaseMergeMock({
+      accountType: "organization",
+      reviews: [{ state: "APPROVED", user: { login: "author1", type: "User" } }],
+    });
+    await assert.rejects(() => runPrMergeMode(gh, ev, cfg), /non-author human APPROVED/i);
+    assert.equal(mergeCalls.length, 0);
+  }
+  {
+    const { gh, cfg, ev, mergeCalls } = makeReleaseMergeMock({
+      threads: [{ isResolved: false, isOutdated: false }],
+    });
+    await assert.rejects(() => runPrMergeMode(gh, ev, cfg), /unresolved review thread/i);
+    assert.equal(mergeCalls.length, 0);
+  }
+
+  // 3. [H-13] gitopsMode="app" skips explicit non-token modes (e.g. mode="pr-merge")
+  const tmpSkipDir = mkdtempSync(join(tmpdir(), "eggy-app-skip-"));
+  const origFetchSkip = globalThis.fetch;
+  try {
+    const outFile = join(tmpSkipDir, "github_output");
+    const evFile = join(tmpSkipDir, "event.json");
+    writeFileSync(outFile, "", "utf8");
+    writeFileSync(evFile, JSON.stringify({ action: "created" }), "utf8");
+    globalThis.fetch = async (input) => {
+      const url = String(input);
+      if (url.includes("/contents/.github/eggy.json")) {
+        return new Response(
+          JSON.stringify({
+            type: "file",
+            encoding: "base64",
+            content: Buffer.from(JSON.stringify({ gitopsMode: "app" })).toString("base64"),
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response("{}", { status: 404 });
+    };
+    await runMain({
+      INPUT_MODE: "pr-merge",
+      "INPUT_USE-OIDC": "false",
+      "INPUT_GITHUB-TOKEN": "ghs_testskip1234567890",
+      GITHUB_REPOSITORY: "eggysh/gitops",
+      GITHUB_EVENT_NAME: "issue_comment",
+      GITHUB_EVENT_PATH: evFile,
+      GITHUB_OUTPUT: outFile,
+    });
+    assert.match(readFileSync(outFile, "utf8"), /gitops-mode-app/);
+  } finally {
+    globalThis.fetch = origFetchSkip;
+    rmSync(tmpSkipDir, { recursive: true, force: true });
+  }
+
+  // 4. [H-15] COLLABORATOR with read/triage permission cannot provision branches in runIssueMode
+  const branchCreations = [];
+  await runIssueMode(
+    {
+      repository: "eggysh/gitops",
+      async rest(path) {
+        if (path.includes("/collaborators/triageuser/permission")) {
+          return { ok: true, status: 200, data: { permission: "triage" } };
+        }
+        if (path.includes("/git/refs")) branchCreations.push(path);
+        return { ok: true, status: 200, data: {} };
+      },
+      async graphql() {
+        branchCreations.push("graphql");
+        return { ok: true, status: 200, data: {} };
+      },
+      async upsertBotComment() { return { id: 1 }; },
+    },
+    {
+      action: "opened",
+      repository: { node_id: "R_1" },
+      issue: {
+        number: 71,
+        node_id: "I_71",
+        title: "feat: triage attempt",
+        author_association: "COLLABORATOR",
+        user: { login: "triageuser" },
+      },
+    },
+    baseCfg
+  );
+  assert.equal(branchCreations.length, 0);
+
+  // 5. [H-15] PATCH 403 cross-bot comment fallback to POST + transient 429/503 HTTP retry
+  const origFetchRetry = globalThis.fetch;
+  let getAttempts = 0;
+  let postedFallback = false;
+  try {
+    globalThis.fetch = async (input, init = {}) => {
+      const url = String(input);
+      const method = String(init.method || "GET").toUpperCase();
+      if (url.endsWith("/issues/99/comments?per_page=100") && method === "GET") {
+        getAttempts += 1;
+        if (getAttempts === 1) return new Response("rate limited", { status: 429, headers: { "retry-after": "0" } });
+        return new Response(
+          JSON.stringify([{ id: 555, body: "<!-- eggy-pr-guard -->\nold", user: { login: "eggysh[bot]", type: "Bot" } }]),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith("/issues/comments/555") && method === "PATCH") {
+        return new Response(JSON.stringify({ message: "Resource not accessible by integration" }), { status: 403 });
+      }
+      if (url.endsWith("/issues/99/comments") && method === "POST") {
+        postedFallback = true;
+        return new Response(JSON.stringify({ id: 556 }), { status: 201 });
+      }
+      return new Response("{}", { status: 404 });
+    };
+    const client = createGitHubClient({
+      token: "ghs_retrytest0123456789",
+      repository: "eggysh/gitops",
+      timeoutMs: 2000,
+    });
+    const res = await client.upsertBotComment(99, "<!-- eggy-pr-guard -->", "updated");
+    assert.equal(getAttempts, 2);
+    assert.equal(postedFallback, true);
+    assert.equal(res?.id, 556);
+  } finally {
+    globalThis.fetch = origFetchRetry;
+  }
+});
+
