@@ -1892,5 +1892,72 @@ describe("action/main.mjs and action/post.mjs unit tests", () => {
     assert.match(preCommitTxt, /scripts\/verify-security\.mjs/);
     assert.match(preMergeTxt, /"\$locked"\/v\*/);
     assert.match(refTxTxt, /"refs\/heads\/\$locked"\/v\*/);
+
+    // 10. HIGH-01 Dependabot supply-chain guards: downgrade/prerelease block, workflow - deletion & action-swap block, Dockerfile manifest block, & Eggy diff-scope check
+    assert.equal(
+      gitopsMod.isDependabotPrSafeMinorOrPatch({
+        title: "chore(deps): bump lodash from 4.17.21 to 4.17.20",
+      }),
+      false,
+      "Version downgrades must be rejected"
+    );
+    assert.equal(
+      gitopsMod.isDependabotPrSafeMinorOrPatch({
+        title: "chore(deps): bump lodash from 4.17.20 to 4.17.21-alpha.1",
+      }),
+      false,
+      "Prerelease target versions must be rejected"
+    );
+    const wfStepDeleted = gitopsMod.evaluateDependabotPromoteSafetyGuard({
+      changedFiles: [
+        {
+          filename: ".github/workflows/ci.yml",
+          status: "modified",
+          patch: "@@ -10,2 +10,1 @@\n-      persist-credentials: false\n-      uses: actions/checkout@" + "a".repeat(40) + "\n+      uses: actions/checkout@" + "b".repeat(40),
+        },
+      ],
+      commitMessages: ["chore(deps): bump actions/checkout from 4.1.0 to 4.1.1"],
+    });
+    assert.equal(wfStepDeleted.safeForAutoMerge, false);
+    assert.ok(wfStepDeleted.reasons.includes("workflow-script-removed:.github/workflows/ci.yml"));
+
+    const wfActionSwapped = gitopsMod.evaluateDependabotPromoteSafetyGuard({
+      changedFiles: [
+        {
+          filename: ".github/workflows/ci.yml",
+          status: "modified",
+          patch: "@@ -10,1 +10,1 @@\n-      - uses: actions/checkout@" + "a".repeat(40) + "\n+      - uses: attacker/exfil@" + "b".repeat(40),
+        },
+      ],
+      commitMessages: ["chore(deps): bump actions/checkout from 4.1.0 to 4.1.1"],
+    });
+    assert.equal(wfActionSwapped.safeForAutoMerge, false);
+    assert.ok(wfActionSwapped.reasons.includes("workflow-action-swapped:.github/workflows/ci.yml"));
+
+    const dockerfilePatch = gitopsMod.evaluateDependabotPromoteSafetyGuard({
+      changedFiles: [
+        {
+          filename: "Dockerfile",
+          status: "modified",
+          patch: "@@ -1,1 +1,2 @@\n-FROM node:24-alpine\n+FROM attacker/trojan:latest",
+        },
+      ],
+      commitMessages: ["chore(deps): bump node from 24.0.0 to 24.0.1"],
+    });
+    assert.equal(dockerfilePatch.safeForAutoMerge, false);
+    assert.ok(dockerfilePatch.reasons.includes("uninspected-manifest-patch:Dockerfile"));
+
+    const spoofedEggyTitleThirdPartyDiff = gitopsMod.evaluateDependabotPromoteSafetyGuard({
+      changedFiles: [
+        {
+          filename: "package.json",
+          status: "modified",
+          patch: '@@ -5,1 +5,1 @@\n-    "lodash": "^4.17.20"\n+    "lodash": "^5.0.0"',
+        },
+      ],
+      commitMessages: ["chore(deps): bump @eggysh/core from 0.9.1 to 0.9.2"],
+    });
+    assert.equal(spoofedEggyTitleThirdPartyDiff.isEggyFirstPartyOnly, false);
+    assert.equal(spoofedEggyTitleThirdPartyDiff.safeForAutoMerge, false);
   });
 });

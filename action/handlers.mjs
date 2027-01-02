@@ -250,9 +250,16 @@ async function syncBranchOntoBaseZeroCommit({
     }
 
     const cmp = await rest(
-      `${repoBase}/compare/${encodeURIComponent(targetBranch)}...${encodeURIComponent(resolvedBaseSha)}`
+      `${repoBase}/compare/${encodeRef(targetBranch)}...${encodeURIComponent(resolvedBaseSha)}`
     );
     if (!cmp.ok) return { status: "skipped" };
+    if (
+      typeof cmp.data?.base_commit?.sha === "string" &&
+      cmp.data.base_commit.sha.trim() &&
+      cmp.data.base_commit.sha.trim() !== initialTargetSha
+    ) {
+      continue;
+    }
 
     const targetAheadOfBase = Number(cmp.data?.behind_by ?? 0);
     const baseAheadOfTarget = Number(cmp.data?.ahead_by ?? 0);
@@ -2739,6 +2746,11 @@ async function verifyReleaseHeadChecks(gh, prNumber, headSha, requiredChecks = [
     }
     allCheckRuns.push(...checksRes.data.check_runs);
     if (checksRes.data.check_runs.length < 100) break;
+    if (page === 10) {
+      throw new ActionRuntimeError(
+        `Commit ${headSha} exceeded 1000 check-runs pagination limit; refusing fail-open merge.`
+      );
+    }
   }
 
   const statusRes = await gh.rest(`/repos/${gh.repository}/commits/${headSha}/status`);
@@ -2746,6 +2758,27 @@ async function verifyReleaseHeadChecks(gh, prNumber, headSha, requiredChecks = [
     throw new ActionRuntimeError(
       `Failed to verify commit statuses for ${headSha} (HTTP ${statusRes.status}).`
     );
+  }
+  const allStatuses = Array.isArray(statusRes.data.statuses) ? [...statusRes.data.statuses] : [];
+  if (Number(statusRes.data.total_count ?? allStatuses.length) > allStatuses.length) {
+    for (let sPage = 1; sPage <= 10; sPage += 1) {
+      const pageRes = await gh.rest(
+        `/repos/${gh.repository}/commits/${headSha}/statuses?per_page=100&page=${sPage}`
+      );
+      if (!pageRes.ok || !Array.isArray(pageRes.data)) {
+        throw new ActionRuntimeError(
+          `Failed to paginate commit statuses for ${headSha} (HTTP ${pageRes.status}).`
+        );
+      }
+      if (sPage === 1) allStatuses.length = 0;
+      allStatuses.push(...pageRes.data);
+      if (pageRes.data.length < 100) break;
+      if (sPage === 10) {
+        throw new ActionRuntimeError(
+          `Commit ${headSha} exceeded 1000 commit statuses pagination limit; refusing fail-open merge.`
+        );
+      }
+    }
   }
 
   const activeCheckRuns = await filterSupersededActionCheckRuns(gh, headSha, allCheckRuns);
@@ -2764,7 +2797,7 @@ async function verifyReleaseHeadChecks(gh, prNumber, headSha, requiredChecks = [
   }
 
   const seenContexts = new Set();
-  const rawStatuses = Array.isArray(statusRes.data.statuses) ? statusRes.data.statuses : [];
+  const rawStatuses = allStatuses;
   for (const item of rawStatuses) {
     const context = String(item?.context || "status");
     if (seenContexts.has(context)) continue;
@@ -3047,7 +3080,7 @@ export async function runPrMergeMode(gh, event, config) {
   }
 
   const pr = prRes.data;
-  if (pr.state !== "open" || (!isSyncDevCommand && pr.draft)) {
+  if (pr.state !== "open" || pr.draft) {
     throw new ActionRuntimeError(`Pull Request #${prNumber} must be open and non-draft to merge.`);
   }
 
@@ -3091,6 +3124,38 @@ export async function runPrMergeMode(gh, event, config) {
 
     const releaseStem = getReleaseStem(config);
     if (isSystemMainToDevSyncBranch(headRef, config.mainBranch)) {
+      const syncReviewsRes = await gh.rest(
+        `/repos/${gh.repository}/pulls/${prNumber}/reviews?per_page=100&page=1`
+      );
+      if (!syncReviewsRes.ok || !Array.isArray(syncReviewsRes.data)) {
+        throw new ActionRuntimeError(
+          `Failed to verify Pull Request #${prNumber} reviews (HTTP ${syncReviewsRes.status}).`
+        );
+      }
+      const latestSyncReviews = new Map();
+      for (const rv of syncReviewsRes.data) {
+        const st = String(rv?.state || "").toUpperCase();
+        const lg = String(rv?.user?.login || "").trim();
+        if (!lg) continue;
+        if (st === "APPROVED" || st === "CHANGES_REQUESTED") {
+          latestSyncReviews.set(lg.toLowerCase(), {
+            login: lg,
+            state: st,
+            commitId: typeof rv?.commit_id === "string" ? rv.commit_id.trim() : "",
+            isBot: rv?.user?.type === "Bot" || lg.toLowerCase().endsWith("[bot]"),
+          });
+        } else if (st === "DISMISSED") {
+          latestSyncReviews.delete(lg.toLowerCase());
+        }
+      }
+      const syncBlockers = [...latestSyncReviews.values()]
+        .filter((r) => r.state === "CHANGES_REQUESTED")
+        .map((r) => r.login);
+      if (syncBlockers.length > 0) {
+        const msg = `Cannot sync: Pull Request #${prNumber} has active CHANGES_REQUESTED review(s) from ${syncBlockers.join(", ")}.`;
+        await gh.upsertBotComment(prNumber, PR_GUARD_MARKER, `⛔ **Sync Blocked**\n\n- ${msg}`);
+        throw new ActionRuntimeError(msg);
+      }
       const promoted = await promoteSyncBranchLinearlyOntoDev({
         gh,
         config,
@@ -4272,6 +4337,10 @@ export async function promoteSyncBranchLinearlyOntoDev({
   }
 
   for (const issueNum of extractLinkedIssueNumbers(prBody || "")) {
+    const issueCheck = await gh.rest(`${repoBase}/issues/${issueNum}`).catch(() => null);
+    if (issueCheck?.ok && issueCheck.data && !Array.isArray(issueCheck.data) && issueCheck.data.pull_request) {
+      continue;
+    }
     await gh
       .rest(`${repoBase}/issues/${issueNum}`, {
         method: "PATCH",
