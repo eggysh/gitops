@@ -288,21 +288,30 @@ if (!existsSync(actionYmlFull)) {
 
   const skipDirs = new Set([".git", "node_modules", ".next", "dist", "coverage", ".turbo", ".test-build", "out", "build", "target"]);
   const headerExts = new Set([".ts", ".tsx", ".mjs", ".js", ".mts", ".cts", ".rs", ".css"]);
-  const FORBIDDEN_FULL_NAME_SHA256 = "e2d8226c3718b7bc4eddd04c2db55dc823f218e8953f92fdecf90990f8289e49";
-  const FORBIDDEN_EMAIL_LOCAL_SHA256 = "f6b4e8865fb2bbb23ac48a2353c3b909ef011e171f87333f42751b8c7664a378";
+  const FORBIDDEN_IDENTITY_SHA256 = new Set([
+    "e2d8226c3718b7bc4eddd04c2db55dc823f218e8953f92fdecf90990f8289e49",
+    "f6b4e8865fb2bbb23ac48a2353c3b909ef011e171f87333f42751b8c7664a378",
+  ]);
   const sha256Hex = (value) => createHash("sha256").update(value, "utf8").digest("hex");
   function containsForbiddenIdentity(text) {
-    const nameCandidateRe = /\bmuhammad\s+([a-z]+)\s+rendra\b/gi;
-    for (const m of text.matchAll(nameCandidateRe)) {
-      if (sha256Hex(`muhammad ${m[1].toLowerCase()} rendra`) === FORBIDDEN_FULL_NAME_SHA256) {
-        return true;
+    const lower = String(text ?? "").toLowerCase();
+    const candidates = new Set();
+    const words = lower.match(/[a-z0-9]+/g) || [];
+    for (let i = 0; i < words.length; i += 1) {
+      if (words[i].length >= 12) candidates.add(words[i]);
+      if (i + 2 < words.length) {
+        candidates.add(`${words[i]} ${words[i + 1]} ${words[i + 2]}`);
+        candidates.add(`${words[i]}${words[i + 1]}${words[i + 2]}`);
       }
     }
-    const emailCandidateRe = /\b([a-z0-9._%+-]{6,40})@/gi;
-    for (const m of text.matchAll(emailCandidateRe)) {
-      if (sha256Hex(m[1].toLowerCase()) === FORBIDDEN_EMAIL_LOCAL_SHA256) {
-        return true;
+    for (const m of lower.matchAll(/([a-z0-9._%+-]{6,40})@/g)) {
+      if (m[1]) {
+        candidates.add(m[1]);
+        candidates.add(m[1].replace(/[^a-z0-9]/g, ""));
       }
+    }
+    for (const cand of candidates) {
+      if (FORBIDDEN_IDENTITY_SHA256.has(sha256Hex(cand))) return true;
     }
     return false;
   }

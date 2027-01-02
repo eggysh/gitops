@@ -723,7 +723,7 @@ export function createGitHubClient({
         force: false,
         timeoutMs,
       });
-      let verified = true;
+      let verified = false;
       const verifyRes = await rest(
         `/repos/${repository}/git/tags/${encodeURIComponent(pushed.tagSha)}`
       );

@@ -1789,5 +1789,108 @@ describe("action/main.mjs and action/post.mjs unit tests", () => {
     } finally {
       await new Promise((r) => failClosedServer.close(r));
     }
+
+    // 7. promoteSyncBranchLinearlyOntoDev also fails closed when dev diverged backwards (ahead_by=0, behind_by=2)
+    const rewoundGh = {
+      repository: "eggysh/gitops",
+      async rest(path) {
+        if (path === "/repos/eggysh/gitops") return { ok: true, status: 200, data: { node_id: "R_1" } };
+        if (path.endsWith("/git/ref/heads/main")) return { ok: true, status: 200, data: { object: { sha: SHA_1 } } };
+        if (path.endsWith("/git/ref/heads/dev")) return { ok: true, status: 200, data: { object: { sha: SHA_3 } } };
+        if (path.includes(`/compare/${SHA_1}...${SHA_1}`)) return { ok: true, status: 200, data: { behind_by: 0, ahead_by: 0, commits: [] } };
+        if (path.includes(`/compare/${SHA_2}...${SHA_3}`)) {
+          return { ok: true, status: 200, data: { status: "behind", ahead_by: 0, behind_by: 2, commits: [] } };
+        }
+        return { ok: true, status: 200, data: {} };
+      },
+    };
+    const rewoundRes = await handlersMod.promoteSyncBranchLinearlyOntoDev({
+      gh: rewoundGh,
+      config: gitopsMod.resolveRepoEggyConfig(JSON.stringify({ mainBranch: "main", devBranch: "dev" })),
+      prNumber: 100,
+      prBody: gitopsMod.encodeTier3SyncMetaComment({ mainSha: SHA_1, baseDevSha: SHA_2, tag: "v1.0.1" }),
+      headRef: "chore/sync-main-v1-0-1",
+      headSha: SHA_1,
+      pollDelayMs: 0,
+    });
+    assert.equal(rewoundRes.status, "conflict");
+    assert.match(rewoundRes.reason, /diverged from expected base/);
+
+    // 8. OIDC tag-sign fails closed on 404 for official staging Eggy brokers (api-stg.eggy.sh) and rejects >256 KiB responses
+    let sendOversized = false;
+    const oidcEdgeServer = http.createServer((req, res) => {
+      if (req.url?.startsWith("/oidc-token")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ value: "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJyZXBvIn0.c2ln" }));
+        return;
+      }
+      if (sendOversized) {
+        res.writeHead(200, {
+          "Content-Type": "application/json",
+          "Content-Length": "300000",
+        });
+        res.end("x".repeat(300_000));
+        return;
+      }
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Not Found" }));
+    });
+    await new Promise((r) => oidcEdgeServer.listen(0, "127.0.0.1", r));
+    const origFetch = globalThis.fetch;
+    try {
+      const oPort = oidcEdgeServer.address().port;
+      globalThis.fetch = async (input, init) => {
+        const u = String(input);
+        if (u === "https://api-stg.eggy.sh/api/tag-sign") {
+          return new Response(JSON.stringify({ error: "Not Found" }), {
+            status: 404,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return origFetch(input, init);
+      };
+      await assert.rejects(
+        () =>
+          oidcMod.requestCloudSignedTagsViaOidc({
+            brokerUrl: "https://api-stg.eggy.sh",
+            tag: "v0.5.10",
+            commitSha: SHA_1,
+            message: "Release v0.5.10",
+            requireSigned: false,
+            env: {
+              ACTIONS_ID_TOKEN_REQUEST_URL: `http://127.0.0.1:${oPort}/oidc-token`,
+              ACTIONS_ID_TOKEN_REQUEST_TOKEN: "tok",
+            },
+          }),
+        /refusing to fall back to an unsigned lightweight tag/
+      );
+      sendOversized = true;
+      await assert.rejects(
+        () =>
+          oidcMod.requestCloudSignedTagsViaOidc({
+            brokerUrl: `http://127.0.0.1:${oPort}`,
+            tag: "v0.5.10",
+            commitSha: SHA_1,
+            message: "Release v0.5.10",
+            requireSigned: false,
+            env: {
+              ACTIONS_ID_TOKEN_REQUEST_URL: `http://127.0.0.1:${oPort}/oidc-token`,
+              ACTIONS_ID_TOKEN_REQUEST_TOKEN: "tok",
+            },
+          }),
+        /exceeded 262144 bytes limit/
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+      await new Promise((r) => oidcEdgeServer.close(r));
+    }
+
+    // 9. .githooks enforce verify-security.mjs and lock release/v* & hotfix/v* locally
+    const preCommitTxt = readFileSync(new URL("../../.githooks/pre-commit", import.meta.url), "utf8");
+    const preMergeTxt = readFileSync(new URL("../../.githooks/pre-merge-commit", import.meta.url), "utf8");
+    const refTxTxt = readFileSync(new URL("../../.githooks/reference-transaction", import.meta.url), "utf8");
+    assert.match(preCommitTxt, /scripts\/verify-security\.mjs/);
+    assert.match(preMergeTxt, /"\$locked"\/v\*/);
+    assert.match(refTxTxt, /"refs\/heads\/\$locked"\/v\*/);
   });
 });

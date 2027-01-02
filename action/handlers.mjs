@@ -3586,6 +3586,15 @@ export async function runReleaseMode(
             ft?.status === "updated" ||
             ft?.status === "skipped"
         );
+      if (
+        desiredFloatingTags.length > 0 &&
+        !floatingTagsAlreadySyncedViaCloud &&
+        oidcTagSign?.requireSigned
+      ) {
+        throw new ActionRuntimeError(
+          `Cloud tag signing broker did not return complete signed floating tag confirmations for ${target.tag}; refusing unsigned REST fallback while require-signed is active.`
+        );
+      }
     } else {
       const createdTag = await gh.createSignedReleaseTag(
         target.tag,
@@ -4163,10 +4172,15 @@ export async function promoteSyncBranchLinearlyOntoDev({
       return { status: "skipped", reason: `Failed to inspect concurrent drift on '${config.devBranch}'.` };
     }
     const driftCommits = Array.isArray(driftCmp.data?.commits) ? driftCmp.data.commits : [];
-    if (Number(driftCmp.data?.ahead_by ?? 0) > 0 && driftCommits.length > 0) {
+    const aheadCount = Number(driftCmp.data?.ahead_by ?? 0);
+    const behindCount = Number(driftCmp.data?.behind_by ?? 0);
+    if (aheadCount > 0 || behindCount > 0 || driftCmp.data?.status !== "identical") {
       return {
         status: "conflict",
-        reason: `'${config.devBranch}' advanced by ${driftCommits.length} commit(s) since this sync PR was opened (${meta.baseDevSha.slice(0, 7)} -> ${liveDevSha.slice(0, 7)}). Rebase or re-sync '${headRef}' onto latest '${config.devBranch}' before running /sync-dev so resolved conflicts cannot be silently overwritten.`,
+        reason:
+          aheadCount > 0 && driftCommits.length > 0
+            ? `'${config.devBranch}' advanced by ${driftCommits.length} commit(s) since this sync PR was opened (${meta.baseDevSha.slice(0, 7)} -> ${liveDevSha.slice(0, 7)}). Rebase or re-sync '${headRef}' onto latest '${config.devBranch}' before running /sync-dev so resolved conflicts cannot be silently overwritten.`
+            : `'${config.devBranch}' diverged from expected base ${meta.baseDevSha.slice(0, 7)} (now ${liveDevSha.slice(0, 7)}). Re-sync '${headRef}' onto latest '${config.devBranch}' before running /sync-dev.`,
       };
     }
   }
