@@ -2150,5 +2150,118 @@ describe("action/main.mjs and action/post.mjs unit tests", () => {
       gitopsMod.resolveRepoEggyConfig(JSON.stringify({ mainBranch: "main", devBranch: "dev" }))
     );
     assert.equal(syncCmpCount, 2);
+
+    // 13. Retry existingSameTag floating-tag requireSigned check & re-synced sync branch drift recovery
+    const retryTagBroker = createServer((req, res) => {
+      if (req.url?.startsWith("/oidc-token")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ value: "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJyZXBvIn0.c2ln" }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          tag: "v0.5.10",
+          tag_sha: SHA_2,
+          commit_sha: SHA_1,
+          verified: true,
+          floating_tags: [],
+        })
+      );
+    });
+    await new Promise((r) => retryTagBroker.listen(0, "127.0.0.1", r));
+    const rtPort = retryTagBroker.address().port;
+    const prevFetch3 = globalThis.fetch;
+    globalThis.fetch = (input, init) => {
+      const u = String(input);
+      if (u.startsWith(`http://127.0.0.1:${rtPort}`)) return prevFetch3(input, init);
+      return Promise.reject(new Error(`Unexpected URL ${u}`));
+    };
+    try {
+      const retryRelGh = {
+        repository: "eggysh/gitops",
+        async listAllTags() {
+          return [{ name: "v0.5.10", sha: SHA_1 }];
+        },
+        async rest(p) {
+          if (p.endsWith(`/commits/${SHA_1}`)) {
+            return {
+              ok: true,
+              status: 200,
+              data: {
+                parents: [{ sha: SHA_2 }, { sha: SHA_3 }],
+                commit: { message: "release: v0.5.10 (#176)" },
+              },
+            };
+          }
+          if (p.includes("/releases/tags/v0.5.10")) {
+            return { ok: true, status: 200, data: { html_url: "https://github.com/eggysh/gitops/releases/tag/v0.5.10" } };
+          }
+          if (p.includes("/compare/")) {
+            return { ok: true, status: 200, data: { commits: [] } };
+          }
+          return { ok: true, status: 200, data: [] };
+        },
+      };
+      await assert.rejects(
+        () =>
+          handlersMod.runReleaseMode(retryRelGh, gitopsMod.resolveRepoEggyConfig(JSON.stringify({ syncFloatingTags: true })), {
+            headSha: SHA_1,
+            gitRef: "refs/heads/main",
+            oidcTagSign: {
+              brokerUrl: `http://127.0.0.1:${rtPort}`,
+              requireSigned: true,
+              env: {
+                ACTIONS_ID_TOKEN_REQUEST_URL: `http://127.0.0.1:${rtPort}/oidc-token`,
+                ACTIONS_ID_TOKEN_REQUEST_TOKEN: "tok",
+              },
+            },
+            env: {},
+          }),
+        /refusing unsigned REST fallback while require-signed is active/
+      );
+    } finally {
+      globalThis.fetch = prevFetch3;
+      await new Promise((r) => retryTagBroker.close(r));
+    }
+
+    // Re-synced headSha containing liveDevSha recovers from baseDevSha drift
+    const resyncedPromo = await handlersMod.promoteSyncBranchLinearlyOntoDev({
+      gh: {
+        repository: "eggysh/gitops",
+        async rest(p) {
+          if (p.endsWith("/git/ref/heads/main")) return { ok: true, status: 200, data: { object: { sha: SHA_1 } } };
+          if (p.endsWith("/git/ref/heads/dev")) return { ok: true, status: 200, data: { object: { sha: SHA_3 } } };
+          if (p === "/repos/eggysh/gitops") return { ok: true, status: 200, data: { node_id: "R_gitops" } };
+          if (p.includes(`/compare/${SHA_2}...${SHA_3}`)) {
+            return { ok: true, status: 200, data: { status: "ahead", ahead_by: 1, behind_by: 0, commits: [{ sha: SHA_3 }] } };
+          }
+          if (p.includes(`/compare/${SHA_3}...${SHA_1}`)) {
+            return { ok: true, status: 200, data: { status: "ahead", ahead_by: 1, behind_by: 0, commits: [] } };
+          }
+          if (p.includes("/compare/")) {
+            return { ok: true, status: 200, data: { status: "identical", ahead_by: 0, behind_by: 0, commits: [] } };
+          }
+          if (p.endsWith(`/git/commits/${SHA_1}`)) {
+            return { ok: true, status: 200, data: { tree: { sha: SHA_1 } } };
+          }
+          return { ok: true, status: 200, data: {} };
+        },
+        async graphql() {
+          return { ok: true, status: 200, data: { updateRefs: { clientMutationId: null } } };
+        },
+        async upsertBotComment() {
+          return { id: 1 };
+        },
+      },
+      config: gitopsMod.resolveRepoEggyConfig(JSON.stringify({ mainBranch: "main", devBranch: "dev" })),
+      prNumber: 98,
+      prTitle: "chore: sync main v0.5.9",
+      prBody: gitopsMod.encodeTier3SyncMetaComment({ mainSha: SHA_1, baseDevSha: SHA_2, tag: "v0.5.9" }),
+      headRef: "chore/sync-main-v0-5-9",
+      headSha: SHA_1,
+      pollDelayMs: 0,
+    });
+    assert.equal(resyncedPromo.status, "promoted");
   });
 });

@@ -3623,6 +3623,18 @@ export async function runReleaseMode(
 
   let tagVerified = false;
   let floatingTagsAlreadySyncedViaCloud = false;
+  const hasCompleteCloudFloatingTags = (cloudRes, expectedCount) =>
+    expectedCount > 0 &&
+    Array.isArray(cloudRes?.floatingTags) &&
+    cloudRes.floatingTags.length === expectedCount &&
+    cloudRes.floatingTags.every(
+      (ft) =>
+        typeof ft === "string" ||
+        ft?.status === "created" ||
+        ft?.status === "updated" ||
+        ft?.status === "skipped"
+    );
+
   if (!existingSameTag) {
     let cloudSigned = null;
     if (oidcTagSign) {
@@ -3641,16 +3653,10 @@ export async function runReleaseMode(
     }
     if (cloudSigned) {
       tagVerified = cloudSigned.verified;
-      floatingTagsAlreadySyncedViaCloud =
-        desiredFloatingTags.length > 0 &&
-        cloudSigned.floatingTags.length === desiredFloatingTags.length &&
-        cloudSigned.floatingTags.every(
-          (ft) =>
-            typeof ft === "string" ||
-            ft?.status === "created" ||
-            ft?.status === "updated" ||
-            ft?.status === "skipped"
-        );
+      floatingTagsAlreadySyncedViaCloud = hasCompleteCloudFloatingTags(
+        cloudSigned,
+        desiredFloatingTags.length
+      );
       if (
         desiredFloatingTags.length > 0 &&
         !floatingTagsAlreadySyncedViaCloud &&
@@ -3751,7 +3757,13 @@ export async function runReleaseMode(
           logWarning,
         });
       }
-      if (!syncedCloud) {
+      const retryFloatingComplete = hasCompleteCloudFloatingTags(syncedCloud, 2);
+      if (syncedCloud && !retryFloatingComplete && oidcTagSign?.requireSigned) {
+        throw new ActionRuntimeError(
+          `Cloud tag signing broker did not return complete signed floating tag confirmations for ${target.tag}; refusing unsigned REST fallback while require-signed is active.`
+        );
+      }
+      if (!retryFloatingComplete) {
         await gh.syncFloatingTag(majorTag, headSha, target.tag);
         await gh.syncFloatingTag(minorTag, headSha, target.tag);
       }
@@ -4240,13 +4252,23 @@ export async function promoteSyncBranchLinearlyOntoDev({
     const aheadCount = Number(driftCmp.data?.ahead_by ?? 0);
     const behindCount = Number(driftCmp.data?.behind_by ?? 0);
     if (aheadCount > 0 || behindCount > 0 || driftCmp.data?.status !== "identical") {
-      return {
-        status: "conflict",
-        reason:
-          aheadCount > 0 && driftCommits.length > 0
-            ? `'${config.devBranch}' advanced by ${driftCommits.length} commit(s) since this sync PR was opened (${meta.baseDevSha.slice(0, 7)} -> ${liveDevSha.slice(0, 7)}). Rebase or re-sync '${headRef}' onto latest '${config.devBranch}' before running /sync-dev so resolved conflicts cannot be silently overwritten.`
-            : `'${config.devBranch}' diverged from expected base ${meta.baseDevSha.slice(0, 7)} (now ${liveDevSha.slice(0, 7)}). Re-sync '${headRef}' onto latest '${config.devBranch}' before running /sync-dev.`,
-      };
+      const headContainsLiveDev = await gh.rest(
+        `${repoBase}/compare/${encodeURIComponent(liveDevSha)}...${encodeURIComponent(headSha)}`
+      );
+      const recoveredFromDrift = Boolean(
+        headContainsLiveDev.ok &&
+          typeof headContainsLiveDev.data?.behind_by === "number" &&
+          headContainsLiveDev.data.behind_by === 0
+      );
+      if (!recoveredFromDrift) {
+        return {
+          status: "conflict",
+          reason:
+            aheadCount > 0 && driftCommits.length > 0
+              ? `'${config.devBranch}' advanced by ${driftCommits.length} commit(s) since this sync PR was opened (${meta.baseDevSha.slice(0, 7)} -> ${liveDevSha.slice(0, 7)}). Rebase or re-sync '${headRef}' onto latest '${config.devBranch}' before running /sync-dev so resolved conflicts cannot be silently overwritten.`
+              : `'${config.devBranch}' diverged from expected base ${meta.baseDevSha.slice(0, 7)} (now ${liveDevSha.slice(0, 7)}). Re-sync '${headRef}' onto latest '${config.devBranch}' before running /sync-dev.`,
+        };
+      }
     }
   }
 
