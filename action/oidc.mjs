@@ -177,10 +177,51 @@ export function validateBrokerResponse(data, expectedRepository) {
   return { token, expiresAt: expiresAt || "", repository };
 }
 
+const MAX_OIDC_JSON_BYTES = 262_144;
+
 async function readJsonSafe(res) {
   try {
-    return await res.json();
-  } catch {
+    const declaredLen = Number(res.headers?.get?.("content-length") || "0");
+    if (Number.isFinite(declaredLen) && declaredLen > MAX_OIDC_JSON_BYTES) {
+      await res.body?.cancel?.().catch(() => undefined);
+      throw new ActionRuntimeError(
+        `OIDC broker response exceeded ${MAX_OIDC_JSON_BYTES} bytes limit.`
+      );
+    }
+    if (!res.body || typeof res.body.getReader !== "function") {
+      const txt = await res.text();
+      if (Buffer.byteLength(txt, "utf8") > MAX_OIDC_JSON_BYTES) {
+        throw new ActionRuntimeError(
+          `OIDC broker response exceeded ${MAX_OIDC_JSON_BYTES} bytes limit.`
+        );
+      }
+      return JSON.parse(txt.replace(/^\uFEFF/, ""));
+    }
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          total += value.byteLength;
+          if (total > MAX_OIDC_JSON_BYTES) {
+            await reader.cancel().catch(() => undefined);
+            throw new ActionRuntimeError(
+              `OIDC broker response exceeded ${MAX_OIDC_JSON_BYTES} bytes limit.`
+            );
+          }
+          chunks.push(value);
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const merged = Buffer.concat(chunks.map((c) => Buffer.from(c))).toString("utf8");
+    return JSON.parse(merged.replace(/^\uFEFF/, ""));
+  } catch (err) {
+    if (err instanceof ActionRuntimeError) throw err;
     return {};
   }
 }
@@ -313,7 +354,9 @@ export async function requestCloudSignedTagsViaOidc({
 }) {
   const brokerOrigin = normalizeBrokerUrl(brokerUrl || DEFAULT_BROKER_URL);
   const resolvedAudience = validateAudience(audience || brokerOrigin);
-  const isOfficialEggyBroker = brokerOrigin === DEFAULT_BROKER_URL;
+  const isOfficialEggyBroker = /^https:\/\/api(?:-(?:dev|stg|hot))?\.eggy\.sh$/i.test(
+    brokerOrigin
+  );
   const mustFailClosed = Boolean(requireSigned) || isOfficialEggyBroker;
 
   const requestUrl = env.ACTIONS_ID_TOKEN_REQUEST_URL;

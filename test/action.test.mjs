@@ -4719,6 +4719,9 @@ test("PR-G1 hardening: C-03 marker preservation & drift guard, C-04 pr-merge rev
         if (path.includes(`/compare/${SHA_MAIN}...${SHA_HEAD}`)) {
           return { ok: true, status: 200, data: { behind_by: behindBy, ahead_by: 1, commits: [] } };
         }
+        if (path.includes("/collaborators/reviewer3/permission")) {
+          return { ok: true, status: 200, data: { permission: "write" } };
+        }
         if (path.includes("/pulls/50/reviews")) return { ok: true, status: 200, data: reviews };
         return { ok: true, status: 200, data: [] };
       },

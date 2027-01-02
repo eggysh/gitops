@@ -195,7 +195,15 @@ export async function run(env = process.env) {
   if (gh.repository) {
     const readRepoEggyFile = async (refQuery = "") => {
       const res = await gh.rest(`/repos/${gh.repository}/contents/.github/eggy.json${refQuery}`);
-      if (!res.ok || !res.data || typeof res.data !== "object" || Array.isArray(res.data)) {
+      if (res.status === 404) {
+        return null;
+      }
+      if (!res.ok) {
+        throw new ActionRuntimeError(
+          `Failed to read '.github/eggy.json'${refQuery ? ` (${refQuery})` : ""} (HTTP ${res.status}); failing closed to avoid dropping repository governance rules.`
+        );
+      }
+      if (!res.data || typeof res.data !== "object" || Array.isArray(res.data)) {
         return null;
       }
       if (res.data.type !== "file" || res.data.target !== undefined) return null;
@@ -214,7 +222,12 @@ export async function run(env = process.env) {
       let loadedFromPreReleaseDev = false;
       if (rawEggyJson === null) {
         const tagsRes = await gh.rest(`/repos/${gh.repository}/tags?per_page=1`);
-        if (tagsRes.ok && Array.isArray(tagsRes.data) && tagsRes.data.length === 0) {
+        if (!tagsRes.ok) {
+          throw new ActionRuntimeError(
+            `Failed to inspect repository tags while resolving '.github/eggy.json' (HTTP ${tagsRes.status}).`
+          );
+        }
+        if (Array.isArray(tagsRes.data) && tagsRes.data.length === 0) {
           rawEggyJson = await readRepoEggyFile("?ref=dev");
           if (rawEggyJson === null) {
             rawEggyJson = await readRepoEggyFile("?ref=development");
@@ -231,7 +244,10 @@ export async function run(env = process.env) {
           : resolved;
       }
     } catch (err) {
-      if (err instanceof GitOpsError) throw err;
+      if (err instanceof GitOpsError || err instanceof ActionRuntimeError) throw err;
+      throw new ActionRuntimeError(
+        `Unexpected error reading '.github/eggy.json': ${err instanceof Error ? err.message : String(err)}`
+      );
     }
   }
 

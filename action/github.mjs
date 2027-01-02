@@ -483,7 +483,7 @@ export function createGitHubClient({
   graphqlUrl,
   serverUrl,
   trustedApiHost = "",
-  timeoutMs,
+  timeoutMs = 15_000,
   tagSigner = null,
 }) {
   if (!token) {
@@ -574,6 +574,7 @@ export function createGitHubClient({
   }
 
   async function graphql(query, variables = {}) {
+    const isMutation = /^\s*mutation\b/i.test(String(query || ""));
     let res;
     for (let attempt = 0; attempt <= MAX_TRANSIENT_RETRIES; attempt += 1) {
       try {
@@ -590,13 +591,13 @@ export function createGitHubClient({
           body: JSON.stringify({ query, variables }),
         });
       } catch (err) {
-        if (attempt < MAX_TRANSIENT_RETRIES) {
+        if (!isMutation && attempt < MAX_TRANSIENT_RETRIES) {
           await new Promise((r) => setTimeout(r, computeRetryDelayMs(null, attempt)));
           continue;
         }
         return { status: 0, ok: false, data: null, errors: [{ message: String(err?.message || err) }] };
       }
-      if (attempt < MAX_TRANSIENT_RETRIES && isRetryableStatus(res.status, "POST")) {
+      if (!isMutation && attempt < MAX_TRANSIENT_RETRIES && isRetryableStatus(res.status, "POST")) {
         await res.body?.cancel?.().catch(() => undefined);
         await new Promise((r) => setTimeout(r, computeRetryDelayMs(res, attempt)));
         continue;
@@ -642,15 +643,19 @@ export function createGitHubClient({
   }
 
   async function findCommentWithMarker(issueNumber, marker, findOptions = undefined) {
+    let latestMatch = null;
     for (let page = 1; page <= MAX_COMMENT_PAGES; page += 1) {
       const pageSuffix = page === 1 ? "" : `&page=${page}`;
       const res = await rest(`/repos/${repository}/issues/${issueNumber}/comments?per_page=100${pageSuffix}`);
-      if (!res.ok || !Array.isArray(res.data)) return null;
-      const found = res.data.find((c) => isTrustedBotComment(c, marker, findOptions));
-      if (found) return found;
+      if (!res.ok || !Array.isArray(res.data)) return latestMatch;
+      for (const c of res.data) {
+        if (isTrustedBotComment(c, marker, findOptions)) {
+          latestMatch = c;
+        }
+      }
       if (res.data.length < 100) break;
     }
-    return null;
+    return latestMatch;
   }
 
   async function upsertBotComment(issueNumber, marker, markdownBody) {
@@ -718,7 +723,7 @@ export function createGitHubClient({
         force: false,
         timeoutMs,
       });
-      let verified = true;
+      let verified = false;
       const verifyRes = await rest(
         `/repos/${repository}/git/tags/${encodeURIComponent(pushed.tagSha)}`
       );
