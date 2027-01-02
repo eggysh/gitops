@@ -1959,5 +1959,196 @@ describe("action/main.mjs and action/post.mjs unit tests", () => {
     });
     assert.equal(spoofedEggyTitleThirdPartyDiff.isEggyFirstPartyOnly, false);
     assert.equal(spoofedEggyTitleThirdPartyDiff.safeForAutoMerge, false);
+
+    const localActionWf = gitopsMod.evaluateDependabotPromoteSafetyGuard({
+      changedFiles: [
+        {
+          filename: ".github/workflows/ci.yml",
+          status: "modified",
+          patch: "@@ -10,1 +10,1 @@\n+      - uses: ./actions/local-helper",
+        },
+      ],
+      commitMessages: ["chore(deps): bump actions/checkout from 4.1.0 to 4.1.1"],
+    });
+    assert.equal(localActionWf.safeForAutoMerge, false);
+    assert.ok(localActionWf.reasons.includes("unpinned-workflow-action:.github/workflows/ci.yml"));
+
+    // 11. Cover /sync-dev CHANGES_REQUESTED block, /statuses pagination, check-runs 10-page cap, & PR-number skip on issue close
+    const syncBlockedGh = {
+      repository: "eggysh/gitops",
+      async rest(p) {
+        if (p.includes("/collaborators/mnrendra/permission")) return { ok: true, status: 200, data: { permission: "admin" } };
+        if (p === "/repos/eggysh/gitops/pulls/92") {
+          return {
+            ok: true,
+            status: 200,
+            data: {
+              number: 92,
+              state: "open",
+              draft: false,
+              title: "chore: sync main v0.5.9",
+              body: "Closes #91",
+              head: { ref: "chore/sync-main-v0-5-9", sha: SHA_1, repo: { full_name: "eggysh/gitops", fork: false } },
+              base: { ref: "dev", repo: { full_name: "eggysh/gitops", owner: { type: "User" } } },
+            },
+          };
+        }
+        if (p.endsWith("/git/ref/heads/main")) return { ok: true, status: 200, data: { object: { sha: SHA_1 } } };
+        if (p.includes(`/commits/${SHA_1}/check-runs`)) return { ok: true, status: 200, data: { check_runs: [] } };
+        if (p.endsWith(`/commits/${SHA_1}/status`)) {
+          return { ok: true, status: 200, data: { total_count: 2, statuses: [{ context: "ci/part-1", state: "success" }] } };
+        }
+        if (p.includes(`/commits/${SHA_1}/statuses?per_page=100&page=1`)) {
+          return { ok: true, status: 200, data: [{ context: "ci/part-1", state: "success" }, { context: "ci/part-2", state: "success" }] };
+        }
+        if (p.includes("/pulls/92/reviews")) {
+          return {
+            ok: true,
+            status: 200,
+            data: [
+              { user: { login: "alice", type: "User" }, state: "CHANGES_REQUESTED", commit_id: SHA_1 },
+              { user: { login: "alice", type: "User" }, state: "DISMISSED", commit_id: SHA_1 },
+              { user: { login: "coderabbitai[bot]", type: "Bot" }, state: "CHANGES_REQUESTED", commit_id: SHA_1 },
+            ],
+          };
+        }
+        return { ok: true, status: 200, data: {} };
+      },
+      async graphql() { return { ok: true, status: 200, data: {} }; },
+      async upsertBotComment() { return { id: 1 }; },
+    };
+    await assert.rejects(
+      () =>
+        handlersMod.runPrMergeMode(
+          syncBlockedGh,
+          { action: "created", issue: { number: 92, pull_request: {} }, comment: { body: "/sync-dev", author_association: "OWNER", user: { login: "mnrendra" } } },
+          gitopsMod.resolveRepoEggyConfig(JSON.stringify({ mainBranch: "main", devBranch: "dev", requiredChecks: ["ci/part-2"] }))
+        ),
+      /active CHANGES_REQUESTED review/
+    );
+
+    const overflowChecksGh = {
+      repository: "eggysh/gitops",
+      async rest(p) {
+        if (p.includes("/collaborators/mnrendra/permission")) return { ok: true, status: 200, data: { permission: "admin" } };
+        if (p === "/repos/eggysh/gitops/pulls/93") {
+          return {
+            ok: true,
+            status: 200,
+            data: {
+              number: 93,
+              state: "open",
+              draft: false,
+              title: "chore: sync main v0.5.9",
+              body: "",
+              head: { ref: "chore/sync-main-v0-5-9", sha: SHA_1, repo: { full_name: "eggysh/gitops", fork: false } },
+              base: { ref: "dev", repo: { full_name: "eggysh/gitops", owner: { type: "User" } } },
+            },
+          };
+        }
+        if (p.endsWith("/git/ref/heads/main")) return { ok: true, status: 200, data: { object: { sha: SHA_1 } } };
+        if (p.includes(`/commits/${SHA_1}/check-runs`)) {
+          return {
+            ok: true,
+            status: 200,
+            data: { check_runs: Array.from({ length: 100 }, (_, i) => ({ id: i + 1, name: `chk-${i}`, status: "completed", conclusion: "success" })) },
+          };
+        }
+        return { ok: true, status: 200, data: {} };
+      },
+      async graphql() { return { ok: true, status: 200, data: {} }; },
+      async upsertBotComment() { return { id: 1 }; },
+    };
+    await assert.rejects(
+      () =>
+        handlersMod.runPrMergeMode(
+          overflowChecksGh,
+          { action: "created", issue: { number: 93, pull_request: {} }, comment: { body: "/sync-dev", author_association: "OWNER", user: { login: "mnrendra" } } },
+          gitopsMod.resolveRepoEggyConfig(JSON.stringify({ mainBranch: "main", devBranch: "dev" }))
+        ),
+      /exceeded 1000 check-runs pagination limit/
+    );
+
+    // Chunked OIDC stream > 256 KiB without Content-Length + syncBranchOntoBaseZeroCommit CAS retry
+    const chunkedOidcSrv = createServer((req, res) => {
+      if (req.url?.startsWith("/oidc-token")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ value: "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJyZXBvIn0.c2ln" }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json", "transfer-encoding": "chunked" });
+      res.write('{"blob":"' + "y".repeat(150_000));
+      res.end("z".repeat(150_000) + '"}');
+    });
+    await new Promise((r) => chunkedOidcSrv.listen(0, "127.0.0.1", r));
+    const cPort = chunkedOidcSrv.address().port;
+    const prevFetch2 = globalThis.fetch;
+    globalThis.fetch = (input, init) => {
+      const u = String(input);
+      if (u.startsWith(`http://127.0.0.1:${cPort}`)) return prevFetch2(input, init);
+      return Promise.reject(new Error(`Unexpected URL ${u}`));
+    };
+    try {
+      await assert.rejects(
+        () =>
+          oidcMod.requestCloudSignedTagsViaOidc({
+            brokerUrl: `http://127.0.0.1:${cPort}`,
+            tag: "v0.5.10",
+            commitSha: SHA_1,
+            message: "Release v0.5.10",
+            requireSigned: false,
+            env: {
+              ACTIONS_ID_TOKEN_REQUEST_URL: `http://127.0.0.1:${cPort}/oidc-token`,
+              ACTIONS_ID_TOKEN_REQUEST_TOKEN: "tok",
+            },
+          }),
+        /exceeded 262144 bytes limit/
+      );
+    } finally {
+      globalThis.fetch = prevFetch2;
+      await new Promise((r) => chunkedOidcSrv.close(r));
+    }
+
+    let syncCmpCount = 0;
+    const casRetryGh = {
+      repository: "eggysh/gitops",
+      async rest(p) {
+        if (p.includes("/collaborators/mnrendra/permission")) return { ok: true, status: 200, data: { permission: "admin" } };
+        if (p === "/repos/eggysh/gitops/pulls/96") {
+          return {
+            ok: true,
+            status: 200,
+            data: {
+              number: 96,
+              state: "open",
+              draft: false,
+              title: "chore: sync main",
+              body: "",
+              head: { ref: "main", sha: SHA_1, repo: { full_name: "eggysh/gitops", fork: false } },
+              base: { ref: "dev", repo: { full_name: "eggysh/gitops", owner: { type: "User" } } },
+            },
+          };
+        }
+        if (p.endsWith("/git/ref/heads/main")) return { ok: true, status: 200, data: { object: { sha: SHA_1 } } };
+        if (p.endsWith("/git/ref/heads/dev")) return { ok: true, status: 200, data: { object: { sha: SHA_2 } } };
+        if (p === "/repos/eggysh/gitops") return { ok: true, status: 200, data: { node_id: "R_gitops" } };
+        if (p.includes("/compare/dev...")) {
+          syncCmpCount += 1;
+          if (syncCmpCount === 1) {
+            return { ok: true, status: 200, data: { base_commit: { sha: SHA_3 }, ahead_by: 1, behind_by: 0 } };
+          }
+          return { ok: true, status: 200, data: { base_commit: { sha: SHA_2 }, ahead_by: 1, behind_by: 0 } };
+        }
+        return { ok: true, status: 200, data: [] };
+      },
+      async graphql() { return { ok: true, status: 200, data: { updateRefs: { clientMutationId: null } } }; },
+      async upsertBotComment() { return { id: 1 }; },
+    };
+    await handlersMod.runPrMergeMode(
+      casRetryGh,
+      { action: "created", issue: { number: 96, pull_request: {} }, comment: { body: "/sync-dev", author_association: "OWNER", user: { login: "mnrendra" } } },
+      gitopsMod.resolveRepoEggyConfig(JSON.stringify({ mainBranch: "main", devBranch: "dev" }))
+    );
+    assert.equal(syncCmpCount, 2);
   });
 });
