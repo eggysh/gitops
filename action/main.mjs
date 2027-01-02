@@ -133,6 +133,9 @@ export async function run(env = process.env) {
   const brokerUrlInput = getInput("broker-url", DEFAULT_BROKER_URL, env);
   const audienceInput = getInput("audience", "", env);
   const rawUseOidcInput = getInput("use-oidc", "auto", env);
+  const isExplicitUseOidc = ["true", "1", "yes"].includes(
+    String(rawUseOidcInput || "").trim().toLowerCase()
+  );
   const shouldUseOidc = resolveUseOidc(rawUseOidcInput, explicitToken, mode, env);
 
   let token = explicitToken || env.GITHUB_TOKEN || "";
@@ -149,6 +152,7 @@ export async function run(env = process.env) {
         shouldRevoke,
         trustedApiHost,
         timeoutMs,
+        exportOutputs: mode === "token",
         env,
         logWarning,
         sanitizeMessage,
@@ -157,7 +161,7 @@ export async function run(env = process.env) {
       oidcTokenMinted = true;
     } catch (err) {
       const fallbackToken = explicitToken || String(env.GITHUB_TOKEN || "").trim();
-      if (mode !== "token" && mode !== "pr-merge" && fallbackToken) {
+      if (!isExplicitUseOidc && mode !== "token" && mode !== "pr-merge" && fallbackToken) {
         logWarning(
           `OIDC token minting unavailable (${err?.message || err}); falling back to ${explicitToken ? "explicit github-token" : "runner GITHUB_TOKEN"}.`
         );
@@ -231,9 +235,9 @@ export async function run(env = process.env) {
     }
   }
 
-  if (rawMode === "auto" && repoConfig?.gitopsMode === "app") {
+  if (mode !== "token" && repoConfig?.gitopsMode === "app") {
     console.log(
-      "Repository '.github/eggy.json' sets gitopsMode='app'; skipping duplicate GitHub Action execution."
+      `Repository '.github/eggy.json' sets gitopsMode='app'; skipping duplicate GitHub Action execution for mode '${mode}'.`
     );
     setOutput("skipped", "gitops-mode-app", env);
     return;

@@ -475,6 +475,48 @@ const WORKFLOW_FILE_PATH_RE = /^\.github\/workflows\/[A-Za-z0-9_.-]+\.ya?ml$/;
 const PACKAGE_JSON_PATH_RE = /(?:^|\/)package\.json$/;
 const LIFECYCLE_SCRIPT_RE =
   /^\+\s*"(?:preinstall|install|postinstall|preuninstall|uninstall|postuninstall|preprepare|prepare|postprepare|prepublish|prepublishOnly|prepack|postpack)"\s*:/;
+const ALLOWED_DEPENDABOT_DEP_BLOCK_KEY_RE =
+  /^\s*"(?:dependencies|devDependencies|peerDependencies|optionalDependencies|overrides|resolutions)"\s*:\s*\{\s*$/;
+const SEMVER_COMPARATOR_TOKEN_RE =
+  /^(?:\*|[xX]|(?:\^|~|>=?|<=?|=)?v?\d+(?:\.(?:\d+|[xX*])){0,2}(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$/;
+
+function isAllowedDependabotPackageJsonValue(key, rawVal) {
+  const val = String(rawVal ?? "").trim();
+  if (!val || /[\r\n\0]/.test(val) || /(?:^|\s)\.\.?\//.test(val)) return false;
+  if (key === "packageManager") {
+    return /^(?:npm|pnpm|yarn|bun)@\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+sha(?:256|512)\.[0-9a-fA-F]+)?$/.test(
+      val
+    );
+  }
+  let rest = val;
+  if (/^workspace:/i.test(rest)) {
+    rest = rest.slice("workspace:".length).trim();
+    if (rest === "*" || rest === "^" || rest === "~") return true;
+  } else if (/^catalog:/i.test(rest)) {
+    rest = rest.slice("catalog:".length).trim();
+    return rest === "" || /^[A-Za-z0-9._-]+$/.test(rest);
+  } else if (/^(?:npm|jsr):/i.test(rest)) {
+    const protoMatch = rest.match(/^(?:npm|jsr):(@?[a-z0-9._/-]+)@(.+)$/i);
+    if (!protoMatch?.[2]) return false;
+    rest = protoMatch[2].trim();
+  }
+  const orBranches = rest.split(/\s*\|\|\s*/);
+  if (orBranches.length === 0) return false;
+  for (const branch of orBranches) {
+    const trimmed = branch.trim();
+    if (!trimmed) return false;
+    const hyphenParts = trimmed.split(/\s+-\s+/);
+    if (hyphenParts.length === 2) {
+      if (!hyphenParts.every((p) => SEMVER_COMPARATOR_TOKEN_RE.test(p.trim()))) return false;
+      continue;
+    }
+    const tokens = trimmed.split(/\s+/);
+    if (tokens.length > 3 || !tokens.every((tok) => SEMVER_COMPARATOR_TOKEN_RE.test(tok))) {
+      return false;
+    }
+  }
+  return true;
+}
 const SECURITY_ALERT_RE =
   /\b(?:CVE-\d{4}-\d{4,}|GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}|security\s+update|vulnerability)\b/i;
 
@@ -498,11 +540,83 @@ function splitCommitTitleAndBody(message) {
 export function evaluateDependabotPromoteSafetyGuard(input = {}) {
   const changedFiles = Array.isArray(input.changedFiles) ? input.changedFiles : [];
   const commitMessages = Array.isArray(input.commitMessages) ? input.commitMessages : [];
+  const hasExplicitCommitAuthors = input.commitAuthors !== undefined;
+  const commitAuthors = Array.isArray(input.commitAuthors) ? input.commitAuthors : [];
+  const rawAllowedBots = Array.isArray(input.allowedBotLogins)
+    ? input.allowedBotLogins
+    : DEFAULT_DEV_ALLOWED_BOTS;
+  const allowedBotLoginSet = new Set(
+    rawAllowedBots
+      .map((entry) => {
+        if (typeof entry === "object" && entry !== null) {
+          const objLogin =
+            typeof entry.actor === "string"
+              ? entry.actor
+              : typeof entry.login === "string"
+                ? entry.login
+                : "";
+          return objLogin.trim().toLowerCase();
+        }
+        const str = String(entry ?? "").trim().toLowerCase();
+        const colonIdx = str.indexOf(":");
+        return colonIdx === -1 ? str : str.slice(0, colonIdx).trim();
+      })
+      .filter((login) => login.length > 0 && !login.endsWith("/"))
+  );
   const policy = {
     blockOnWorkflowScriptChange: input.policy?.blockOnWorkflowScriptChange !== false,
     autoMergeOnlyMinorPatch: input.policy?.autoMergeOnlyMinorPatch !== false,
   };
   const reasons = [];
+  if (hasExplicitCommitAuthors && commitAuthors.length === 0) {
+    reasons.push("no-commit-authors");
+  }
+  for (const authorEntry of commitAuthors) {
+    const isObjectEntry = typeof authorEntry === "object" && authorEntry !== null;
+    const login =
+      typeof authorEntry === "string"
+        ? authorEntry.trim()
+        : isObjectEntry && typeof authorEntry.login === "string"
+          ? authorEntry.login.trim()
+          : "";
+    const lowerLogin = login.toLowerCase();
+    const explicitType =
+      isObjectEntry && typeof authorEntry.type === "string" ? authorEntry.type.trim() : "";
+    const hasCommitterField =
+      isObjectEntry && ("committerLogin" in authorEntry || "committer" in authorEntry);
+    const committerLogin = isObjectEntry
+      ? typeof authorEntry.committerLogin === "string"
+        ? authorEntry.committerLogin.trim()
+        : typeof authorEntry.committer?.login === "string"
+          ? authorEntry.committer.login.trim()
+          : ""
+      : "";
+    const committerType = isObjectEntry
+      ? typeof authorEntry.committerType === "string"
+        ? authorEntry.committerType.trim()
+        : typeof authorEntry.committer?.type === "string"
+          ? authorEntry.committer.type.trim()
+          : ""
+      : "";
+    const lowerCommitter = committerLogin.toLowerCase();
+    if (
+      !lowerLogin ||
+      !allowedBotLoginSet.has(lowerLogin) ||
+      (explicitType && explicitType.toLowerCase() !== "bot")
+    ) {
+      reasons.push(`untrusted-commit-author:${login || "unknown"}`);
+    } else if (isObjectEntry && authorEntry.verified !== true) {
+      reasons.push(`unverified-commit-author:${login}`);
+    } else if (
+      hasCommitterField &&
+      lowerCommitter !== "web-flow" &&
+      (!lowerCommitter ||
+        !allowedBotLoginSet.has(lowerCommitter) ||
+        (committerType && committerType.toLowerCase() !== "bot"))
+    ) {
+      reasons.push(`untrusted-commit-committer:${committerLogin || "unknown"}`);
+    }
+  }
   const labelsLower = new Set(
     (Array.isArray(input.labels) ? input.labels : [])
       .map((l) => String(l ?? "").trim().toLowerCase())
@@ -543,30 +657,82 @@ export function evaluateDependabotPromoteSafetyGuard(input = {}) {
           }
           continue;
         }
-        const addedLines = file.patch
-          .split(/\r?\n/)
-          .filter((line) => line.startsWith("+") && !line.startsWith("+++"));
+        const rawLines = file.patch.split(/\r?\n/);
+        const addedLines = rawLines.filter(
+          (line) => line.startsWith("+") && !line.startsWith("+++")
+        );
         if (WORKFLOW_FILE_PATH_RE.test(filename)) {
           for (const line of addedLines) {
-            if (/^\+\s*(?:-\s*)?run\s*:/.test(line)) {
-              reasons.push(`workflow-script-added:${filename}`);
+            if (/^\+\s*(?:#|$)/.test(line)) continue;
+            if (
+              /\bpull_request_target\b/.test(line) ||
+              /^\+\s*(?:permissions\s*:\s*['"]?write-all['"]?|(?:contents|actions|id-token|packages|deployments|security-events|statuses|checks|pull-requests|issues)\s*:\s*['"]?write['"]?)/.test(
+                line
+              )
+            ) {
+              reasons.push(`workflow-privilege-escalation:${filename}`);
               break;
             }
             const usesMatch = line.match(/^\+\s*(?:-\s*)?uses:\s*([^\s#]+)/);
-            const refSpec = usesMatch?.[1]?.replace(/^['"]|['"]$/g, "") || "";
-            if (
-              refSpec &&
-              !refSpec.startsWith("./") &&
-              !refSpec.startsWith("docker://") &&
-              (!/@[0-9a-f]{40}$/i.test(refSpec) || /@0{40}$/.test(refSpec))
-            ) {
-              reasons.push(`unpinned-workflow-action:${filename}`);
+            if (!usesMatch) {
+              reasons.push(`workflow-script-added:${filename}`);
               break;
+            }
+            const refSpec = usesMatch[1]?.replace(/^['"]|['"]$/g, "") || "";
+            if (refSpec && !refSpec.startsWith("./")) {
+              const validPinned = refSpec.startsWith("docker://")
+                ? /@sha256:[0-9a-f]{64}$/i.test(refSpec) && !/@sha256:0{64}$/i.test(refSpec)
+                : /@[0-9a-f]{40}$/i.test(refSpec) && !/@0{40}$/.test(refSpec);
+              if (!validPinned) {
+                reasons.push(`unpinned-workflow-action:${filename}`);
+                break;
+              }
             }
           }
         } else if (PACKAGE_JSON_PATH_RE.test(filename)) {
           if (addedLines.some((line) => LIFECYCLE_SCRIPT_RE.test(line))) {
             reasons.push(`package-lifecycle-script-modified:${filename}`);
+          } else {
+            let inScriptsOrBinBlock = false;
+            let scriptModified = false;
+            for (const rawLine of rawLines) {
+              if (rawLine.startsWith("@@")) {
+                inScriptsOrBinBlock = /"(?:scripts|bin)"\s*:\s*\{/.test(rawLine);
+                continue;
+              }
+              if (rawLine.startsWith("+++") || rawLine.startsWith("---")) continue;
+              const contentLine = rawLine.slice(1);
+              if (/^\s*"(?:scripts|bin)"\s*:/.test(contentLine)) {
+                if (rawLine.startsWith("+")) {
+                  scriptModified = true;
+                  break;
+                }
+                inScriptsOrBinBlock = /\{\s*$/.test(contentLine) || !/\}/.test(contentLine);
+                continue;
+              }
+              if (inScriptsOrBinBlock) {
+                if (rawLine.startsWith("+") && /\S/.test(contentLine)) {
+                  scriptModified = true;
+                  break;
+                }
+                if (/^\s*\}/.test(contentLine)) {
+                  inScriptsOrBinBlock = false;
+                }
+              }
+              if (rawLine.startsWith("+") && /\S/.test(contentLine)) {
+                if (/^\s*\},?\s*$/.test(contentLine) || ALLOWED_DEPENDABOT_DEP_BLOCK_KEY_RE.test(contentLine)) {
+                  continue;
+                }
+                const kv = contentLine.match(/^\s*"([^"\\]+)"\s*:\s*"((?:\\.|[^"\\])*)"\s*,?\s*$/);
+                if (!kv || !isAllowedDependabotPackageJsonValue(kv[1], kv[2])) {
+                  scriptModified = true;
+                  break;
+                }
+              }
+            }
+            if (scriptModified) {
+              reasons.push(`package-script-modified:${filename}`);
+            }
           }
         }
       }
@@ -1554,7 +1720,16 @@ export function resolveTargetBranchRule(matrix, baseRef) {
   return undefined;
 }
 
+const PRESERVED_EGGY_HTML_MARKERS_RE =
+  /<!--\s*(?:eggy-sync-meta\s*:[^\n>]*?|eggy-tier3-parked-alert)\s*-->/gi;
+
 export function buildPrDescription({ issue, commits = [], existingBody = "" }) {
+  const preservedMarkers = [];
+  for (const match of boundedBody(existingBody).matchAll(PRESERVED_EGGY_HTML_MARKERS_RE)) {
+    const marker = match[0].trim();
+    if (marker && !preservedMarkers.includes(marker)) preservedMarkers.push(marker);
+  }
+
   const breakingSet = [];
   for (const note of extractBreakingNotes(existingBody)) {
     const cleanNote = singleLine(note);
@@ -1608,7 +1783,7 @@ export function buildPrDescription({ issue, commits = [], existingBody = "" }) {
     metaSections.push(`commits:\n${commitLines.join("\n")}`);
   }
 
-  return [...topSections, ...metaSections].filter(Boolean).join("\n\n");
+  return [...topSections, ...metaSections, ...preservedMarkers].filter(Boolean).join("\n\n");
 }
 
 function matchesAnyPrefix(branchName, prefixes) {

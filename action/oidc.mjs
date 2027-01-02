@@ -191,6 +191,7 @@ export async function mintInstallationTokenViaOidc({
   shouldRevoke,
   trustedApiHost = "",
   timeoutMs,
+  exportOutputs = true,
   env = process.env,
   logWarning,
   sanitizeMessage,
@@ -207,7 +208,7 @@ export async function mintInstallationTokenViaOidc({
     );
   }
 
-  if (!env.GITHUB_OUTPUT) {
+  if (exportOutputs && !env.GITHUB_OUTPUT) {
     throw new ActionRuntimeError(
       "GITHUB_OUTPUT is not available; this action must run on a GitHub Actions runner."
     );
@@ -285,9 +286,11 @@ export async function mintInstallationTokenViaOidc({
     }
   }
 
-  setFileKeyValue(env.GITHUB_OUTPUT, "token", minted.token);
-  setFileKeyValue(env.GITHUB_OUTPUT, "expires-at", minted.expiresAt);
-  setFileKeyValue(env.GITHUB_OUTPUT, "repository", minted.repository);
+  if (exportOutputs && env.GITHUB_OUTPUT) {
+    setFileKeyValue(env.GITHUB_OUTPUT, "token", minted.token);
+    setFileKeyValue(env.GITHUB_OUTPUT, "expires-at", minted.expiresAt);
+    setFileKeyValue(env.GITHUB_OUTPUT, "repository", minted.repository);
+  }
 
   console.log(
     `Minted single-repo token for ${sanitizeMessage(minted.repository)} (expires ${sanitizeMessage(minted.expiresAt || "in 1h")}).`
@@ -308,21 +311,21 @@ export async function requestCloudSignedTagsViaOidc({
   env = process.env,
   logWarning,
 }) {
-  const requestUrl = env.ACTIONS_ID_TOKEN_REQUEST_URL;
-  const requestToken = env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
-  if (!requestUrl || !requestToken) {
-    if (requireSigned) {
-      throw new ActionRuntimeError(
-        "Cloud tag signing requires GitHub Actions OIDC ('permissions: id-token: write')."
-      );
-    }
-    return null;
-  }
-
   const brokerOrigin = normalizeBrokerUrl(brokerUrl || DEFAULT_BROKER_URL);
   const resolvedAudience = validateAudience(audience || brokerOrigin);
   const isOfficialEggyBroker = brokerOrigin === DEFAULT_BROKER_URL;
   const mustFailClosed = Boolean(requireSigned) || isOfficialEggyBroker;
+
+  const requestUrl = env.ACTIONS_ID_TOKEN_REQUEST_URL;
+  const requestToken = env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+  if (!requestUrl || !requestToken) {
+    if (mustFailClosed) {
+      throw new ActionRuntimeError(
+        "Cloud tag signing requires GitHub Actions OIDC ('permissions: id-token: write'); refusing to fall back to an unsigned tag."
+      );
+    }
+    return null;
+  }
 
   let oidcRes;
   try {
@@ -333,7 +336,7 @@ export async function requestCloudSignedTagsViaOidc({
     });
   } catch (err) {
     const msg = `Cloud tag signing OIDC token request failed (${err?.message || err})`;
-    if (requireSigned) {
+    if (mustFailClosed) {
       throw new ActionRuntimeError(`${msg}; refusing to fall back to an unsigned tag.`);
     }
     logWarning?.(`${msg}; falling back.`);
@@ -341,7 +344,7 @@ export async function requestCloudSignedTagsViaOidc({
   }
   if (!oidcRes.ok) {
     const msg = `Cloud tag signing OIDC endpoint returned HTTP ${oidcRes.status}`;
-    if (requireSigned) {
+    if (mustFailClosed) {
       throw new ActionRuntimeError(`${msg}; refusing to fall back to an unsigned tag.`);
     }
     logWarning?.(`${msg}; falling back.`);
@@ -353,7 +356,7 @@ export async function requestCloudSignedTagsViaOidc({
     oidcJwt.length > 8192 ||
     !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(oidcJwt)
   ) {
-    if (requireSigned) {
+    if (mustFailClosed) {
       throw new ActionRuntimeError(
         "Cloud tag signing OIDC endpoint returned an invalid JWT; refusing to fall back to an unsigned tag."
       );
@@ -399,9 +402,14 @@ export async function requestCloudSignedTagsViaOidc({
     );
     return null;
   }
+  const isUnenrolledRepoDecline =
+    data?.code === "REPOSITORY_NOT_ENROLLED" ||
+    (!data?.code &&
+      /not enrolled|not installed/i.test(typeof data?.error === "string" ? data.error : ""));
   if (
     (signRes.status === 401 || signRes.status === 403) &&
     !requireSigned &&
+    (!isOfficialEggyBroker || isUnenrolledRepoDecline) &&
     data?.code !== "COMMIT_NOT_ON_GOVERNED_BRANCH"
   ) {
     const reason = typeof data?.error === "string" ? data.error : `HTTP ${signRes.status}`;
