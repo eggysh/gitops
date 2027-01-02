@@ -1170,6 +1170,7 @@ export function clampPreReleaseDevGitopsConfig(resolved) {
   for (const [targetName, rule] of clampedTargets.entries()) {
     clampedTargets.set(targetName, {
       ...rule,
+      sameRepoForSources: true,
       allowedBots: (rule.allowedBots || []).filter(
         (bot) => bot.actor !== null && TRUSTED_PRE_RELEASE_BOTS.has(String(bot.actor).toLowerCase())
       ),
@@ -1178,6 +1179,9 @@ export function clampPreReleaseDevGitopsConfig(resolved) {
 
   return {
     ...resolved,
+    gitopsMode: "action",
+    devQueueLock: resolved.devQueueLock === "off" ? "branch" : resolved.devQueueLock,
+    dependabotMode: resolved.dependabotMode === "auto-merge" ? "draft-pool" : resolved.dependabotMode,
     branchAuthorAssociations: safeAssocs,
     branchMatrix: {
       ...resolved.branchMatrix,
@@ -1236,6 +1240,26 @@ function parseDependabotPromote(raw) {
       );
     }
     result.day = day;
+  }
+  if (raw.poolSoakHours !== undefined && raw.poolSoakHours !== null) {
+    const soak = Number(raw.poolSoakHours);
+    if (!Number.isFinite(soak) || soak < 0 || soak > 720) {
+      throw new GitOpsError("Invalid 'dependabotPromote.poolSoakHours' in .github/eggy.json (expected 0..720).");
+    }
+    result.poolSoakHours = Math.floor(soak);
+  }
+  if (raw.dormancyDays !== undefined && raw.dormancyDays !== null) {
+    const dormancy = Number(raw.dormancyDays);
+    if (!Number.isFinite(dormancy) || dormancy < 0 || dormancy > 365) {
+      throw new GitOpsError("Invalid 'dependabotPromote.dormancyDays' in .github/eggy.json (expected 0..365).");
+    }
+    result.dormancyDays = Math.floor(dormancy);
+  }
+  if (typeof raw.blockOnWorkflowScriptChange === "boolean") {
+    result.blockOnWorkflowScriptChange = raw.blockOnWorkflowScriptChange;
+  }
+  if (typeof raw.autoMergeOnlyMinorPatch === "boolean") {
+    result.autoMergeOnlyMinorPatch = raw.autoMergeOnlyMinorPatch;
   }
   return Object.keys(result).length > 0 ? result : undefined;
 }

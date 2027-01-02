@@ -1529,4 +1529,265 @@ describe("action/main.mjs and action/post.mjs unit tests", () => {
     assert.ok(policy.includes("https://github.com/eggysh/core/blob/main/src/blueprints/secret-env-policy.ts"));
     assert.ok(policy.includes("synced to `@eggysh/cli` and `@eggysh/platform`"));
   });
+
+  it("PR-G1: hardens org approval permission, MEMBER/sender authz, latestMatch comments, non-retry GraphQL mutations, pre-release clamp, and concurrent sync drift", async () => {
+    const SHA_1 = "1111111111111111111111111111111111111111";
+    const SHA_2 = "2222222222222222222222222222222222222222";
+    const SHA_3 = "3333333333333333333333333333333333333333";
+
+    // 1. Pre-release dev config clamping restricts gitopsMode, devQueueLock, dependabotMode, and sameRepoForSources
+    const rawPre = JSON.stringify({
+      gitopsMode: "app",
+      devQueueLock: "off",
+      dependabotMode: "auto-merge",
+      dependabotPromote: {
+        mode: "rolling-pr",
+        schedule: "weekly",
+        day: "wednesday",
+        poolSoakHours: 24,
+        dormancyDays: 7,
+        blockOnWorkflowScriptChange: true,
+        autoMergeOnlyMinorPatch: true,
+      },
+      branchMatrix: {
+        dev: { sameRepoForSources: false, allowedBots: [{ actor: "evil[bot]", prefix: "feat" }] },
+      },
+    });
+    const parsedPre = gitopsMod.resolveRepoEggyConfig(rawPre);
+    assert.equal(parsedPre.dependabotPromote.poolSoakHours, 24);
+    assert.equal(parsedPre.dependabotPromote.dormancyDays, 7);
+    assert.equal(parsedPre.dependabotPromote.blockOnWorkflowScriptChange, true);
+    assert.equal(parsedPre.dependabotPromote.autoMergeOnlyMinorPatch, true);
+    const clamped = gitopsMod.clampPreReleaseDevGitopsConfig(parsedPre);
+    assert.equal(clamped.gitopsMode, "action");
+    assert.equal(clamped.devQueueLock, "branch");
+    assert.equal(clamped.dependabotMode, "draft-pool");
+    for (const rule of clamped.branchMatrix.targets.values()) {
+      assert.equal(rule.sameRepoForSources, true);
+    }
+
+    // 2. findCommentWithMarker returns latestMatch (avoiding infinite duplicate comments on cross-bot 403) & graphql skips retry on mutation
+    const http = await import("node:http");
+    let graphqlAttempts = 0;
+    const server = http.createServer((req, res) => {
+      if (req.url === "/graphql") {
+        graphqlAttempts += 1;
+        res.writeHead(502, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ message: "bad gateway" }));
+        return;
+      }
+      if (req.url?.includes("/issues/55/comments")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify([
+            { id: 101, body: "<!-- eggy-gitops:pr-guard -->\nold", user: { login: "eggysh[bot]", type: "Bot" } },
+            { id: 202, body: "<!-- eggy-gitops:pr-guard -->\nnewest", user: { login: "github-actions[bot]", type: "Bot" } },
+          ])
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end("{}");
+    });
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    try {
+      const port = server.address().port;
+      const gh = githubMod.createGitHubClient({
+        token: "ghs_test_token_pr_g1",
+        repository: "eggysh/gitops",
+        apiUrl: `http://127.0.0.1:${port}`,
+        graphqlUrl: `http://127.0.0.1:${port}/graphql`,
+      });
+      const latest = await gh.findCommentWithMarker(55, "<!-- eggy-gitops:pr-guard -->");
+      assert.equal(latest?.id, 202, "findCommentWithMarker must return latest matching comment");
+      const mutRes = await gh.graphql("mutation { updateRefs(input: {}) { clientMutationId } }");
+      assert.equal(mutRes.ok, false);
+      assert.equal(graphqlAttempts, 1, "GraphQL mutations must never auto-retry on 502");
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
+
+    // 3. runIssueMode rejects read-only org MEMBER and triage sender editing an OWNER's issue
+    let branchPostCalled = false;
+    const issueGh = {
+      repository: "eggysh/gitops",
+      async rest(path, init = {}) {
+        if (init.method === "POST" && path.endsWith("/git/refs")) branchPostCalled = true;
+        if (path.includes("/collaborators/readonly-member/permission")) {
+          return { ok: true, status: 200, data: { permission: "read" } };
+        }
+        if (path.includes("/collaborators/triage-editor/permission")) {
+          return { ok: true, status: 200, data: { permission: "triage" } };
+        }
+        return { ok: true, status: 200, data: {} };
+      },
+      async upsertBotComment() {
+        return { id: 1 };
+      },
+    };
+    const issueCfg = {
+      ...gitopsMod.resolveRepoEggyConfig(JSON.stringify({ mainBranch: "main", devBranch: "dev" })),
+      env: {},
+    };
+    await handlersMod.runIssueMode(
+      issueGh,
+      {
+        action: "opened",
+        issue: {
+          number: 70,
+          title: "feat: unauthorized member branch",
+          author_association: "MEMBER",
+          user: { login: "readonly-member" },
+        },
+      },
+      issueCfg
+    );
+    assert.equal(branchPostCalled, false, "Read-only org MEMBER must not provision branches");
+    await handlersMod.runIssueMode(
+      issueGh,
+      {
+        action: "edited",
+        sender: { login: "triage-editor" },
+        issue: {
+          number: 71,
+          title: "feat: hijacked owner issue edit",
+          author_association: "OWNER",
+          user: { login: "mnrendra" },
+        },
+      },
+      issueCfg
+    );
+    assert.equal(branchPostCalled, false, "Triage sender editing OWNER issue must not provision branches");
+
+    // 4. Org release approval gate rejects APPROVED review from unprivileged external user (permission=none)
+    const orgMergeGh = {
+      repository: "eggysh/gitops",
+      async rest(path) {
+        if (path.includes("/collaborators/mnrendra/permission")) {
+          return { ok: true, status: 200, data: { permission: "admin" } };
+        }
+        if (path.includes("/collaborators/random-stranger/permission")) {
+          return { ok: true, status: 200, data: { permission: "none" } };
+        }
+        if (path === "/repos/eggysh/gitops/issues/87") {
+          return {
+            ok: true,
+            status: 200,
+            data: { number: 87, state: "open", title: "release: v0.9.1", author_association: "OWNER" },
+          };
+        }
+        if (path === "/repos/eggysh/gitops/pulls/88") {
+          return {
+            ok: true,
+            status: 200,
+            data: {
+              number: 88,
+              state: "open",
+              draft: false,
+              title: "release: v0.9.1",
+              body: "issues:\n- release: v0.9.1 (#87)",
+              user: { login: "mnrendra" },
+              head: { ref: "release/v0.9.1", sha: SHA_1, repo: { full_name: "eggysh/gitops", fork: false } },
+              base: { ref: "main", sha: SHA_2, repo: { full_name: "eggysh/gitops", owner: { type: "Organization" } } },
+            },
+          };
+        }
+        if (path.includes(`/commits/${SHA_1}/check-runs`)) {
+          return { ok: true, status: 200, data: { check_runs: [{ id: 1, name: "test", status: "completed", conclusion: "success" }] } };
+        }
+        if (path.endsWith(`/commits/${SHA_1}/status`)) {
+          return { ok: true, status: 200, data: { statuses: [] } };
+        }
+        if (path.endsWith("/git/ref/heads/main")) {
+          return { ok: true, status: 200, data: { object: { sha: SHA_2 } } };
+        }
+        if (path.includes(`/compare/${SHA_2}...${SHA_1}`)) {
+          return { ok: true, status: 200, data: { behind_by: 0, ahead_by: 1, commits: [] } };
+        }
+        if (path.includes("/pulls/88/reviews")) {
+          return {
+            ok: true,
+            status: 200,
+            data: [{ state: "APPROVED", commit_id: SHA_1, user: { login: "random-stranger", type: "User" } }],
+          };
+        }
+        return { ok: true, status: 200, data: [] };
+      },
+      async listAllTags() {
+        return [{ name: "v0.9.0", sha: SHA_2 }];
+      },
+      async upsertBotComment() {
+        return { id: 1 };
+      },
+    };
+    const orgCfg = {
+      ...gitopsMod.resolveRepoEggyConfig(JSON.stringify({ accountType: "organization", requiredChecks: ["test"] })),
+      env: {},
+    };
+    await assert.rejects(
+      () =>
+        handlersMod.runPrMergeMode(
+          orgMergeGh,
+          { action: "created", issue: { number: 88, pull_request: {} }, comment: { body: "/production", author_association: "OWNER", user: { login: "mnrendra" } } },
+          orgCfg
+        ),
+      /write\/maintain\/admin permission/
+    );
+
+    // 5. promoteSyncBranchLinearlyOntoDev fails closed with conflict when dev advanced concurrently past baseDevSha
+    const driftGh = {
+      repository: "eggysh/gitops",
+      async rest(path) {
+        if (path === "/repos/eggysh/gitops") return { ok: true, status: 200, data: { node_id: "R_1" } };
+        if (path.endsWith("/git/ref/heads/main")) return { ok: true, status: 200, data: { object: { sha: SHA_1 } } };
+        if (path.endsWith("/git/ref/heads/dev")) return { ok: true, status: 200, data: { object: { sha: SHA_3 } } };
+        if (path.includes(`/compare/${SHA_1}...${SHA_1}`)) return { ok: true, status: 200, data: { behind_by: 0, ahead_by: 0, commits: [] } };
+        if (path.includes(`/compare/${SHA_2}...${SHA_3}`)) {
+          return { ok: true, status: 200, data: { ahead_by: 1, commits: [{ sha: SHA_3 }] } };
+        }
+        return { ok: true, status: 200, data: {} };
+      },
+    };
+    const driftRes = await handlersMod.promoteSyncBranchLinearlyOntoDev({
+      gh: driftGh,
+      config: gitopsMod.resolveRepoEggyConfig(JSON.stringify({ mainBranch: "main", devBranch: "dev" })),
+      prNumber: 99,
+      prBody: gitopsMod.encodeTier3SyncMetaComment({ mainSha: SHA_1, baseDevSha: SHA_2, tag: "v1.0.0" }),
+      headRef: "chore/sync-main-v1-0-0",
+      headSha: SHA_1,
+      pollDelayMs: 0,
+    });
+    assert.equal(driftRes.status, "conflict");
+    assert.match(driftRes.reason, /advanced by 1 commit/);
+
+    // 6. main.mjs fails closed when .github/eggy.json returns non-404 HTTP 500 (never drops gitopsMode='app')
+    const failClosedServer = http.createServer((req, res) => {
+      if (req.url?.includes("/contents/.github/eggy.json")) {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ message: "upstream outage" }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end("{}");
+    });
+    await new Promise((r) => failClosedServer.listen(0, "127.0.0.1", r));
+    try {
+      const fPort = failClosedServer.address().port;
+      await assert.rejects(
+        () =>
+          mainMod.run({
+            GITHUB_EVENT_NAME: "issues",
+            GITHUB_REPOSITORY: "eggysh/gitops",
+            GITHUB_API_URL: `http://127.0.0.1:${fPort}`,
+            GITHUB_GRAPHQL_URL: `http://127.0.0.1:${fPort}/graphql`,
+            INPUT_MODE: "issue",
+            "INPUT_USE-OIDC": "false",
+            GITHUB_TOKEN: "ghs_test_token_pr_g1_fail_closed",
+          }),
+        /Failed to read '\.github\/eggy\.json'.*HTTP 500/
+      );
+    } finally {
+      await new Promise((r) => failClosedServer.close(r));
+    }
+  });
 });

@@ -3,6 +3,7 @@
  * @author Muhammad Rendra <https://github.com/mnrendra>
  * @license MIT
  */
+import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -287,7 +288,24 @@ if (!existsSync(actionYmlFull)) {
 
   const skipDirs = new Set([".git", "node_modules", ".next", "dist", "coverage", ".turbo", ".test-build", "out", "build", "target"]);
   const headerExts = new Set([".ts", ".tsx", ".mjs", ".js", ".mts", ".cts", ".rs", ".css"]);
-  const forbiddenIdentityRe = new RegExp("muhammad\\s+n" + "ur\\s+rendra|muhammadn" + "urrendra@", "i");
+  const FORBIDDEN_FULL_NAME_SHA256 = "e2d8226c3718b7bc4eddd04c2db55dc823f218e8953f92fdecf90990f8289e49";
+  const FORBIDDEN_EMAIL_LOCAL_SHA256 = "f6b4e8865fb2bbb23ac48a2353c3b909ef011e171f87333f42751b8c7664a378";
+  const sha256Hex = (value) => createHash("sha256").update(value, "utf8").digest("hex");
+  function containsForbiddenIdentity(text) {
+    const nameCandidateRe = /\bmuhammad\s+([a-z]+)\s+rendra\b/gi;
+    for (const m of text.matchAll(nameCandidateRe)) {
+      if (sha256Hex(`muhammad ${m[1].toLowerCase()} rendra`) === FORBIDDEN_FULL_NAME_SHA256) {
+        return true;
+      }
+    }
+    const emailCandidateRe = /\b([a-z0-9._%+-]{6,40})@/gi;
+    for (const m of text.matchAll(emailCandidateRe)) {
+      if (sha256Hex(m[1].toLowerCase()) === FORBIDDEN_EMAIL_LOCAL_SHA256) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   function verifyCopyrightWalk(dir, relPrefix = "") {
     for (const ent of readdirSync(dir, { withFileTypes: true })) {
@@ -319,7 +337,7 @@ if (!existsSync(actionYmlFull)) {
         continue;
       }
 
-      if (forbiddenIdentityRe.test(text)) {
+      if (containsForbiddenIdentity(text)) {
         fail(`${rel}: contains forbidden full legal name or personal email (see eggy/COPYRIGHT_AND_AUTHOR.md).`);
       }
 
