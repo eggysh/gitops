@@ -112,7 +112,8 @@ function walk(dir, prefix = "") {
       continue;
     }
     const ext = extname(ent.name).toLowerCase();
-    if (!TEXT_EXTS.has(ext) && !ent.name.startsWith(".env")) continue;
+    const isGitHook = rel.startsWith(".githooks/");
+    if (!TEXT_EXTS.has(ext) && !ent.name.startsWith(".env") && !isGitHook) continue;
     let buf;
     try {
       buf = readFileSync(full);

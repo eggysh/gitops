@@ -18,7 +18,7 @@ const MAX_SMART_HTTP_RESPONSE_BYTES = 4 * 1024 * 1024;
 const PKCS8_ED25519_DER_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
 const OPENSSH_MAGIC = Buffer.from("openssh-key-v1\0", "ascii");
 const REPO_NAME_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
-const COMMIT_SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
+const COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
 const TAG_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/;
 
 function isValidSignerEmail(raw) {
@@ -59,11 +59,13 @@ const PKCS8_PRIV_HEADER = ["-----BEGIN", "PRIVATE KEY-----"].join(" ");
 const PEM_BEGIN_MARKER = "-----BEGIN ";
 
 function parseOpensshEd25519PrivateKey(armored) {
+  const startIdx = armored.indexOf(OPENSSH_PRIV_HEADER);
+  const endIdx = armored.indexOf(OPENSSH_PRIV_FOOTER);
+  if (startIdx < 0 || endIdx <= startIdx) {
+    throw new ActionRuntimeError("Malformed OpenSSH Ed25519 private key armor.");
+  }
   const b64 = armored
-    .split(OPENSSH_PRIV_HEADER)
-    .join("")
-    .split(OPENSSH_PRIV_FOOTER)
-    .join("")
+    .slice(startIdx + OPENSSH_PRIV_HEADER.length, endIdx)
     .replace(/\s+/g, "");
   const raw = Buffer.from(b64, "base64");
   if (raw.length < OPENSSH_MAGIC.length || !raw.subarray(0, OPENSSH_MAGIC.length).equals(OPENSSH_MAGIC)) {
@@ -98,8 +100,11 @@ function parseOpensshEd25519PrivateKey(armored) {
   const pubField = readSshWireString(privSection, pPos);
   pPos = pubField.next;
   const privField = readSshWireString(privSection, pPos);
-  if (privField.value.length !== 64) {
+  if (pubField.value.length !== 32 || privField.value.length !== 64) {
     throw new ActionRuntimeError("Invalid OpenSSH Ed25519 private key length.");
+  }
+  if (!privField.value.subarray(32, 64).equals(pubField.value)) {
+    throw new ActionRuntimeError("OpenSSH Ed25519 private/public keypair mismatch.");
   }
   const seed = privField.value.subarray(0, 32);
   return createPrivateKey({

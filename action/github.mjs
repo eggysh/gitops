@@ -205,7 +205,7 @@ export function setOutput(key, value, env = process.env) {
 const MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
 const REBIND_WILDCARD_DOMAIN_RE = /\.(?:nip|sslip|xip|localtest|lvh)\.me$|\.(?:nip|sslip|xip)\.io$/i;
 
-function isDisallowedIpv4(a, b) {
+function isDisallowedIpv4(a, b, c = 0) {
   return (
     a === 0 ||
     a === 10 ||
@@ -213,7 +213,11 @@ function isDisallowedIpv4(a, b) {
     (a === 100 && b >= 64 && b <= 127) ||
     (a === 169 && b === 254) ||
     (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 0 && (c === 0 || c === 2)) ||
     (a === 192 && b === 168) ||
+    (a === 198 && (b === 18 || b === 19)) ||
+    (a === 198 && b === 51 && c === 100) ||
+    (a === 203 && b === 0 && c === 113) ||
     a >= 224
   );
 }
@@ -263,22 +267,34 @@ export function parseIpv6Groups(value) {
 }
 
 function isDisallowedIpv6(groups) {
-  const [g0, g1, g2, g3, g4, g5, g6] = groups;
-  const embeddedV4 = (hi) => isDisallowedIpv4(hi >> 8, hi & 0xff);
-  const firstFiveZero = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0;
-  // Unspecified (::), loopback (::1), IPv4-compatible (::/96), and IPv4-mapped (::ffff:0:0/96).
-  if (firstFiveZero && (g5 === 0 || g5 === 0xffff)) {
-    return g5 === 0 && g6 === 0 ? true : embeddedV4(g6);
+  const [g0, g1, g2, g3, g4, g5, g6, g7] = groups;
+  const embeddedV4 = (hi, lo) => isDisallowedIpv4(hi >> 8, hi & 0xff, lo >> 8);
+  const firstFourZero = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0;
+  // Unspecified (::), loopback (::1), IPv4-compatible (::/96), IPv4-mapped (::ffff:0:0/96), and SIIT (::ffff:0:0:0/96).
+  if (firstFourZero && g4 === 0 && (g5 === 0 || g5 === 0xffff)) {
+    return g5 === 0 && g6 === 0 && (g7 === 0 || g7 === 1) ? true : embeddedV4(g6, g7);
   }
-  // NAT64 well-known prefix (64:ff9b::/96) embeds an IPv4 address in the last 32 bits.
-  if (g0 === 0x64 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
-    return embeddedV4(g6);
+  if (firstFourZero && g4 === 0xffff && g5 === 0) {
+    return embeddedV4(g6, g7);
+  }
+  // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48).
+  if (g0 === 0x64 && g1 === 0xff9b) {
+    if (g2 === 1) return true;
+    if (g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return embeddedV4(g6, g7);
+  }
+  // Teredo (2001:0000::/32 — client IPv4 is XORed with 0xffff in g6:g7) and Documentation (2001:db8::/32).
+  if (g0 === 0x2001 && g1 === 0) {
+    return embeddedV4(g6 ^ 0xffff, g7 ^ 0xffff);
+  }
+  if (g0 === 0x2001 && g1 === 0x0db8) {
+    return true;
   }
   // 6to4 (2002::/16) embeds an IPv4 address in bits 16-47.
   if (g0 === 0x2002) {
-    return embeddedV4(g1);
+    return embeddedV4(g1, g2);
   }
   return (
+    (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) || // Discard-only (100::/64)
     (g0 & 0xfe00) === 0xfc00 || // Unique local (fc00::/7)
     (g0 & 0xffc0) === 0xfe80 || // Link-local (fe80::/10)
     (g0 & 0xffc0) === 0xfec0 || // Deprecated site-local (fec0::/10)
@@ -304,7 +320,7 @@ export function isDisallowedNonLoopbackHost(rawHost) {
   }
   const ipv4 = parseIpv4Octets(host);
   if (ipv4) {
-    return isDisallowedIpv4(ipv4[0], ipv4[1]);
+    return isDisallowedIpv4(ipv4[0], ipv4[1], ipv4[2]);
   }
   if (host.includes(":")) {
     const groups = parseIpv6Groups(host.split("%")[0]);
