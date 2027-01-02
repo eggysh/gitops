@@ -250,9 +250,16 @@ async function syncBranchOntoBaseZeroCommit({
     }
 
     const cmp = await rest(
-      `${repoBase}/compare/${encodeURIComponent(targetBranch)}...${encodeURIComponent(resolvedBaseSha)}`
+      `${repoBase}/compare/${encodeRef(targetBranch)}...${encodeURIComponent(resolvedBaseSha)}`
     );
     if (!cmp.ok) return { status: "skipped" };
+    if (
+      typeof cmp.data?.base_commit?.sha === "string" &&
+      cmp.data.base_commit.sha.trim() &&
+      cmp.data.base_commit.sha.trim() !== initialTargetSha
+    ) {
+      continue;
+    }
 
     const targetAheadOfBase = Number(cmp.data?.behind_by ?? 0);
     const baseAheadOfTarget = Number(cmp.data?.ahead_by ?? 0);
@@ -729,13 +736,13 @@ async function resolveEffectiveAuthorAssociation(gh, rawAssociation, authorLogin
   if (!allowedSet || allowedSet.has("*")) {
     return norm;
   }
-  // GitHub reports COLLABORATOR for Read-only and Triage outside collaborators as well;
-  // always verify live write/maintain/admin permission before trusting COLLABORATOR.
-  if (allowedSet.has(norm) && norm !== "COLLABORATOR") {
+  // GitHub reports COLLABORATOR for Read-only/Triage outside collaborators AND MEMBER
+  // for Read-only/Triage org members; always verify live write/maintain/admin permission.
+  if (allowedSet.has(norm) && norm !== "COLLABORATOR" && norm !== "MEMBER") {
     return norm;
   }
   const cleanLogin = typeof authorLogin === "string" ? authorLogin.trim() : "";
-  if (!cleanLogin) return norm === "COLLABORATOR" ? "NONE" : norm;
+  if (!cleanLogin) return norm === "COLLABORATOR" || norm === "MEMBER" ? "NONE" : norm;
   try {
     const permRes = await gh.rest(
       `/repos/${gh.repository}/collaborators/${encodeURIComponent(cleanLogin)}/permission`
@@ -743,14 +750,14 @@ async function resolveEffectiveAuthorAssociation(gh, rawAssociation, authorLogin
     if (permRes.ok && typeof permRes.data?.permission === "string") {
       const level = permRes.data.permission.trim().toLowerCase();
       if (level === "admin" || level === "maintain" || level === "write") {
-        return "COLLABORATOR";
+        return norm === "MEMBER" ? "MEMBER" : "COLLABORATOR";
       }
       return "NONE";
     }
   } catch {
     // Fall back fail-closed when permission lookup fails
   }
-  return norm === "COLLABORATOR" ? "NONE" : norm;
+  return norm === "COLLABORATOR" || norm === "MEMBER" ? "NONE" : norm;
 }
 
 function renderIssueBranchComment({ branchName, devBranch, issueTitle }) {
@@ -1004,10 +1011,41 @@ export async function runIssueMode(gh, event, config) {
     issue.user?.login,
     config.branchAuthorAssociations
   );
-  const canProvisionBranch = isTrustedAuthorAssociation(
+  let canProvisionBranch = isTrustedAuthorAssociation(
     effectiveIssueAssoc,
     config.branchAuthorAssociations
   );
+  if (canProvisionBranch && (event?.action === "edited" || event?.action === "reopened")) {
+    const senderLogin = typeof event?.sender?.login === "string" ? event.sender.login.trim() : "";
+    const senderType = typeof event?.sender?.type === "string" ? event.sender.type.trim().toLowerCase() : "";
+    const issueAuthorLogin = typeof issue.user?.login === "string" ? issue.user.login.trim() : "";
+    if (senderType === "bot") {
+      canProvisionBranch = false;
+    } else if (senderLogin && senderLogin.toLowerCase() !== issueAuthorLogin.toLowerCase()) {
+      const ownerOnly =
+        config.branchAuthorAssociations &&
+        !config.branchAuthorAssociations.has("*") &&
+        config.branchAuthorAssociations.has("OWNER") &&
+        !config.branchAuthorAssociations.has("MEMBER") &&
+        !config.branchAuthorAssociations.has("COLLABORATOR");
+      try {
+        const permRes = await gh.rest(
+          `/repos/${gh.repository}/collaborators/${encodeURIComponent(senderLogin)}/permission`
+        );
+        const level =
+          permRes.ok && typeof permRes.data?.permission === "string"
+            ? permRes.data.permission.trim().toLowerCase()
+            : "";
+        canProvisionBranch = ownerOnly
+          ? level === "admin"
+          : level === "admin" || level === "maintain" || level === "write";
+      } catch {
+        canProvisionBranch = false;
+      }
+    } else if (!senderLogin && event?.sender !== undefined) {
+      canProvisionBranch = false;
+    }
+  }
 
   let parsed;
   try {
@@ -2708,6 +2746,11 @@ async function verifyReleaseHeadChecks(gh, prNumber, headSha, requiredChecks = [
     }
     allCheckRuns.push(...checksRes.data.check_runs);
     if (checksRes.data.check_runs.length < 100) break;
+    if (page === 10) {
+      throw new ActionRuntimeError(
+        `Commit ${headSha} exceeded 1000 check-runs pagination limit; refusing fail-open merge.`
+      );
+    }
   }
 
   const statusRes = await gh.rest(`/repos/${gh.repository}/commits/${headSha}/status`);
@@ -2715,6 +2758,27 @@ async function verifyReleaseHeadChecks(gh, prNumber, headSha, requiredChecks = [
     throw new ActionRuntimeError(
       `Failed to verify commit statuses for ${headSha} (HTTP ${statusRes.status}).`
     );
+  }
+  const allStatuses = Array.isArray(statusRes.data.statuses) ? [...statusRes.data.statuses] : [];
+  if (Number(statusRes.data.total_count ?? allStatuses.length) > allStatuses.length) {
+    for (let sPage = 1; sPage <= 10; sPage += 1) {
+      const pageRes = await gh.rest(
+        `/repos/${gh.repository}/commits/${headSha}/statuses?per_page=100&page=${sPage}`
+      );
+      if (!pageRes.ok || !Array.isArray(pageRes.data)) {
+        throw new ActionRuntimeError(
+          `Failed to paginate commit statuses for ${headSha} (HTTP ${pageRes.status}).`
+        );
+      }
+      if (sPage === 1) allStatuses.length = 0;
+      allStatuses.push(...pageRes.data);
+      if (pageRes.data.length < 100) break;
+      if (sPage === 10) {
+        throw new ActionRuntimeError(
+          `Commit ${headSha} exceeded 1000 commit statuses pagination limit; refusing fail-open merge.`
+        );
+      }
+    }
   }
 
   const activeCheckRuns = await filterSupersededActionCheckRuns(gh, headSha, allCheckRuns);
@@ -2733,7 +2797,7 @@ async function verifyReleaseHeadChecks(gh, prNumber, headSha, requiredChecks = [
   }
 
   const seenContexts = new Set();
-  const rawStatuses = Array.isArray(statusRes.data.statuses) ? statusRes.data.statuses : [];
+  const rawStatuses = allStatuses;
   for (const item of rawStatuses) {
     const context = String(item?.context || "status");
     if (seenContexts.has(context)) continue;
@@ -2845,9 +2909,29 @@ async function verifyReleasePrReviewsAndDrift(
     }
   }
 
-  const blockingReviewers = [...latestByReviewer.values()]
-    .filter((r) => r.state === "CHANGES_REQUESTED")
-    .map((r) => r.login);
+  const blockingReviewers = [];
+  for (const r of latestByReviewer.values()) {
+    if (r.state !== "CHANGES_REQUESTED") continue;
+    if (r.isBot) {
+      blockingReviewers.push(r.login);
+      continue;
+    }
+    try {
+      const permRes = await gh.rest(
+        `/repos/${gh.repository}/collaborators/${encodeURIComponent(r.login)}/permission`
+      );
+      const level =
+        permRes.ok && typeof permRes.data?.permission === "string"
+          ? permRes.data.permission.trim().toLowerCase()
+          : "";
+      if (!permRes.ok || level === "admin" || level === "maintain" || level === "write") {
+        blockingReviewers.push(r.login);
+      }
+    } catch {
+      // Fail closed when collaborator permission lookup fails
+      blockingReviewers.push(r.login);
+    }
+  }
   if (blockingReviewers.length > 0) {
     const msg = `Cannot merge release: Pull Request #${prNumber} has active CHANGES_REQUESTED review(s) from ${blockingReviewers.join(", ")}.`;
     await gh.upsertBotComment(prNumber, PR_GUARD_MARKER, `⛔ **Release Merge Blocked**\n\n- ${msg}`);
@@ -2859,7 +2943,7 @@ async function verifyReleasePrReviewsAndDrift(
     String(baseOwnerType || "").trim().toLowerCase() === "organization";
   if (isOrganizationRepo) {
     const authorLower = String(authorLogin || "").trim().toLowerCase();
-    const hasHumanApproval = [...latestByReviewer.values()].some(
+    const candidateApprovers = [...latestByReviewer.values()].filter(
       (r) =>
         r.state === "APPROVED" &&
         !r.isBot &&
@@ -2867,8 +2951,26 @@ async function verifyReleasePrReviewsAndDrift(
         Boolean(r.commitId) &&
         r.commitId === headSha
     );
+    let hasHumanApproval = false;
+    for (const approver of candidateApprovers) {
+      try {
+        const permRes = await gh.rest(
+          `/repos/${gh.repository}/collaborators/${encodeURIComponent(approver.login)}/permission`
+        );
+        const level =
+          permRes.ok && typeof permRes.data?.permission === "string"
+            ? permRes.data.permission.trim().toLowerCase()
+            : "";
+        if (level === "admin" || level === "maintain" || level === "write") {
+          hasHumanApproval = true;
+          break;
+        }
+      } catch {
+        // Fail closed on collaborator permission lookup error
+      }
+    }
     if (!hasHumanApproval) {
-      const msg = `Cannot merge release: organization Pull Request #${prNumber} requires at least 1 non-author human APPROVED review on current HEAD (${headSha.slice(0, 7)}).`;
+      const msg = `Cannot merge release: organization Pull Request #${prNumber} requires at least 1 non-author human APPROVED review from a collaborator with write/maintain/admin permission on current HEAD (${headSha.slice(0, 7)}).`;
       await gh.upsertBotComment(prNumber, PR_GUARD_MARKER, `⛔ **Release Merge Blocked**\n\n- ${msg}`);
       throw new ActionRuntimeError(msg);
     }
@@ -2978,7 +3080,7 @@ export async function runPrMergeMode(gh, event, config) {
   }
 
   const pr = prRes.data;
-  if (pr.state !== "open" || (!isSyncDevCommand && pr.draft)) {
+  if (pr.state !== "open" || pr.draft) {
     throw new ActionRuntimeError(`Pull Request #${prNumber} must be open and non-draft to merge.`);
   }
 
@@ -3022,6 +3124,38 @@ export async function runPrMergeMode(gh, event, config) {
 
     const releaseStem = getReleaseStem(config);
     if (isSystemMainToDevSyncBranch(headRef, config.mainBranch)) {
+      const syncReviewsRes = await gh.rest(
+        `/repos/${gh.repository}/pulls/${prNumber}/reviews?per_page=100&page=1`
+      );
+      if (!syncReviewsRes.ok || !Array.isArray(syncReviewsRes.data)) {
+        throw new ActionRuntimeError(
+          `Failed to verify Pull Request #${prNumber} reviews (HTTP ${syncReviewsRes.status}).`
+        );
+      }
+      const latestSyncReviews = new Map();
+      for (const rv of syncReviewsRes.data) {
+        const st = String(rv?.state || "").toUpperCase();
+        const lg = String(rv?.user?.login || "").trim();
+        if (!lg) continue;
+        if (st === "APPROVED" || st === "CHANGES_REQUESTED") {
+          latestSyncReviews.set(lg.toLowerCase(), {
+            login: lg,
+            state: st,
+            commitId: typeof rv?.commit_id === "string" ? rv.commit_id.trim() : "",
+            isBot: rv?.user?.type === "Bot" || lg.toLowerCase().endsWith("[bot]"),
+          });
+        } else if (st === "DISMISSED") {
+          latestSyncReviews.delete(lg.toLowerCase());
+        }
+      }
+      const syncBlockers = [...latestSyncReviews.values()]
+        .filter((r) => r.state === "CHANGES_REQUESTED")
+        .map((r) => r.login);
+      if (syncBlockers.length > 0) {
+        const msg = `Cannot sync: Pull Request #${prNumber} has active CHANGES_REQUESTED review(s) from ${syncBlockers.join(", ")}.`;
+        await gh.upsertBotComment(prNumber, PR_GUARD_MARKER, `⛔ **Sync Blocked**\n\n- ${msg}`);
+        throw new ActionRuntimeError(msg);
+      }
       const promoted = await promoteSyncBranchLinearlyOntoDev({
         gh,
         config,
@@ -3517,6 +3651,15 @@ export async function runReleaseMode(
             ft?.status === "updated" ||
             ft?.status === "skipped"
         );
+      if (
+        desiredFloatingTags.length > 0 &&
+        !floatingTagsAlreadySyncedViaCloud &&
+        oidcTagSign?.requireSigned
+      ) {
+        throw new ActionRuntimeError(
+          `Cloud tag signing broker did not return complete signed floating tag confirmations for ${target.tag}; refusing unsigned REST fallback while require-signed is active.`
+        );
+      }
     } else {
       const createdTag = await gh.createSignedReleaseTag(
         target.tag,
@@ -4085,7 +4228,7 @@ export async function promoteSyncBranchLinearlyOntoDev({
       };
     }
   }
-  let finalDevSha = verifiedSyncTipSha;
+  const finalDevSha = verifiedSyncTipSha;
   if (meta?.baseDevSha && liveDevSha && liveDevSha !== meta.baseDevSha) {
     const driftCmp = await gh.rest(
       `${repoBase}/compare/${encodeURIComponent(meta.baseDevSha)}...${encodeURIComponent(liveDevSha)}`
@@ -4094,66 +4237,16 @@ export async function promoteSyncBranchLinearlyOntoDev({
       return { status: "skipped", reason: `Failed to inspect concurrent drift on '${config.devBranch}'.` };
     }
     const driftCommits = Array.isArray(driftCmp.data?.commits) ? driftCmp.data.commits : [];
-    if (Number(driftCmp.data?.ahead_by ?? 0) > 0 && driftCommits.length > 0) {
-      const scratchBranch = `__eggy-sync-tmp-${Date.now().toString(36)}-${randomShortNonce()}`;
-      const createdScratch = await gh.rest(`${repoBase}/git/refs`, {
-        method: "POST",
-        body: { ref: `refs/heads/${scratchBranch}`, sha: verifiedSyncTipSha },
-      });
-      if (!createdScratch.ok) return { status: "skipped", reason: "Failed to create temporary drift-replay ref." };
-      let curTip = verifiedSyncTipSha;
-      let curTree = await readCommitTreeSha(verifiedSyncTipSha);
-      try {
-        for (const dEntry of driftCommits) {
-          const dSha = typeof dEntry?.sha === "string" ? dEntry.sha.trim() : "";
-          if (!dSha) continue;
-          const mergeStep = await gh.rest(`${repoBase}/merges`, {
-            method: "POST",
-            body: { base: scratchBranch, head: dSha, commit_message: "eggy: replay concurrent dev drift" },
-          });
-          if (mergeStep.status === 204) continue;
-          if (mergeStep.status === 409) {
-            return {
-              status: "conflict",
-              reason: `Concurrent commit ${dSha.slice(0, 7)} on '${config.devBranch}' conflicts with '${headRef}'.`,
-            };
-          }
-          if (!mergeStep.ok) return { status: "skipped", reason: `Failed to replay drift commit ${dSha.slice(0, 7)}.` };
-          let mergedTree =
-            typeof mergeStep.data?.commit?.tree?.sha === "string"
-              ? mergeStep.data.commit.tree.sha.trim()
-              : typeof mergeStep.data?.tree?.sha === "string"
-                ? mergeStep.data.tree.sha.trim()
-                : "";
-          if (!mergedTree && typeof mergeStep.data?.sha === "string" && mergeStep.data.sha) {
-            mergedTree = await readCommitTreeSha(mergeStep.data.sha.trim());
-          }
-          if (!mergedTree) return { status: "skipped", reason: "Could not resolve merged tree SHA during drift replay." };
-          if (curTree && mergedTree === curTree) continue;
-          const dMsg = buildReplayedCommitMessage(dEntry.commit?.message, dEntry.commit?.author);
-          const minted = await gh.rest(`${repoBase}/git/commits`, {
-            method: "POST",
-            body: { message: dMsg, tree: mergedTree, parents: [curTip] },
-          });
-          if (!minted.ok || typeof minted.data?.sha !== "string" || !minted.data.sha.trim()) {
-            return { status: "skipped", reason: `Failed to mint drift commit ${dSha.slice(0, 7)}.` };
-          }
-          if (minted.data?.verification?.verified === false && (await requiresVerifiedCommits())) {
-            return {
-              status: "blocked",
-              reason: `Minted drift commit ${dSha.slice(0, 7)} is unsigned ('verified: false'), which violates active 'required_signatures' branch protection.`,
-            };
-          }
-          curTip = minted.data.sha.trim();
-          curTree = mergedTree;
-          replayedCount += 1;
-        }
-      } finally {
-        await gh
-          .rest(`${repoBase}/git/refs/heads/${encodeRef(scratchBranch)}`, { method: "DELETE" })
-          .catch(() => undefined);
-      }
-      finalDevSha = curTip;
+    const aheadCount = Number(driftCmp.data?.ahead_by ?? 0);
+    const behindCount = Number(driftCmp.data?.behind_by ?? 0);
+    if (aheadCount > 0 || behindCount > 0 || driftCmp.data?.status !== "identical") {
+      return {
+        status: "conflict",
+        reason:
+          aheadCount > 0 && driftCommits.length > 0
+            ? `'${config.devBranch}' advanced by ${driftCommits.length} commit(s) since this sync PR was opened (${meta.baseDevSha.slice(0, 7)} -> ${liveDevSha.slice(0, 7)}). Rebase or re-sync '${headRef}' onto latest '${config.devBranch}' before running /sync-dev so resolved conflicts cannot be silently overwritten.`
+            : `'${config.devBranch}' diverged from expected base ${meta.baseDevSha.slice(0, 7)} (now ${liveDevSha.slice(0, 7)}). Re-sync '${headRef}' onto latest '${config.devBranch}' before running /sync-dev.`,
+      };
     }
   }
 
@@ -4244,6 +4337,10 @@ export async function promoteSyncBranchLinearlyOntoDev({
   }
 
   for (const issueNum of extractLinkedIssueNumbers(prBody || "")) {
+    const issueCheck = await gh.rest(`${repoBase}/issues/${issueNum}`).catch(() => null);
+    if (issueCheck?.ok && issueCheck.data && !Array.isArray(issueCheck.data) && issueCheck.data.pull_request) {
+      continue;
+    }
     await gh
       .rest(`${repoBase}/issues/${issueNum}`, {
         method: "PATCH",

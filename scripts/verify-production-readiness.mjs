@@ -3,6 +3,7 @@
  * @author Muhammad Rendra <https://github.com/mnrendra>
  * @license MIT
  */
+import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -287,7 +288,33 @@ if (!existsSync(actionYmlFull)) {
 
   const skipDirs = new Set([".git", "node_modules", ".next", "dist", "coverage", ".turbo", ".test-build", "out", "build", "target"]);
   const headerExts = new Set([".ts", ".tsx", ".mjs", ".js", ".mts", ".cts", ".rs", ".css"]);
-  const forbiddenIdentityRe = new RegExp("muhammad\\s+n" + "ur\\s+rendra|muhammadn" + "urrendra@", "i");
+  const FORBIDDEN_IDENTITY_SHA256 = new Set([
+    "e2d8226c3718b7bc4eddd04c2db55dc823f218e8953f92fdecf90990f8289e49",
+    "f6b4e8865fb2bbb23ac48a2353c3b909ef011e171f87333f42751b8c7664a378",
+  ]);
+  const sha256Hex = (value) => createHash("sha256").update(value, "utf8").digest("hex");
+  function containsForbiddenIdentity(text) {
+    const lower = String(text ?? "").toLowerCase();
+    const candidates = new Set();
+    const words = lower.match(/[a-z0-9]+/g) || [];
+    for (let i = 0; i < words.length; i += 1) {
+      if (words[i].length >= 12) candidates.add(words[i]);
+      if (i + 2 < words.length) {
+        candidates.add(`${words[i]} ${words[i + 1]} ${words[i + 2]}`);
+        candidates.add(`${words[i]}${words[i + 1]}${words[i + 2]}`);
+      }
+    }
+    for (const m of lower.matchAll(/([a-z0-9._%+-]{6,40})@/g)) {
+      if (m[1]) {
+        candidates.add(m[1]);
+        candidates.add(m[1].replace(/[^a-z0-9]/g, ""));
+      }
+    }
+    for (const cand of candidates) {
+      if (FORBIDDEN_IDENTITY_SHA256.has(sha256Hex(cand))) return true;
+    }
+    return false;
+  }
 
   function verifyCopyrightWalk(dir, relPrefix = "") {
     for (const ent of readdirSync(dir, { withFileTypes: true })) {
@@ -319,7 +346,7 @@ if (!existsSync(actionYmlFull)) {
         continue;
       }
 
-      if (forbiddenIdentityRe.test(text)) {
+      if (containsForbiddenIdentity(text)) {
         fail(`${rel}: contains forbidden full legal name or personal email (see eggy/COPYRIGHT_AND_AUTHOR.md).`);
       }
 
