@@ -24,7 +24,6 @@ for (const reqFile of [
   "eggy/THIRD_PARTY_STACK.md",
   "eggy/FEATURES_SETUP.md",
   "eggy/scaffolding/integrations-blueprint.ts",
-  "eggy/scaffolding/playwright.config.ts",
   "SECURITY.md",
   "AGENTS.md",
   "CLAUDE.md",
@@ -107,22 +106,28 @@ if (!existsSync(join(workflowsDir, "codeql.yml"))) {
   fail("Missing required .github/workflows/codeql.yml for automated SAST scanning.");
 }
 
-if (existsSync(workflowsDir)) {
-  const workflowFiles = readdirSync(workflowsDir).filter(
+const workflowScanDirs = [
+  [".github/workflows", workflowsDir],
+  ["templates/workflows", join(ROOT_DIR, "templates/workflows")],
+];
+for (const [relDir, scanDir] of workflowScanDirs) {
+  if (!existsSync(scanDir)) continue;
+  const workflowFiles = readdirSync(scanDir).filter(
     (name) => name.endsWith(".yml") || name.endsWith(".yaml")
   );
 
   const usesLineRe = /^\s*(?:-\s*)?uses:\s*([^\s#]+)/gm;
   const pinnedShaRe = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+@[0-9a-f]{40}$/;
   const unsafeExprInRunRe =
-    /run:\s*(?:\|[\s\S]*?(?=\n\s*-\s|\n\S|$)|[^\n]*)\$\{\{\s*github\.(?:head_ref|event\.(?:issue|pull_request|comment|discussion|commits|head_commit)\b[^}]*)\}\}/m;
+    /run:\s*(?:[|>][+-]?[\s\S]*?(?=\n\s*-\s|\n\S|$)|[^\n]*)\$\{\{\s*github\.(?:head_ref|event\.(?:issue|pull_request|comment|discussion|commits|head_commit|workflow_run|inputs)\b[^}]*)\}\}/m;
+  const broadPermsRe = /^\s*permissions:\s*(?:write-all|read-all)\b/m;
 
   for (const wfName of workflowFiles) {
-    const relWf = `.github/workflows/${wfName}`;
-    const wfTxt = readFileSync(join(workflowsDir, wfName), "utf8");
+    const relWf = `${relDir}/${wfName}`;
+    const wfTxt = readFileSync(join(scanDir, wfName), "utf8");
 
-    if (!/^permissions:/m.test(wfTxt)) {
-      fail(`${relWf}: must declare top-level 'permissions:' for least-privilege GITHUB_TOKEN.`);
+    if (!/^permissions:/m.test(wfTxt) || broadPermsRe.test(wfTxt)) {
+      fail(`${relWf}: must declare least-privilege 'permissions:' (never 'write-all' or 'read-all').`);
     }
     if (!/\btimeout-minutes:\s*\d+/m.test(wfTxt)) {
       fail(`${relWf}: jobs must set explicit 'timeout-minutes:'.`);

@@ -51,7 +51,6 @@ jobs:
         with:
           mode: release
           use-oidc: "true"
-          github-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Build release archive
         if: steps.gitops.outputs.tag != ''
         id: archive
@@ -59,7 +58,7 @@ jobs:
           RELEASE_TAG: ${{ steps.gitops.outputs.tag }}
         run: |
           ARCHIVE="eggysh-gitops-${RELEASE_TAG}.tar.gz"
-          tar -czf "$ARCHIVE" action.yml action LICENSE README.md package.json
+          tar -czf "$ARCHIVE" action.yml action templates LICENSE README.md package.json
           sha256sum "$ARCHIVE" > SHA256SUMS.txt
           echo "archive=$ARCHIVE" >> "$GITHUB_OUTPUT"
       - name: Attest GitHub Action release provenance (SLSA)

@@ -2264,4 +2264,84 @@ describe("action/main.mjs and action/post.mjs unit tests", () => {
     });
     assert.equal(resyncedPromo.status, "promoted");
   });
+
+  it("PR-G3: enforces 40-hex tag SHA, OpenSSH Ed25519 keypair integrity, and RFC 6890/SIIT/NAT64/Teredo SSRF parity", async () => {
+    const tagSignerMod = await import("../../action/cloud-tag-signer.mjs");
+    const ghMod = await import("../../action/github.mjs");
+    const { generateKeyPairSync } = await import("node:crypto");
+    const validEd = generateKeyPairSync("ed25519");
+    const pkcs8Pem = validEd.privateKey.export({ format: "pem", type: "pkcs8" }).toString();
+    const parsedSigner = tagSignerMod.parseEd25519SigningPrivateKey(pkcs8Pem, "eggyshbot");
+    assert.throws(
+      () =>
+        tagSignerMod.buildSshSignedAnnotatedTagObject({
+          commitSha: "a".repeat(64),
+          tagName: "v0.5.11",
+          message: "Release v0.5.11",
+          signer: { ...parsedSigner, signerName: "Eggy Bot", signerEmail: "bot@eggy.example" },
+          timestampSec: 1700000000,
+        }),
+      /Invalid commit SHA/
+    );
+    const oshHdr = ["-----BEGIN", "OPENSSH", "PRIVATE KEY-----"].join(" ");
+    const oshFtr = ["-----END", "OPENSSH", "PRIVATE KEY-----"].join(" ");
+    assert.throws(
+      () => tagSignerMod.parseEd25519SigningPrivateKey(`${oshHdr}\nAAAA`),
+      /Malformed OpenSSH Ed25519 private key armor/
+    );
+    const jwk = validEd.privateKey.export({ format: "jwk" });
+    const seed = Buffer.from(String(jwk.d), "base64url");
+    const pub = Buffer.from(String(jwk.x), "base64url");
+    const badPub = Buffer.from(pub);
+    badPub[0] ^= 0xff;
+    const wStr = (b) => {
+      const buf = Buffer.isBuffer(b) ? b : Buffer.from(String(b), "utf8");
+      const l = Buffer.alloc(4);
+      l.writeUInt32BE(buf.length, 0);
+      return Buffer.concat([l, buf]);
+    };
+    const buildOpenSshKey = (pubBytes, privTailPub) => {
+      const pubBlob = Buffer.concat([wStr("ssh-ed25519"), wStr(pubBytes)]);
+      const chk = Buffer.from([0x12, 0x34, 0x56, 0x78, 0x12, 0x34, 0x56, 0x78]);
+      const privSec = Buffer.concat([
+        chk,
+        wStr("ssh-ed25519"),
+        wStr(pubBytes),
+        wStr(Buffer.concat([seed, privTailPub])),
+        wStr(""),
+      ]);
+      const raw = Buffer.concat([
+        Buffer.from("openssh-key-v1\0", "ascii"),
+        wStr("none"),
+        wStr("none"),
+        wStr(""),
+        Buffer.from([0, 0, 0, 1]),
+        wStr(pubBlob),
+        wStr(privSec),
+      ]);
+      return `${oshHdr}\n${raw.toString("base64")}\n${oshFtr}`;
+    };
+    assert.equal(tagSignerMod.parseEd25519SigningPrivateKey(buildOpenSshKey(pub, pub)).rawPublicKey.equals(pub), true);
+    assert.throws(
+      () => tagSignerMod.parseEd25519SigningPrivateKey(buildOpenSshKey(pub, badPub)),
+      /keypair mismatch/
+    );
+
+    for (const blocked of [
+      "192.0.2.1",
+      "198.18.0.1",
+      "198.51.100.1",
+      "203.0.113.1",
+      "[::ffff:0:10.0.0.1]",
+      "[64:ff9b:1::1]",
+      "[2001:0000:4136:e378:8000:63bf:f5ff:fffe]",
+      "[2001:db8::1]",
+      "[2002:0a00:0001::1]",
+      "[100::1]",
+    ]) {
+      assert.equal(ghMod.isDisallowedNonLoopbackHost(blocked), true, blocked);
+    }
+    assert.equal(ghMod.isDisallowedNonLoopbackHost("8.8.8.8"), false);
+    assert.equal(ghMod.isDisallowedNonLoopbackHost("[2606:4700:4700::1111]"), false);
+  });
 });
